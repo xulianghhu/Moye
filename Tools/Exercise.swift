@@ -1,0 +1,63 @@
+// Optional smoke test compiled only with UI_TEST=1. Uses the actual window and queue.
+import SwiftUI
+import PDFKit
+
+@MainActor func exercise(_ app: App) {
+    let model = app.model
+    let args = CommandLine.arguments
+    guard args.count >= 4 else { fatalError("Supply a test output folder, screenshot path and input files.") }
+    model.folder = URL(fileURLWithPath: args[1])
+    model.smart = true
+    model.cover = true
+    model.traditional = false
+    model.chooseColor(.blue)
+    let target: CoverColor
+    if let hex = ProcessInfo.processInfo.environment["INK_TEST_RGB"] {
+        guard hex.count == 6, let rgb = Int(hex, radix: 16),
+              let selected = CoverColor(color: NSColor(Color(nsColor: CoverColor(rgb: rgb).color))),
+              selected.rgb == rgb else { fatalError("自定义颜色转换失败") }
+        target = selected
+    } else {
+        target = CoverColor.palette[1].color
+    }
+    func wait(until ready: @escaping () -> Bool, then action: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now()+0.4) {
+            if !model.previewError.isEmpty || !model.alert.isEmpty { fatalError(model.previewError + model.alert) }
+            if ready() { action() } else { wait(until: ready, then: action) }
+        }
+    }
+    wait(until: { model.pages != nil }) {
+        let providers = args.dropFirst(3).map { NSItemProvider(object: URL(fileURLWithPath: $0) as NSURL) }
+        guard model.drop(providers) else { exit(1) }
+        wait(until: { !model.scanning && !model.jobs.isEmpty && model.pages != nil }) {
+            guard let before = model.pages, before.labels.first == "封面" else { fatalError("未显示封面预览") }
+            model.tab = 1
+            model.chooseColor(target)
+            guard model.tab == 0, model.pages?.images.first === before.images.first else { fatalError("切换底色触发重排") }
+            let key = ProcessInfo.processInfo.environment["INK_TEST_FACE"]
+            if let key {
+                guard let face = BodyFace(rawValue: key) else { fatalError("未知字体") }
+                model.chooseFace(face)
+            }
+            wait(until: { model.coverColor == target && model.pages != nil }) {
+                if let key {
+                    guard model.face.id == key, let pages = model.pages, pages.images.first !== before.images.first,
+                          ["正文","诗词"].contains(pages.labels[model.tab]) else { fatalError("未切换正文预览") }
+                }
+                let view = app.window.contentView!
+                let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+                view.cacheDisplay(in: view.bounds, to: rep)
+                try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: args[2]))
+                model.start()
+                wait(until: { !model.busy }) {
+                    for job in model.jobs {
+                        print(job.state,job.output?.url.lastPathComponent ?? job.error ?? "")
+                        guard let file = job.output, let pdf = PDFDocument(url: file.url),
+                              try! target.matches(pdf.page(at: 0)), pdf.pageCount == file.pages else { exit(1) }
+                    }
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
+}

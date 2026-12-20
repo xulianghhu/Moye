@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>local.inkleaf.typesetter</string>
+    <key>CFBundleExecutable</key><string>InkLeaf</string>
+    <key>CFBundleName</key><string>墨叶</string>
+    <key>CFBundleDisplayName</key><string>墨叶</string>
+    <key>CFBundleShortVersionString</key><string>1.4</string>
+    <key>CFBundleVersion</key><string>6</string>
+    <key>CFBundleIconFile</key><string>InkLeaf.icns</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>CFBundleDocumentTypes</key><array><dict>
+        <key>CFBundleTypeName</key><string>古籍文档</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>LSHandlerRank</key><string>Alternate</string>
+        <key>LSItemContentTypes</key><array>
+            <string>org.idpf.epub-container</string>
+            <string>public.plain-text</string>
+            <string>com.adobe.pdf</string>
+            <string>org.openxmlformats.wordprocessingml.document</string>
+            <string>public.folder</string>
+        </array>
+    </dict></array>
+</dict></plist>
