@@ -148,7 +148,7 @@ extension Converter {
         guard let doc = PDFDocument(url: url), !doc.isLocked, doc.allowsCopying,
             let attrs = doc.documentAttributes,
             let creator = attrs[PDFDocumentAttribute.creatorAttribute] as? String,
-            ["墨叶 · 古籍排印 1.1", "墨叶 · 古籍排印 1.1.1", "墨叶 · 古籍排印 1.2", "墨叶 · 古籍排印 1.3", Self.creator].contains(creator),
+            ["墨叶 · 古籍排印 1.1", "墨叶 · 古籍排印 1.1.1", "墨叶 · 古籍排印 1.2", "墨叶 · 古籍排印 1.3", "墨叶 · 古籍排印 1.4", Self.creator, "墨叶 · 古籍排印 1.6"].contains(creator),
             let root = doc.outlineRoot, root.numberOfChildren >= 2
         else { return nil }
         let hadCover = root.child(at: 0)?.label == "封面"
@@ -160,9 +160,17 @@ extension Converter {
         else {
             throw Problem("无法确认墨叶成书的目录或书名，请改用原始电子书。")
         }
-        let start = doc.index(for: first)
+        var start = doc.index(for: first)
         let count = doc.pageCount - index + (cover ? 1 : 0)
         guard start > index, start < doc.pageCount else { throw Problem("墨叶成书的正文起始页无效。") }
+        // Unbookmarked front matter belongs to the body, not the clickable index.
+        if preview {
+            while start > index+1, let page = doc.page(at: start-1),
+                  !page.annotations.contains(where: { $0.type == "Link" && $0.bounds.minX > 72 && $0.bounds.height > 500 }) {
+                try check()
+                start -= 1
+            }
+        }
         // A long heading can span several clickable columns; count its bookmark once.
         func entryCount(_ node: PDFOutline, depth: Int) -> Int {
             guard depth <= 12 else { return 0 }
@@ -253,8 +261,16 @@ extension Converter {
             }
         }
         try check()
-        return try save(
+        var result = try save(
             temp, source: url, preview: preview, pages: count, entries: entries,
             warnings: warnings, pairs: ends / 2, labels: labels, existing: true)
+        if preview {
+            let state = PreviewProgress(indexCount: start-index,bodyCount: doc.pageCount-start)
+            result.source = PreviewSource(initial: state,sample: 0) { toc,i,_ in
+                guard let page = doc.page(at: (toc ? index : start)+i) else { throw Problem("预览页面损坏。") }
+                return (page.thumbnail(of: NSSize(width: 1100,height: 1556),for: .mediaBox),state)
+            }
+        }
+        return result
     }
 }

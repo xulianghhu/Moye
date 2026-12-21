@@ -25,5 +25,6 @@ swiftc -swift-version 5 -O -whole-module-optimization -target arm64-apple-macos1
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
 if [[ "${UI_TEST:-0}" != 1 ]]; then
-    (cd "$output" && python3 -m zipfile -c 墨叶-Mac.zip 墨叶.app)
+    version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
+    (cd "$output" && python3 -m zipfile -c "墨叶-$version-Mac.zip" 墨叶.app)
 fi

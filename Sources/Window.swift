@@ -61,12 +61,18 @@ struct WindowContent: View {
                 HStack {
                     Text(model.selected?.url.lastPathComponent ?? "排版示例").font(.headline).lineLimit(1)
                     Spacer()
+                    if model.pages?.file.existing == false {
+                        Picker("字体",selection: Binding(get: { model.face },set: model.chooseFace)) {
+                            ForEach(BodyFace.allCases) { face in Text(face.title).tag(face) }
+                        }.frame(width: 180).disabled(model.busy)
+                    }
+                    pager
                     Button("完成") { model.enlarged = false }.keyboardShortcut(.cancelAction)
                 }
                 if let p = model.pages, p.images.indices.contains(model.tab) {
                     ScrollView([.horizontal,.vertical]) {
                         pageImage(p).frame(width: 770,height: 1089)
-                    }
+                    }.id(p.positions[model.tab])
                 }
             }.padding(18).frame(width: 830,height: min(900,(NSScreen.main?.visibleFrame.height ?? 800)-120))
         }
@@ -255,10 +261,26 @@ struct WindowContent: View {
     private func pageImage(_ pages: Pages) -> some View {
         Image(nsImage: pages.images[model.tab]).resizable()
             .background(pages.labels[model.tab] == "封面" ? Color(nsColor: model.coverColor.color) : .white)
+            .opacity(model.changingFace && pages.labels[model.tab] != "封面" ? 0 : 1)
+            .overlay { if model.changingFace && pages.labels[model.tab] != "封面" { ProgressView() } }
     }
 
     private func open(_ url: URL) {
         if !NSWorkspace.shared.open(url) { model.alert = "无法打开 \(url.path)，请确认文件仍在原处。" }
+    }
+
+    @ViewBuilder private var pager: some View {
+        if let range = model.pages?.range(at: model.tab) {
+            HStack(spacing: 16) {
+                Button { model.turn(-1) } label: { Label("上一页",systemImage: "chevron.left") }
+                    .disabled(range.page == 0)
+                Text("\(range.page+1) / \(range.done ? String(range.total) : "…")").monospacedDigit().foregroundStyle(muted)
+                Button { model.turn(1) } label: {
+                    HStack(spacing: 5) { Text("下一页"); Image(systemName: "chevron.right") }
+                }.disabled(range.done && range.page+1 == range.total)
+            }.fixedSize().buttonStyle(.plain).foregroundStyle(ink)
+                .font(.system(size: 13,weight: .medium)).disabled(model.turning || model.busy)
+        }
     }
 
     private var preview: some View {
@@ -284,20 +306,25 @@ struct WindowContent: View {
                         Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(seal)
                         Text(model.previewError).multilineTextAlignment(.center).textSelection(.enabled)
                     }
-                } else { ProgressView("正在排版…") }
+                } else { ProgressView("正在读取并排印开篇…") }
             }.frame(maxWidth: .infinity,maxHeight: .infinity)
+            pager
             HStack(spacing: 10) {
                 if let p = model.pages, let selected = model.selected {
                     if p.file.existing {
                         Text("成书仅调整封面 · 换字体请导入原件").foregroundStyle(seal)
+                    } else if let output = selected.output {
+                        Text("\(output.pages) 页  ·  \(output.entries) 项目录").foregroundStyle(muted)
+                    } else if p.state.complete {
+                        Text("\(p.state.indexCount+p.state.bodyCount+(model.cover ? 1 : 0)) 页  ·  \(p.file.entries) 项目录").foregroundStyle(muted)
                     } else {
-                        Text("\(p.file.pages) 页  ·  \(p.file.entries) 项目录").foregroundStyle(muted)
+                        Text("按需预览 · 正文已排 \(p.state.bodyCount) 页 · 目录 \(p.file.entries) 项").foregroundStyle(muted)
                     }
                     Spacer()
                     if let output = selected.output {
                         Button("打开 PDF") { open(output.url) }.buttonStyle(.plain).foregroundStyle(ink)
                     }
-                    let n = (selected.output ?? p.file).warnings.count
+                    let n = (selected.output?.warnings ?? p.state.warnings ?? p.file.warnings).count
                     Button(n > 0 ? "需核对 \(n) 项" : "详情") { model.report = true }.buttonStyle(.plain).foregroundStyle(n > 0 ? seal : ink)
                 } else if model.selected == nil {
                     Spacer()
@@ -320,7 +347,7 @@ struct WindowContent: View {
                     if let file = model.selected?.output ?? model.pages?.file, file.pairs>0 {
                         Text("已配对 \(file.pairs) 组注号，点击 PDF 中的朱色注号可往返原文和注释。")
                     }
-                    let messages = (model.selected?.output ?? model.pages?.file)?.warnings ?? []
+                    let messages = model.selected?.output?.warnings ?? model.pages?.state.warnings ?? model.pages?.file.warnings ?? []
                     ForEach(messages,id: \.self) { message in Text(message).foregroundStyle(seal) }
                     if model.selected?.output == nil { Text("预览仅检查所示样页的缺字。生成 PDF 后可查看全书结果。") }
                     if model.traditional { Text("系统自动简转繁，专名与多义字请人工核对。") }

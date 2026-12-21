@@ -27,8 +27,15 @@ private final class StopFlag {
 
 struct Pages {
     let file: ResultFile
-    let images: [NSImage]
-    var labels: [String] { Array(file.labels.prefix(images.count)) }
+    var images: [NSImage]
+    var positions: [Int:Int] = [:]
+    var labels: [String]
+    var state: PreviewProgress
+
+    func range(at tab: Int) -> (page: Int, total: Int, done: Bool)? {
+        guard let page = positions[tab] else { return nil }
+        return labels[tab] == "目录" ? (page,state.indexCount,state.indexDone) : (page,state.bodyCount,state.bodyDone)
+    }
 
     init(_ result: ResultFile) throws {
         defer { try? FileManager.default.removeItem(at: result.url) }
@@ -51,7 +58,15 @@ struct Pages {
             guard let slip = context.makeImage() else { throw Problem("无法生成题签预览。") }
             return NSImage(cgImage: slip, size: size)
         }
-        guard !images.isEmpty else { throw Problem("无法生成预览图。") }
+        guard !images.isEmpty, let source = result.source, result.labels.count == images.count else {
+            throw Problem("无法生成预览图。")
+        }
+        labels = result.labels
+        state = source.initial
+        for (i,label) in labels.enumerated() {
+            if label == "目录" { positions[i] = 0 }
+            if label == "正文" || label == "诗词" { positions[i] = source.sample }
+        }
     }
 }
 
@@ -79,6 +94,9 @@ final class Model: ObservableObject {
     @Published var status = ""
     @Published var pages: Pages?
     @Published var tab = 0
+    @Published private(set) var turning = false
+    @Published private(set) var changingFace = false
+    private var paintFlag = StopFlag()
     @Published var previewError = ""
     @Published var alert = ""
     private var sampleFlag = StopFlag()
@@ -172,13 +190,16 @@ final class Model: ObservableObject {
         if selected == nil { select(jobs.first?.id) }
     }
 
-    func select(_ id: UUID?, showText: Bool = false) {
+    func select(_ id: UUID?) {
         selection = id
         sampleFlag.stop()
         let token = StopFlag()
         sampleFlag = token
         let settings = traditional, intelligent = smart, includeCover = cover, typeface = face
         tab = 0
+        turning = false
+        changingFace = false
+        enlarged = false
         pages = nil
         previewError = ""
         guard let url = selected?.url ?? Bundle.main.url(forResource: "江南小記", withExtension: "txt") else { return }
@@ -189,15 +210,84 @@ final class Model: ObservableObject {
                     let pages = try Pages(c.convert(url, to: FileManager.default.temporaryDirectory, preview: true))
                     DispatchQueue.main.async {
                         guard token === self.sampleFlag else { return }
-                        if showText {
-                            self.tab = pages.labels.firstIndex { $0 == "正文" || $0 == "诗词" } ?? 0
-                        }
                         self.pages = pages
+                        if self.face != typeface && !pages.file.existing { self.repaint() }
                     }
                 } catch is CancellationError {
                     return
                 } catch {
                     DispatchQueue.main.async { if token === self.sampleFlag { self.previewError = error.localizedDescription } }
+                }
+            }
+        }
+    }
+
+    func turn(_ delta: Int) {
+        let target = tab
+        guard !turning, !busy, let range = pages?.range(at: target) else { return }
+        let page = range.page+delta
+        guard page >= 0 && (page < range.total || (!range.done && page == range.total)) else { return }
+        repaint(turn: (target,page))
+    }
+
+    private func repaint(turn: (Int,Int)? = nil) {
+        guard let current = pages, let source = current.file.source else { return }
+        paintFlag.stop()
+        let paint = StopFlag(), choice = face, token = sampleFlag
+        paintFlag = paint
+        changingFace = turn == nil
+        turning = true
+        queue.async {
+            autoreleasepool {
+                do {
+                    try token.check()
+                    var updated = current
+                    func draw(_ slot: Int, _ page: Int) throws {
+                        try paint.check()
+                        try token.check()
+                        let (image,state) = try source.image(updated.labels[slot]=="目录",page,choice)
+                        updated.images[slot] = image
+                        updated.state = state
+                    }
+                    if let (target,page) = turn {
+                        try draw(target,page)
+                        updated.positions[target] = page
+                        if updated.state.bodyCount != current.state.bodyCount,
+                           let toc = current.labels.firstIndex(of: "目录") {
+                            try draw(toc,current.positions[toc] ?? 0)
+                        }
+                    } else {
+                        for (slot,page) in current.positions { try draw(slot,page) }
+                    }
+                    if let (label,page) = updated.state.extra,
+                       turn == nil || current.state.extra?.0 != label {
+                        try paint.check()
+                        let (image,state) = try source.image(false,page,choice)
+                        updated.state = state
+                        if let slot = updated.labels.firstIndex(where: { $0 == "夹注" || $0 == "注释" }) {
+                            updated.labels[slot] = label
+                            updated.images[slot] = image
+                        } else {
+                            updated.labels.append(label)
+                            updated.images.append(image)
+                        }
+                    }
+                    let result = updated
+                    DispatchQueue.main.async {
+                        guard token === self.sampleFlag, paint === self.paintFlag else { return }
+                        self.pages = result
+                        self.turning = false
+                        self.changingFace = false
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        guard token === self.sampleFlag, paint === self.paintFlag else { return }
+                        self.turning = false
+                        self.changingFace = false
+                        if turn == nil { self.pages = nil; self.previewError = error.localizedDescription }
+                        self.enlarged = false
+                        self.alert = error.localizedDescription
+                    }
                 }
             }
         }
@@ -212,13 +302,13 @@ final class Model: ObservableObject {
     }
 
     func chooseFace(_ choice: BodyFace) {
-        guard !busy else { return }
+        guard !busy, choice != face else { return }
         face = choice
         #if !UI_TEST
         UserDefaults.standard.set(choice.id, forKey: "bodyFace")
         #endif
         clearResults()
-        select(selection, showText: true)
+        if let pages, !pages.file.existing { repaint() }
     }
 
     func chooseColor(_ color: CoverColor) {

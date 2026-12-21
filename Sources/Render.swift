@@ -148,6 +148,22 @@ private func outline(_ plan: Layout, cover: Bool) -> CFDictionary {
     return [children:roots] as CFDictionary
 }
 
+struct PreviewProgress {
+    let indexCount: Int
+    let bodyCount: Int
+    var indexDone = true
+    var bodyDone = true
+    var complete: Bool { indexDone && bodyDone }
+    var extra: (String,Int)?
+    var warnings: [String]?
+}
+
+struct PreviewSource {
+    let initial: PreviewProgress
+    let sample: Int
+    let image: (Bool,Int,BodyFace) throws -> (NSImage,PreviewProgress)
+}
+
 struct ResultFile {
     let url: URL
     let pages: Int
@@ -156,10 +172,11 @@ struct ResultFile {
     let pairs: Int
     let labels: [String]
     let existing: Bool
+    var source: PreviewSource?
 }
 
 struct Converter {
-    static let creator = "墨叶 · 古籍排印 1.4"
+    static let creator = "墨叶 · 古籍排印 1.5"
     let traditional: Bool
     var smart = true
     var cover = true
@@ -178,8 +195,9 @@ struct Converter {
         }
         let book = try Book.read(url, traditional: traditional, check: check)
         progress(0.15,"编排版面")
-        let plan = try Layout(book,smart: smart,check: check)
-        let fonts = try Typecase(face)
+        let plan = try Layout(book,smart: smart,preview: preview,check: check)
+        var fonts = try Typecase(face)
+        var activeFace = face
         let titleFonts = cover && face != .kai ? try Typecase() : fonts
         var bounds = CGRect(x: 0,y: 0,width: 550,height: 778)
         let runningTitle = displayTitle(plan.title)
@@ -189,15 +207,33 @@ struct Converter {
         guard let ctx = CGContext(temp as CFURL, mediaBox: &bounds, meta as CFDictionary) else {
             throw Problem("无法创建 PDF，请检查输出目录权限和磁盘空间。")
         }
-        var indices = preview ? [plan.sample,0] : Array(0..<plan.count)
-        var labels = [plan.poemPage == nil ? "正文" : "诗词","目录"]
-        if preview, let j = plan.notesPage, j+plan.index.count != plan.sample {
+        let sample = preview ? min(plan.sample-plan.index.count,plan.readyBody-1) : 0
+        let importWarnings = book.warnings
+        var coverMissing = Set<String>()
+        func report() -> [String] {
+            var warnings = importWarnings
+            if plan.provisional { warnings.append("超长段落已分段预览，断行和页码请以完整导出为准。") }
+            if let report = fonts.fallbackReport { warnings.append(report) }
+            let missing = fonts.missing.union(coverMissing)
+            if !missing.isEmpty {
+                let codes = missing.sorted().prefix(16).joined(separator: "、")
+                warnings.append("可用字库缺少 \(missing.count) 种字形，已标为 □，未猜补：\(codes)。")
+            }
+            return warnings
+        }
+        func snapshot() -> PreviewProgress {
+            var state = PreviewProgress(indexCount: plan.readyIndex,bodyCount: plan.readyBody,
+                                        indexDone: plan.indexDone,bodyDone: plan.bodyDone)
+            if let j = plan.notesPage, j < state.bodyCount, j != sample { state.extra = ("注释",j) }
+            else if let j = plan.dualPage, j < state.bodyCount, j != sample { state.extra = ("夹注",j) }
+            state.warnings = report()
+            return state
+        }
+        var indices = preview ? [plan.index.count+sample,0] : Array(0..<plan.count)
+        var labels = [plan.poemPage.map { $0 < plan.readyBody } == true ? "诗词" : "正文","目录"]
+        if preview, let (label,j) = snapshot().extra {
             indices.append(j+plan.index.count)
-            labels.append("注释")
-        } else if preview, let j = plan.content.firstIndex(where: { page in page.columns.contains { $0.runs.contains { $0.offset != 0 } } }),
-                  j+plan.index.count != plan.sample {
-            indices.append(j+plan.index.count)
-            labels.append("夹注")
+            labels.append(label)
         }
         var anchors = Set<String>()
         var duplicates = false
@@ -205,7 +241,57 @@ struct Converter {
             labels.insert("封面",at: 0)
             ctx.beginPDFPage(nil)
             titleFonts.cover(runningTitle, author: author, background: preview ? nil : coverColor, in: ctx)
+            coverMissing = titleFonts.missing
             if !preview { ctx.setDestination("p0" as CFString,for: bounds) }
+            ctx.endPDFPage()
+        }
+        func drawLeaf(_ i: Int, in ctx: CGContext) {
+            let toc = i < plan.index.count
+            let page = toc ? (preview ? plan.indexLeaf(i) : plan.index[i]) : plan.content[i-plan.index.count]
+            ctx.beginPDFPage(nil)
+            if !preview { ctx.addDestination("p\(i)" as CFString, at: CGPoint(x: 0,y: 778)) }
+            frame(ctx)
+            for (k,column) in page.columns.enumerated() {
+                let x = 503-CGFloat(k)*41
+                if column.stamp { fonts.stamp(column.layer.rawValue,at: x,in: ctx) }
+                for r in column.runs {
+                    fonts.draw(r, at: x, in: ctx)
+                    if let id=r.link, !preview {
+                        let here=(r.definition ? "n" : "r")+String(id)
+                        let there=(r.definition ? "r" : "n")+String(id)
+                        if !anchors.insert(here).inserted { duplicates=true }
+                        ctx.addDestination(here as CFString,at: CGPoint(x: 0,y: 778))
+                        ctx.setDestination(there as CFString,for: CGRect(x: x-18,y: 778-r.end,width: 36,height: r.end-r.y))
+                    }
+                }
+                if let target = column.target, !preview {
+                    if let sub=column.indexTarget {
+                        ctx.setDestination("p\(sub)" as CFString,for: CGRect(x: x-20,y: 192,width: 40,height: 530))
+                        ctx.setDestination("p\(target+plan.index.count)" as CFString,for: CGRect(x: x-20,y: 56,width: 40,height: 136))
+                    } else {
+                        ctx.setDestination("p\(target+plan.index.count)" as CFString, for: CGRect(x: x-20,y: 56,width: 40,height: 666))
+                    }
+                }
+            }
+            func rail(_ s: String, _ y: CGFloat, _ size: CGFloat, _ space: CGFloat) {
+                let n = s.count
+                let split = units(s)*10>space && n>1
+                let parts = split ? [String(s.prefix((n+1)/2)),String(s.dropFirst((n+1)/2))] : [s]
+                let scale = min(split ? 16 : size,space/(max(1,parts.map(units).max() ?? 1)*1.035))
+                for (j,label) in parts.enumerated() {
+                    fonts.draw(Run(text: label,y: y,size: scale),at: split ? (j==0 ? 59 : 40.5) : 49.75,in: ctx)
+                }
+            }
+            rail(runningTitle,198,21.5,135)
+            rail(page.section,350,14,105)
+            if let kind=page.columns.first(where: { $0.layer != .plain })?.layer {
+                fonts.draw(Run(text: kind.rawValue,y: 466,size: 13,accent: true),at: 49.75,in: ctx)
+            }
+            rail(number(toc ? i+1 : i-plan.index.count+1),516,13,74)
+            if !preview {
+                ctx.setDestination("p0" as CFString, for: CGRect(x: 27,y: 440,width: 45,height: 183))
+                ctx.setDestination("p\(page.back)" as CFString,for: CGRect(x: 27,y: 155,width: 45,height: 285))
+            }
             ctx.endPDFPage()
         }
         do {
@@ -214,55 +300,7 @@ struct Converter {
                 if n % max(1,indices.count/100) == 0 {
                     progress(0.25+0.72*Double(n)/Double(indices.count),"写入 \(n+1) / \(indices.count) 页")
                 }
-                autoreleasepool {
-                    let toc = i < plan.index.count
-                    let page = toc ? plan.index[i] : plan.content[i-plan.index.count]
-                    ctx.beginPDFPage(nil)
-                    if !preview { ctx.addDestination("p\(i)" as CFString, at: CGPoint(x: 0,y: 778)) }
-                    frame(ctx)
-                    for (k,column) in page.columns.enumerated() {
-                        let x = 503-CGFloat(k)*41
-                        if column.stamp { fonts.stamp(column.layer.rawValue,at: x,in: ctx) }
-                        for r in column.runs {
-                            fonts.draw(r, at: x, in: ctx)
-                            if let id=r.link, !preview {
-                                let here=(r.definition ? "n" : "r")+String(id)
-                                let there=(r.definition ? "r" : "n")+String(id)
-                                if !anchors.insert(here).inserted { duplicates=true }
-                                ctx.addDestination(here as CFString,at: CGPoint(x: 0,y: 778))
-                                ctx.setDestination(there as CFString,for: CGRect(x: x-18,y: 778-r.end,width: 36,height: r.end-r.y))
-                            }
-                        }
-                        if let target = column.target, !preview {
-                            if let sub=column.indexTarget {
-                                ctx.setDestination("p\(sub)" as CFString,for: CGRect(x: x-20,y: 192,width: 40,height: 530))
-                                ctx.setDestination("p\(target+plan.index.count)" as CFString,for: CGRect(x: x-20,y: 56,width: 40,height: 136))
-                            } else {
-                                ctx.setDestination("p\(target+plan.index.count)" as CFString, for: CGRect(x: x-20,y: 56,width: 40,height: 666))
-                            }
-                        }
-                    }
-                    func rail(_ s: String, _ y: CGFloat, _ size: CGFloat, _ space: CGFloat) {
-                        let n = s.count
-                        let split = units(s)*10>space && n>1
-                        let parts = split ? [String(s.prefix((n+1)/2)),String(s.dropFirst((n+1)/2))] : [s]
-                        let scale = min(split ? 16 : size,space/(max(1,parts.map(units).max() ?? 1)*1.035))
-                        for (j,label) in parts.enumerated() {
-                            fonts.draw(Run(text: label,y: y,size: scale),at: split ? (j==0 ? 59 : 40.5) : 49.75,in: ctx)
-                        }
-                    }
-                    rail(runningTitle,198,21.5,135)
-                    rail(page.section,350,14,105)
-                    if let kind=page.columns.first(where: { $0.layer != .plain })?.layer {
-                        fonts.draw(Run(text: kind.rawValue,y: 466,size: 13,accent: true),at: 49.75,in: ctx)
-                    }
-                    rail(number(toc ? i+1 : i-plan.index.count+1),516,13,74)
-                    if !preview {
-                        ctx.setDestination("p0" as CFString, for: CGRect(x: 27,y: 440,width: 45,height: 183))
-                        ctx.setDestination("p\(page.back)" as CFString,for: CGRect(x: 27,y: 155,width: 45,height: 285))
-                    }
-                    ctx.endPDFPage()
-                }
+                autoreleasepool { drawLeaf(i,in: ctx) }
             }
             if !preview { CGPDFContextSetOutline(ctx, outline(plan,cover: cover)) }
         } catch { ctx.closePDF(); throw error }
@@ -272,15 +310,37 @@ struct Converter {
         guard let doc = CGPDFDocument(temp as CFURL), doc.numberOfPages == indices.count+(cover ? 1 : 0) else {
             throw Problem("PDF 写入不完整，请检查剩余空间后重试。")
         }
-        var warnings = book.warnings
-        if let report = fonts.fallbackReport { warnings.append(report) }
-        if titleFonts !== fonts { fonts.missing.formUnion(titleFonts.missing) }
-        if !fonts.missing.isEmpty {
-            let codes = fonts.missing.sorted().prefix(16).joined(separator: "、")
-            warnings.append("可用字库缺少 \(fonts.missing.count) 种字形，已标为 □，未猜补：\(codes)。")
+        var result = try save(temp,source: url,preview: preview,pages: plan.count+(cover ? 1 : 0),
+                        entries: plan.itemCount,warnings: report(),pairs: plan.pairs,labels: labels)
+        if preview {
+            // Retain the layout and typecase, not a bitmap or PDF for every leaf.
+            result.source = PreviewSource(initial: snapshot(),sample: sample) { toc,pageIndex,choice in
+                try check()
+                if toc {
+                    if pageIndex >= plan.readyIndex { try plan.extendIndex(through: pageIndex+1,check: check) }
+                } else { try plan.extendBody(through: pageIndex,check: check) }
+                guard (0..<(toc ? plan.readyIndex : plan.readyBody)).contains(pageIndex) else {
+                    throw Problem("预览页码超出范围。")
+                }
+                if activeFace != choice {
+                    fonts = try Typecase(choice)
+                    activeFace = choice
+                }
+                let i = toc ? pageIndex : plan.index.count+pageIndex
+                var box = CGRect(x: 0,y: 0,width: 550,height: 778)
+                let data = NSMutableData()
+                guard (0..<plan.count).contains(i), let consumer = CGDataConsumer(data: data),
+                      let context = CGContext(consumer: consumer,mediaBox: &box,nil)
+                else { throw Problem("无法创建翻页预览。") }
+                drawLeaf(i,in: context)
+                context.closePDF()
+                guard let pdf = PDFDocument(data: data as Data), let page = pdf.page(at: 0) else {
+                    throw Problem("无法读取翻页预览。")
+                }
+                return (page.thumbnail(of: NSSize(width: 1100,height: 1556),for: .mediaBox),snapshot())
+            }
         }
-        return try save(temp,source: url,preview: preview,pages: plan.count+(cover ? 1 : 0),
-                        entries: plan.entries.filter { !$0.bookmarkOnly }.count,warnings: warnings,pairs: plan.pairs,labels: labels)
+        return result
     }
 
     func save(_ temp: URL,source url: URL,preview: Bool,pages: Int,entries: Int,warnings: [String],

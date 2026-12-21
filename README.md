@@ -1,34 +1,46 @@
 # 墨叶 Moye
 
-墨叶是一款 macOS 古籍排版工具，可在本地将 EPUB、TXT、DOCX 和文字版 PDF 批量排印为可检索的竖排 PDF。支持简转繁、诗词分层、双行夹注、书签目录、六款字体和自选封面底色。
+墨叶是一款适用于 macOS 和 Windows 的古籍排版工具，可在本地将 EPUB、TXT、DOCX 和文字版 PDF 批量排印为可检索的竖排 PDF。支持简转繁、诗词分层、双行夹注、书签目录、六款字体和自选封面底色。
 
-**[免费下载 Moye-1.4-Mac.zip](https://github.com/xulianghhu/Moye/releases/download/v1.4/Moye-1.4-Mac.zip)** · 93.62 MiB · [查看发布页](https://github.com/xulianghhu/Moye/releases/tag/v1.4)
+## [墨叶 1.5](https://github.com/xulianghhu/Moye/releases/tag/v1.5) · 免费下载
 
-适用于 **Apple Silicon（M 系列芯片）** 的 Mac，系统要求 **macOS 13 或更高版本**。不支持 Intel Mac。可在苹果菜单  →「关于本机」查看芯片和系统版本。
+| 完整安装包 | 系统要求 | 大小（字节） |
+| --- | --- | ---: |
+| [Mac 版](https://github.com/xulianghhu/Moye/releases/download/v1.5/Moye-1.5-Mac.zip) | Apple Silicon（M 系列），macOS 13 或更高版本；不支持 Intel Mac | 98,200,625 |
+| [Windows 便携版](https://github.com/xulianghhu/Moye/releases/download/v1.5/Moye-1.5-Windows-x64.zip) | Windows 10 1809 或更高版本、Windows 11，x64 | 145,501,642 |
+
+只需下载对应平台的一个 ZIP，无需安装字体或运行环境。GitHub 自动生成的 `Source code` 是源码，不是应用。[旧版 1.4（Mac）](https://github.com/xulianghhu/Moye/releases/tag/v1.4) 仍可下载。
+
+**1.5 新功能**：正文和目录可独立翻页，点击书页放大后也能翻页。换字体保留当前分区和页码。长书仍需读取全文、识别标题和注释，但只先排开篇；翻出已排范围才继续，静置不会后台排完整本。总页数未定时显示「…」，目录页码未定时显示「待排」。点击「生成 PDF」即可完整排印，无需先翻到底。
 
 ## 安装与首次打开
 
-1. 从本页下载 `Moye-1.4-Mac.zip`。GitHub 自动生成的 `Source code` 压缩包是源码，不是可直接打开的应用。
-2. 双击 ZIP 解压，将「墨叶.app」拖到「应用程序」文件夹，再双击打开。
-3. 本版使用临时签名（ad hoc），未经 Apple 公证。若 macOS 提示无法验证开发者，请先确认下载来源并核对下方校验值。仅在确认可信后，前往「系统设置」→「隐私与安全性」，在「安全性」中找到刚被阻止的「墨叶」，点「仍要打开」并按提示确认。
+**Mac**：双击 ZIP 解压，将「墨叶.app」拖到「应用程序」文件夹，再双击打开。本版使用临时签名（ad hoc），未经 Apple 公证。若 macOS 提示无法验证开发者，请先确认下载来源并核对下方校验值。仅在确认可信后，前往「系统设置」→「隐私与安全性」，在「安全性」中找到刚被阻止的「墨叶」，点「仍要打开」并按提示确认。
+
+**Windows**：右键 ZIP →「全部解压」，进入 `Moye` 文件夹双击 `Moye.exe`，不要单独移动 EXE。启动器未签名；已在 Mac 上验证 Qt 界面和导出逻辑并检查 Windows 包，尚未在 Windows 实机启动。
 
 无需关闭系统安全功能。若文件校验不符，或系统报告文件已损坏、含有恶意软件或会损害电脑，请勿继续打开。[Apple 关于安全打开 Mac 应用的说明](https://support.apple.com/zh-cn/102445)
 
 ## 核对下载文件
 
-ZIP 文件大小：98,164,492 字节。若下载到默认的「下载」文件夹，可在「终端」中执行以下命令核对 ZIP（不是解压后的应用）：
+在下载文件夹中核对 ZIP 的 SHA-256（不是解压后的应用）。Mac 用「终端」，Windows 用 PowerShell：
 
 ```sh
-shasum -a 256 ~/Downloads/Moye-1.4-Mac.zip
+shasum -a 256 Moye-1.5-Mac.zip
+```
+
+```powershell
+Get-FileHash .\Moye-1.5-Windows-x64.zip -Algorithm SHA256
 ```
 
 预期 SHA-256：
 
 ```text
-ed711a57319a190f3540a4ebd2df3dd4ec4f6a425339fcdef038d56f1ebfdde3
+66088165c345a141495fd52746685e077f47182ebad54cc5fe9bb175fc39afee  Moye-1.5-Mac.zip
+7de3724efeb48b92eaddfce5c5323b7afc10ecf4285cd62e885c70b8fa2dac19  Moye-1.5-Windows-x64.zip
 ```
 
-安装后无需额外安装字体或运行环境。使用方法见应用菜单「墨叶」→「使用说明」。
+使用方法见 Mac 应用菜单「墨叶」→「使用说明」，或在 Windows 版中按 F1。
 
 ## 从源码构建
 
@@ -38,6 +50,6 @@ ed711a57319a190f3540a4ebd2df3dd4ec4f6a425339fcdef038d56f1ebfdde3
 ./build.sh
 ```
 
-应用和 ZIP 输出至 `build/`。免编译安装包在本仓库的 [Releases](https://github.com/xulianghhu/Moye/releases) 中。
+Mac 应用和 ZIP 输出至 `build/`。详见 [Mac 构建与测试说明](README.txt)、[使用说明](Resources/使用说明.txt)。
 
-详见[构建与测试说明](README.txt)、[使用说明](Resources/使用说明.txt)和[字体来源及许可](Resources/字体来源.txt)。
+Windows 版可使用 Python 3.13、pip 和 ziglang 0.14.1 在 Windows、macOS 或 Linux 上构建。运行 `python Windows/build.py`，便携 ZIP 输出至 `dist/`。详见 [Windows 构建与测试说明](Windows/README.txt)、[使用说明](Windows/使用说明.txt)和[第三方许可](Windows/第三方许可.txt)。两端共用[字体与许可](Resources/字体来源.txt)。

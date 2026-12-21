@@ -130,12 +130,12 @@ private func heading(_ text: String, level: Int, index: Bool, limit: CGFloat = b
     return rows
 }
 
-private func prose(_ text: String) -> [Column] {
-    if let pairs = couplets(text) { return pairs.flatMap(prose) }
+private func prose(_ text: String, continued: Bool = false) -> [Column] {
+    if !continued, let pairs = couplets(text) { return pairs.flatMap { prose($0) } }
     let size: CGFloat = 29.5, pitch = size*1.035
     let small: CGFloat = 14, step = small*1.035
     let verse = text.count <= 24 && !text.contains("【") && !text.contains("（")
-    var cursor = top + (verse ? 0 : pitch)
+    var cursor = top + (continued || verse ? 0 : pitch)
     var rows = [Column](), row = Column()
     func flush() {
         if !row.runs.isEmpty { rows.append(row) }
@@ -267,8 +267,9 @@ private func flow(_ a: [Atom], layer: Layer, size: CGFloat, first: CGFloat,
     return rows
 }
 
-private func typeset(_ article: Article, smart: Bool, check: () throws -> Void) throws -> [Column] {
-    var cols = [Column]()
+private func typeset(_ article: Article, smart: Bool, check: () throws -> Void,
+                     previousLayer: Layer = .plain, carry: Column? = nil) throws -> [Column] {
+    var cols = carry.map { [$0] } ?? []
     let enhanced = smart && (article.annotated || article.genre != nil || article.body.contains { $0.layer != .plain })
     if !article.title.isEmpty {
         let tagged = article.title.hasSuffix("【有序】")
@@ -293,7 +294,7 @@ private func typeset(_ article: Article, smart: Bool, check: () throws -> Void) 
             }
         }
     }
-    var previous = Layer.plain
+    var previous = previousLayer
     for (j,p) in article.body.enumerated() {
         if j%50==0 { try check() }
         let kind=p.layer
@@ -358,33 +359,97 @@ private func typeset(_ article: Article, smart: Bool, check: () throws -> Void) 
     return cols
 }
 
-struct Layout {
+final class Layout {
     var content = [Leaf]()
     var index = [Leaf]()
     var entries = [Entry]()
     var pairs = 0
     var poemPage: Int?
     var notesPage: Int?
+    var dualPage: Int?
     let title: String
+    private var remaining = [Article]()
+    private var part = 0
+    private var passage = 0
+    private var offset: String.Index?
+    private var section = "正文"
+    private var sections = false
+    private var names = [String:Int]()
+    private var bookmarked = Set<Layer>()
+    private var starts = [Int:Int]()
+    private var menu = [Entry]()
+    private var numbered = false
+    private var overview = false
+    private var menuCursor = 0
+    private var pending = ArraySlice<Column>()
+    private var approximateFrom: Int?
+    var provisional: Bool { approximateFrom != nil }
+    private let smart: Bool
+    var bodyDone: Bool { part == remaining.count }
+    var indexDone: Bool { menuCursor == menu.count && pending.isEmpty }
+    var readyBody: Int { content.count - (bodyDone ? 0 : 1) }
+    var itemCount: Int { menu.isEmpty ? entries.filter { !$0.bookmarkOnly }.count : menu.count }
     var count: Int { index.count+content.count }
     var sample: Int {
         index.count + (poemPage ?? content.prefix(12).firstIndex { $0.columns.count >= 4 } ?? 0)
     }
 
-    init(_ book: Book, smart: Bool = true, check: () throws -> Void) throws {
+    init(_ book: Book, smart: Bool = true, preview: Bool = false, check: () throws -> Void) throws {
         title = book.title
-        var section = "正文"
+        self.smart = smart
         let (parts,links) = try articles(book,smart: smart,check: check)
         pairs = links
-        let sections = parts.contains { $0.level > 1 }
-        let names = Dictionary(grouping: parts,by: \.cleanTitle).mapValues(\.count)
+        sections = parts.contains { $0.level > 1 }
+        names = Dictionary(grouping: parts,by: \.cleanTitle).mapValues(\.count)
+        if preview {
+            remaining = parts
+            numbered = smart && (pairs>0 || parts.contains(where: \.isPoem))
+            for (i,p) in parts.enumerated() {
+                try check()
+                menu += headings(p,page: i)
+            }
+            if menu.isEmpty { menu = [Entry(title: title,level: 1,page: 0)] }
+            let roots = menu.filter { $0.level == 1 }
+            overview = numbered && menu.count>22 && (2...10).contains(roots.count) && menu.first?.level==1
+            index = [Leaf(section: "目錄",columns: [Column(runs: [Run(text: "目錄",y: 96,size: 31)])])]
+            if overview {
+                for e in roots {
+                    let scale = min(28,420/(max(1,units(e.title))*1.035))
+                    index[0].columns.append(Column(runs: [Run(text: e.title,y: 114,size: scale)],target: e.page))
+                }
+            }
+            try extendIndex(through: 1,check: check)
+            try extendBody(through: 7,check: check)
+            return
+        }
         for p in parts {
             try check()
+            let rows = try typeset(p,smart: smart,check: check)
+            try append(p,rows: rows,first: true)
+        }
+        makeIndex()
+    }
+
+    private func headings(_ p: Article, page: Int) -> [Entry] {
+        var result = [Entry]()
+        let label = p.cleanTitle.isEmpty ? p.title : p.cleanTitle
+        if !p.volume.isEmpty { result.append(Entry(title: p.volume,level: max(1,p.level-1),page: page)) }
+        if p.level > 0 {
+            var sub = p.body.first(where: { $0.layer == .subtitle })?.text ?? ""
+            if sub.isEmpty && names[label,default: 0]>1, let poem=p.body.first(where: { $0.layer.poem }) {
+                sub=String(removingNotes(poem.text,links: p.links).prefix(while: { !"，。！？；、".contains($0) }).prefix(9))
+            }
+            result.append(Entry(title: label,level: p.level,page: page,sub: removingNotes(sub,links: p.links)))
+        }
+        return result
+    }
+
+    private func append(_ p: Article, rows: [Column], first: Bool) throws {
+        if first {
             let major = p.level == 1 || !p.volume.isEmpty
             let enhanced = p.genre != nil || p.annotated
             let label = p.cleanTitle.isEmpty ? p.title : p.cleanTitle
             if major || enhanced { section = label }
-            let rows = try typeset(p,smart: smart,check: check)
             let used = content.last?.columns.count ?? 0
             let keep = rows.lastIndex(where: { $0.layer.poem }).map { $0+1 } ?? 0
             let titleRows = rows.prefix { $0.layer == .plain }.prefix(1).count
@@ -392,29 +457,135 @@ struct Layout {
                 || (keep>0 && keep<=11 && 11-used<keep) || (p.level>0 && 11-used<=titleRows) {
                 content.append(Leaf(section: section))
             }
-            if !p.volume.isEmpty { entries.append(Entry(title: p.volume,level: max(1,p.level-1),page: content.count-1)) }
-            if p.level > 0 {
-                var sub = p.body.first(where: { $0.layer == .subtitle })?.text ?? ""
-                if sub.isEmpty && p.isPoem && names[label,default: 0]>1, let poem=p.body.first(where: { $0.layer.poem }) {
-                    sub=String(removingNotes(poem.text,links: p.links).prefix(while: { !"，。！？；、".contains($0) }).prefix(9))
-                }
-                entries.append(Entry(title: label,level: p.level,page: content.count-1,sub: removingNotes(sub,links: p.links)))
-            }
-            var bookmarked = Set<Layer>()
-            for (k,row) in rows.enumerated() {
-                let filled=content[content.count-1].columns.count
-                if filled==11 || (filled==10 && row.stamp && k+1<rows.count && rows[k+1].layer == row.layer) {
-                    content.append(Leaf(section: section))
-                }
-                if row.layer.poem && poemPage==nil { poemPage=content.count-1 }
-                if row.layer == .notes && notesPage==nil && poemPage != nil { notesPage=content.count-1 }
-                if row.stamp && p.level>0 && bookmarked.insert(row.layer).inserted {
-                    entries.append(Entry(title: row.layer.rawValue,level: p.level+1,page: content.count-1,bookmarkOnly: true))
-                }
-                content[content.count-1].columns.append(row)
-            }
-            if content.count > 40000 || entries.count > 80000 { throw Problem("页数或目录条目过多，请分卷处理。") }
+            if remaining.isEmpty { entries += headings(p,page: content.count-1) }
+            else { starts[part] = content.count-1 }
+            bookmarked.removeAll()
         }
+        for (k,row) in rows.enumerated() {
+            let filled=content[content.count-1].columns.count
+            if filled==11 || (filled==10 && row.stamp && k+1<rows.count && rows[k+1].layer == row.layer) {
+                content.append(Leaf(section: section))
+            }
+            if row.layer.poem && poemPage==nil { poemPage=content.count-1 }
+            if dualPage == nil && row.runs.contains(where: { $0.offset != 0 }) { dualPage=content.count-1 }
+            if row.layer == .notes && notesPage==nil && poemPage != nil { notesPage=content.count-1 }
+            if row.stamp && p.level>0 && bookmarked.insert(row.layer).inserted {
+                entries.append(Entry(title: row.layer.rawValue,level: p.level+1,page: content.count-1,bookmarkOnly: true))
+            }
+            content[content.count-1].columns.append(row)
+        }
+        if content.count > 40000 || entries.count > 80000 { throw Problem("页数或目录条目过多，请分卷处理。") }
+    }
+
+    // A partial last leaf can still accept text, including a joined footnote.
+    // Keep it private until a subsequent column fixes the page boundary.
+    func extendBody(through requested: Int, check: () throws -> Void) throws {
+        guard requested >= readyBody else { return }
+        let goal = max(requested+1,readyBody+8)
+        while !bodyDone && readyBody < goal {
+            try check()
+            let original = remaining[part]
+            let first = passage == 0 && offset == nil
+            let previous = offset != nil ? original.body[passage].layer : passage>0 ? original.body[passage-1].layer : .plain
+            var piece = original
+            if !first { piece.title = ""; piece.volume = "" }
+            piece.body = []
+            var budget = 1024
+            let continued = offset != nil
+            while passage < original.body.count && budget > 0 && piece.body.count < 32 {
+                let p = original.body[passage]
+                let start = offset ?? p.text.startIndex
+                let end = p.text.index(start,offsetBy: 1536,limitedBy: p.text.endIndex) ?? p.text.endIndex
+                if end != p.text.endIndex || offset != nil {
+                    if !piece.body.isEmpty { break }
+                    var s = String(p.text[start..<end])
+                    if end != p.text.endIndex, p.layer == .verse, let stop = s.lastIndex(where: { "。！？".contains($0) }) {
+                        s = String(s[...stop])
+                    } else if end != p.text.endIndex && p.layer == .plain && !original.annotated {
+                        // Leave lookahead for punctuation and paired marginalia at the boundary.
+                        let rows = prose(s,continued: continued)
+                        var length = 0, safe = 0, depth = 0
+                        for row in rows.dropLast(2) {
+                            for run in row.runs {
+                                for c in run.text {
+                                    if "【（(〔".contains(c) { depth += 1 }
+                                    if "】）)〕".contains(c) { depth = max(0,depth-1) }
+                                    length += 1
+                                }
+                            }
+                            if depth == 0 { safe = length }
+                        }
+                        if safe > 0 { s = String(s.prefix(safe)) }
+                        else if approximateFrom == nil { approximateFrom = part }
+                    } else if end != p.text.endIndex {
+                        if approximateFrom == nil { approximateFrom = part }
+                    }
+                    piece.body.append(Passage(text: s,layer: p.layer))
+                    let next = p.text.index(start,offsetBy: s.count)
+                    offset = next == p.text.endIndex ? nil : next
+                    if offset == nil { passage += 1 }
+                    break
+                }
+                piece.body.append(p)
+                budget -= p.text.count
+                passage += 1
+            }
+            let join = previous == .notes && piece.body.first?.layer == .notes && !continued
+            let carry = join ? content[content.count-1].columns.removeLast() : nil
+            let rows: [Column]
+            if continued, let p = piece.body.first, p.layer == .plain && !original.annotated {
+                rows = prose(p.text,continued: true)
+            } else {
+                rows = try typeset(piece,smart: smart,check: check,previousLayer: previous,carry: carry)
+            }
+            try append(original,rows: rows,first: first)
+            if passage == original.body.count { part += 1; passage = 0 }
+        }
+    }
+
+    // Preview targets are article ordinals. Page numbers become known independently
+    // as the user requests body pages, so opening the index never lays out the body.
+    func extendIndex(through requested: Int, check: () throws -> Void) throws {
+        while !indexDone && index.count <= requested+1 {
+            try check()
+            if pending.isEmpty {
+                let e = menu[menuCursor]
+                menuCursor += 1
+                if overview && e.level == 1 {
+                    guard menuCursor < menu.count, menu[menuCursor].level > 1 else { continue }
+                    index.append(Leaf(section: e.title))
+                }
+                var rows = heading(e.title,level: e.level,index: true,limit: numbered ? (e.sub.isEmpty ? 580 : 420) : bottom)
+                if numbered {
+                    if !e.sub.isEmpty {
+                        rows[rows.count-1].runs.append(Run(text: e.sub,y: 438,size: min(17,144/(max(1,units(e.sub))*1.035))))
+                    }
+                    rows[rows.count-1].target = e.page
+                }
+                pending = rows[...]
+            }
+            if index[index.count-1].columns.count == 11 {
+                index.append(Leaf(section: index[index.count-1].section))
+            }
+            index[index.count-1].columns.append(pending.removeFirst())
+        }
+    }
+
+    var readyIndex: Int { index.count - (indexDone ? 0 : 1) }
+
+    func indexLeaf(_ i: Int) -> Leaf {
+        var leaf = index[i]
+        if numbered {
+            for j in leaf.columns.indices {
+                guard let target = leaf.columns[j].target else { continue }
+                let page = target > (approximateFrom ?? Int.max) ? "待排" : starts[target].map { number($0+1) } ?? "待排"
+                leaf.columns[j].runs.append(Run(text: page,y: 611,size: 16,accent: true))
+            }
+        }
+        return leaf
+    }
+
+    private func makeIndex() {
         if entries.isEmpty { entries.append(Entry(title: title, level: 1, page: 0)) }
         index = [Leaf(section: "目錄", columns: [Column(runs: [Run(text: "目錄", y: 96, size: 31)])])]
         let numbered = smart && (pairs>0 || poemPage != nil)
