@@ -4,6 +4,8 @@
 
 ## [墨叶 1.5.1](https://github.com/xulianghhu/Moye/releases/tag/v1.5.1) · 构建 13 · 免费下载
 
+[查看更新日志](CHANGELOG.md) · [所有正式版本](https://github.com/xulianghhu/Moye/releases)
+
 | 完整安装包 | 系统要求 | 大小（字节） |
 | --- | --- | ---: |
 | [Mac 版](https://github.com/xulianghhu/Moye/releases/download/v1.5.1/Moye-1.5.1-Mac.zip) | Apple Silicon（M 系列），macOS 13 或更高版本；不支持 Intel Mac | 128,642,046 |
