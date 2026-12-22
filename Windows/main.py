@@ -15,12 +15,17 @@ def batch(args):
     parser = argparse.ArgumentParser()
     parser.add_argument("--traditional", action="store_true")
     parser.add_argument("--no-cover", action="store_true")
+    parser.add_argument("--vermilion", action="store_true")
+    parser.add_argument("--wood", dest="vermilion", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--half-rail", action="store_true")
+    parser.add_argument("--omit-copyright", action="store_true")
     parser.add_argument("--font", default="kai", choices=list(FACES))
     parser.add_argument("folder", type=Path)
     parser.add_argument("paths", type=Path, nargs="+")
     cfg = parser.parse_args(args)
     files, errors = scan(cfg.paths, lambda: None)
-    opt = Options(cfg.traditional, cover=not cfg.no_cover, face=cfg.font)
+    opt = Options(cfg.traditional, cover=not cfg.no_cover, face=cfg.font, vermilion=cfg.vermilion,
+                  half_rail=cfg.half_rail, omit_copyright=cfg.omit_copyright)
     for path in files:
         try:
             result = export(path, cfg.folder, opt)

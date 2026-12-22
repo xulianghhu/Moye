@@ -1,4 +1,6 @@
-墨叶 Windows 1.5 · 第三方组件
+墨叶 Windows 1.5.1 · 第三方组件
+
+KindleReader.exe：独立的 LGPL-3.0-or-later 程序，使用 libmobi 0.12（无加密模块）与其附带的 miniz。完整组件源码、构建入口、来源和许可证见 Resources/Kindle。
 
 应用使用未修改的动态库，可用接口兼容的替代版本重新链接或替换这些库。允许为调试对 LGPL 库所作的修改而进行逆向工程。Qt 及其 Python 绑定按 LGPLv3 使用，非商业许可证版本；仅分发实际使用的组件。适用条款见本目录 LGPL-3.0.txt、GPL-3.0.txt。对应开源版本：
 Qt 6.9.3 / QtBase，Copyright The Qt Company Ltd. and other contributors

@@ -13,9 +13,9 @@ enum Genre {
 }
 
 enum Layer: String {
-    case plain = "", lyric = "詞作", verse = "詩作", original = "原文", subtitle = "小題"
+    case plain = "", lyric = "詞作", verse = "詩作", runningVerse = "連排詩", original = "原文", subtitle = "小題"
     case prelude = "題序", summary = "段意", explanation = "說明", review = "集評", notes = "注釋", source = "出處"
-    var poem: Bool { self == .lyric || self == .verse }
+    var poem: Bool { self == .lyric || self == .verse || self == .runningVerse }
     var stamp: Bool {
         switch self {
         case .prelude,.summary,.explanation,.review,.notes: return true
@@ -36,9 +36,54 @@ struct Article {
     var volume = ""
     var body = [Passage]()
     var links = [String:Int]()
+    var volumeWork = false
+    var imprint: Imprint?
+    var origin = 0
+    var byline = ""
+    var inlineAuthor = false
     var cleanTitle: String { removingNotes(title,links: links) }
     var isPoem: Bool { body.contains { $0.layer.poem } }
     var annotated: Bool { !links.isEmpty }
+}
+
+// Only the title of a confirmed work within a volume has a removable identifier.
+struct Imprint {
+    let prefix: String
+    let title: String
+    let byline: String
+    let label: String
+    private static let pattern = try! NSRegularExpression(pattern:
+        #"^卷\s*([0-9０-９]{1,4}|[〇零一二三四五六七八九十百千兩两]+)\s*[_＿－-]\s*([0-9０-９]{1,4}|[〇零一二三四五六七八九十百千兩两]+)\s*【([^【】]+)】\s*((?:\p{Han}[\p{Han}\p{Co}a-zA-Z0-9]{0,9})?)$"#)
+
+    static func name(_ s: String) -> Bool {
+        (2...10).contains(s.count) && s.unicodeScalars.allSatisfy { $0.properties.isIdeographic }
+    }
+
+    init?(_ article: Article) {
+        let s = article.title
+        guard article.volumeWork, !markers(s).contains(where: { article.links[$0.0] != nil }),
+              let m = Self.pattern.firstMatch(in: s,range: NSRange(s.startIndex...,in: s)),
+              let start = s.firstIndex(of: "【") else { return nil }
+        func part(_ i: Int) -> String { (s as NSString).substring(with: m.range(at: i)) }
+        func numeral(_ raw: String) -> String {
+            guard let n = Int(raw.folding(options: .widthInsensitive,locale: nil)) else { return raw }
+            if n == 0 { return "零" }
+            var text = "", zero = false
+            for (power,unit) in [(1000,"千"),(100,"百"),(10,"十"),(1,"")] {
+                let d = n/power%10
+                if d == 0 { zero = !text.isEmpty; continue }
+                if zero { text += "零"; zero = false }
+                if !(power == 10 && d == 1 && text.isEmpty) { text += number(d) }
+                text += unit
+            }
+            return text
+        }
+        prefix = String(s[...start])
+        title = part(3)
+        byline = part(4)
+        guard !title.trim.isEmpty else { return nil }
+        label = "卷\(numeral(part(1)))·\(numeral(part(2)))　\(title)" + (byline.isEmpty ? "" : "　"+byline)
+    }
 }
 
 let notePattern = try! NSRegularExpression(pattern: #"\[[0-9]{1,3}\]|\([0-9]{1,3}\)|〔[0-9]{1,3}〕|［[0-9]{1,3}］|（[0-9]{1,3}）|【[0-9]{1,3}】"#)
@@ -156,7 +201,8 @@ private func classify(_ article: inout Article) {
         else if previous == .notes && annotated && !hasRef && !genrePoem {
             kind = .notes
         } else if genrePoem && !afterWork {
-            if j==0 && plain.count<=18 && !plain.contains(where: { "，。！？；".contains($0) }) && article.body.count>1 {
+            if j==0 && plain.count<=18 && !plain.contains(where: { "，。！？；".contains($0) }) && article.body.count>1 &&
+                !([4,5,7].contains(plain.count) && article.body[1].text.prefix(while: { !"，。！？；".contains($0) }).count == plain.count) {
                 kind = .subtitle
             } else if j==0 && (article.cleanTitle.hasSuffix("序") ||
                                 ["此詞。","此词。","此詩。","此诗。","時作。","时作。","為作。","为作。"].contains(where: plain.hasSuffix))
@@ -194,23 +240,72 @@ private func classify(_ article: inout Article) {
     article.body = parts
 }
 
-func articles(_ book: Book, smart: Bool, check: () throws -> Void) throws -> ([Article],Int) {
+// Only join metrical runs inside a single numbered work. A byline, note,
+// preface or change of metre ends the run rather than being absorbed into it.
+private func joinVerse(_ body: [Passage]) -> [Passage] {
+    var result = [Passage]()
+    var start = 0, meter = 0, phrases = 0
+    func finish(_ end: Int) {
+        if phrases >= 4 && body[start..<end].contains(where: { $0.text.contains("，") }) {
+            result.append(Passage(text: body[start..<end].map(\.text).joined(),layer: .runningVerse))
+        } else {
+            result += body[start..<end]
+        }
+        start = end
+        meter = 0
+        phrases = 0
+    }
+    for (i,p) in body.enumerated() {
+        var length = 0, width = 0, count = 0
+        var valid = p.layer == .plain || p.layer == .verse
+        for c in p.text {
+            if "，。！？；".contains(c) {
+                if width == 0 { width = length }
+                guard [4,5,7].contains(width), width == length else { valid = false; break }
+                count += 1
+                length = 0
+            } else if c == "□" || c.unicodeScalars.first?.properties.isIdeographic == true {
+                length += 1
+                if length > 7 { valid = false; break }
+            } else { valid = false; break }
+        }
+        if !valid || count == 0 || length > 1 {
+            finish(i)
+            result.append(p)
+            start = i+1
+            continue
+        }
+        if meter != width { finish(i) }
+        meter = width
+        phrases += count
+        if length == 1 { finish(i+1) }
+    }
+    finish(body.count)
+    return result
+}
+
+func articles(_ book: Book, smart: Bool, wood: Bool = false, check: () throws -> Void) throws -> ([Article],Int) {
     var result = [Article]()
     for p in book.lines {
         if p.level > 0 {
-            result.append(Article(title: p.text,level: p.level))
+            result.append(Article(title: p.text,level: p.level,origin: p.origin))
         } else {
-            if result.isEmpty { result.append(Article()) }
+            if result.isEmpty { result.append(Article(origin: p.origin)) }
             result[result.count-1].body.append(Passage(text: p.text))
         }
     }
     guard smart else { return (result,0) }
     var grouped = [Article]()
-    var genre: Genre?
-    var parentLevel: Int?
+    var genre = book.initialGenre
+    var parentLevel: Int? = genre == nil ? nil : 1
     var nested = false
-    for var a in result {
-        if let g=Genre(a.title) {
+    for (i,original) in result.enumerated() {
+        var a = original
+        // A title page named 詩集 or 詞集 is not a genre section above the volumes.
+        if a.title.volumeHeading || (i == 0 && a.title == book.title && result.count > 1 && result[1].title.volumeHeading) {
+            genre=nil
+            parentLevel=nil
+        } else if let g=Genre(a.title) {
             genre=g
             parentLevel=a.level
             nested=false
@@ -224,7 +319,7 @@ func articles(_ book: Book, smart: Bool, check: () throws -> Void) throws -> ([A
             }
         }
         a.genre=genre
-        if let prior=grouped.last, prior.body.isEmpty, a.level>0 {
+        if let prior=grouped.last, prior.body.isEmpty, a.level>0, !a.title.volumeHeading, !a.title.numberedWork {
             if Genre(prior.title) != nil && Genre(a.title)==nil {
                 a.volume=prior.title
                 grouped.removeLast()
@@ -245,6 +340,45 @@ func articles(_ book: Book, smart: Bool, check: () throws -> Void) throws -> ([A
         grouped.append(a)
     }
     let pairs = try attachNotes(&grouped,check: check)
-    for i in grouped.indices { try check(); classify(&grouped[i]) }
+    var inVolume = book.initialVolume
+    for i in grouped.indices {
+        try check()
+        if grouped[i].level == 1 { inVolume = grouped[i].title.volumeHeading }
+        if inVolume, grouped[i].genre == nil, grouped[i].title.numberedWork {
+            grouped[i].volumeWork = true
+            if wood || !grouped[i].title.contains("】") {
+                // Some EPUB headings continue on the next line, up to the matching bracket.
+                if !grouped[i].title.contains("】"), let next = grouped[i].body.first,
+                   next.layer == .plain, next.text.count <= 120, next.text.contains("】") {
+                    var candidate = grouped[i]
+                    candidate.title += next.text
+                    if Imprint(candidate) != nil {
+                        grouped[i].title = candidate.title
+                        grouped[i].body.removeFirst()
+                    }
+                }
+            }
+            let edition = Imprint(grouped[i])
+            if wood { grouped[i].imprint = edition }
+            if let name = edition?.byline, !name.isEmpty {
+                grouped[i].inlineAuthor = true
+                grouped[i].byline = name
+            }
+        }
+        classify(&grouped[i])
+        if grouped[i].volumeWork && grouped[i].title.contains("】") {
+            grouped[i].body = joinVerse(grouped[i].body)
+        }
+        let a = grouped[i]
+        if !a.inlineAuthor, !a.title.isEmpty, a.body.count > 1,
+           a.volumeWork || a.genre == .poetry || a.genre == .ci || (a.genre == nil && a.isPoem),
+           a.body[0].layer == .plain || a.body[0].layer == .subtitle {
+            let name = a.body[0].text
+            let labelled = name.range(of: #"^(?:作者|詞|词|詩|诗)[：:]\s*\p{Han}{2,8}$"#,options: .regularExpression) != nil
+            let short = (2...3).contains(name.count) && Imprint.name(name) &&
+                a.body[1].text.prefix(while: { !"，。！？；".contains($0) }).count != name.count
+            if labelled || (short && (a.volumeWork || a.isPoem)) { grouped[i].byline = name }
+        }
+    }
     return (grouped,pairs)
 }

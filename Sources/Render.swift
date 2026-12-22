@@ -2,20 +2,34 @@ import CoreText
 import PDFKit
 
 private let sealInk = CGColor(red: 0.59,green: 0.15,blue: 0.09,alpha: 1)
+private let woodRed = CGColor(red: 0.722,green: 0.196,blue: 0.141,alpha: 1)
+private let woodInk = CGColor(red: 0.149,green: 0.141,blue: 0.129,alpha: 1)
+private let woodLight = CGColor(gray: 0.41,alpha: 1)
 
 final class Typecase {
     private var fonts = [CTFont]()
     private var cache = [Character:(Int, CGGlyph)]()
+    private var stops = [Character:CGGlyph]()
     private let face: BodyFace
     private var fallback = Set<Character>()
     var missing = Set<String>()
-    init(_ face: BodyFace = .kai) throws {
+    init(_ face: BodyFace = .kai, style: Punctuation = .original) throws {
         self.face = face
-        for name in face.resources {
+        for name in face.resources + (style == .original ? [] : ["InkWood"]) {
             guard let url = Bundle.main.url(forResource: name, withExtension: "ttf"),
                   let data = CGDataProvider(url: url as CFURL), let font = CGFont(data)
             else { throw Problem("无法读取内置字库 \(name)，请重新解压完整应用。") }
             fonts.append(CTFontCreateWithGraphicsFont(font, 1, nil, nil))
+        }
+        if style != .original, let marks = fonts.last {
+            let needed = quotationMarks.union(redStops).union("…—《》【】（）()〔〕")
+            for c in needed {
+                var code = c.utf16.first!, id = CGGlyph()
+                guard CTFontGetGlyphsForCharacters(marks,&code,&id,1), id != 0 else {
+                    throw Problem("\(style.title)字库不完整，请重新解压应用。")
+                }
+                stops[c] = id
+            }
         }
     }
     var fallbackReport: String? {
@@ -78,6 +92,8 @@ final class Typecase {
             return
         }
         if run.accent { ctx.setFillColor(sealInk) }
+        if run.wood { ctx.setFillColor(woodInk) }
+        if run.invisible { ctx.setTextDrawingMode(.invisible) }
         ctx.translateBy(x: x+run.offset, y: 778-run.y)
         ctx.rotate(by: -.pi/2)
         ctx.scaleBy(x: run.size, y: run.size)
@@ -90,22 +106,67 @@ final class Typecase {
             ids.removeAll(keepingCapacity: true)
             points.removeAll(keepingCapacity: true)
         }
+        var bookStart: CGFloat?
+        let waves = run.wood && !run.invisible && run.text.contains("《") && run.text.contains("》")
+        func wave(from start: CGFloat, to end: CGFloat) {
+            let steps = max(1,Int(((end-start)*4).rounded()))
+            let step = (end-start)/CGFloat(steps)
+            ctx.setLineWidth(0.021)
+            ctx.setStrokeColor(woodLight)
+            ctx.move(to: CGPoint(x: start,y: -0.554))
+            for j in 0..<steps {
+                ctx.addQuadCurve(to: CGPoint(x: start+CGFloat(j+1)*step,y: -0.554),
+                                 control: CGPoint(x: start+(CGFloat(j)+0.5)*step,y: j%2==0 ? -0.49 : -0.618))
+            }
+            ctx.strokePath()
+        }
+        var previous: Character?
         for c in run.text {
             if !c.isWhitespace {
-                let (font,id) = glyph(c)
-                if font != index { send(); index = font }
-                ids.append(id)
-                points.append(CGPoint(x: cursor,y: 0))
+                if run.quote || (run.wood && !quotationMarks.contains(c) && useStop(c,after: previous)),
+                   var mark = stops[c], let font = fonts.last {
+                    send()
+                    ctx.saveGState()
+                    if redStops.contains(c) { ctx.setFillColor(woodRed) }
+                    else {
+                        ctx.setFillColor(woodLight)
+                        if waves && c == "《" {
+                            bookStart = cursor+advance(c,true)*1.035
+                            ctx.setTextDrawingMode(.invisible)
+                        } else if c == "》", let start = bookStart {
+                            ctx.setTextDrawingMode(.invisible)
+                            wave(from: start,to: cursor)
+                            bookStart = nil
+                        }
+                    }
+                    var point = CGPoint(x: cursor,y: 0)
+                    CTFontDrawGlyphs(font,&mark,&point,1,ctx)
+                    ctx.restoreGState()
+                } else {
+                    let (font,id) = glyph(c)
+                    if font != index { send(); index = font }
+                    ids.append(id)
+                    points.append(CGPoint(x: cursor,y: 0))
+                }
             }
-            cursor += width(c)*1.035
+            if !run.quote { cursor += advance(c,run.wood,after: previous)*1.035 }
+            previous = c
         }
         send()
+        if run.wave { wave(from: 0,to: cursor) }
     }
 }
 
-private func frame(_ ctx: CGContext) {
+private func frame(_ ctx: CGContext, fold: CGFloat? = nil) {
     ctx.setStrokeColor(gray: 0.15, alpha: 1)
     ctx.setFillColor(gray: 0.15, alpha: 1)
+    if let fold {
+        // The media box cuts the rail on its axis. Reflect the rules only.
+        ctx.saveGState()
+        ctx.translateBy(x: fold,y: 0)
+        if fold > 0 { ctx.scaleBy(x: -1,y: 1) }
+        ctx.translateBy(x: -49.75,y: 0)
+    }
     ctx.stroke(CGRect(x: 21.5, y: 51, width: 507, height: 676), width: 3)
     ctx.stroke(CGRect(x: 26.5, y: 56, width: 497, height: 666), width: 1)
     ctx.setLineWidth(0.45)
@@ -124,6 +185,7 @@ private func frame(_ ctx: CGContext) {
         ctx.closePath()
         ctx.fillPath()
     }
+    if fold != nil { ctx.restoreGState() }
 }
 
 private func outline(_ plan: Layout, cover: Bool) -> CFDictionary {
@@ -161,7 +223,19 @@ struct PreviewProgress {
 struct PreviewSource {
     let initial: PreviewProgress
     let sample: Int
+    var indexSample = 0
+    var plan: Layout?
+    var raw: Book?
+    var settings: PreviewSettings?
+    var jump: ((Int,CGPoint,() throws -> Void) throws -> Int?)?
     let image: (Bool,Int,BodyFace) throws -> (NSImage,PreviewProgress)
+}
+
+struct PreviewSettings: Equatable {
+    let smart: Bool
+    let traditional: Bool
+    let style: Punctuation
+    let omit: Bool
 }
 
 struct ResultFile {
@@ -176,12 +250,22 @@ struct ResultFile {
 }
 
 struct Converter {
-    static let creator = "墨叶 · 古籍排印 1.5"
+    static let creator = "墨叶 · 古籍排印 1.5.1"
     let traditional: Bool
     var smart = true
     var cover = true
     var coverColor = CoverColor.blue
     var face = BodyFace.kai
+    var style = Punctuation.original
+    var halfRail = false
+    var omitCopyright = false
+    var cachedBook: Book?
+    var cachedLayout: Layout?
+    var bodyAnchor: Int?
+    var indexAnchor: Int?
+    var delta = 0
+    var localPosition: Int?
+    var previewCheck: (() throws -> Void)?
     var check: () throws -> Void = {}
     var progress: (Double, String) -> Void = { _,_ in }
 
@@ -190,13 +274,16 @@ struct Converter {
         progress(0.01,"读取文档")
         let temp = directory.appendingPathComponent(".\(UUID().uuidString).pdf")
         defer { if FileManager.default.fileExists(atPath: temp.path) { try? FileManager.default.removeItem(at: temp) } }
-        if url.pathExtension.lowercased()=="pdf", let result=try updateCover(url,temp: temp,preview: preview) {
+        if cachedBook == nil, url.pathExtension.lowercased()=="pdf", let result=try updateCover(url,temp: temp,preview: preview) {
             return result
         }
-        let book = try Book.read(url, traditional: traditional, check: check)
+        let raw = try cachedBook ?? Book.read(url,inspectCopyright: preview || omitCopyright,check: check)
+        let book = try raw.prepared(traditional: traditional,omitCopyright: omitCopyright,check: check)
         progress(0.15,"编排版面")
-        let plan = try Layout(book,smart: smart,preview: preview,check: check)
-        var fonts = try Typecase(face)
+        let plan = try cachedLayout ?? Layout(book,smart: smart,preview: preview,style: style,halfRail: halfRail,check: check)
+        let sample = try bodyAnchor.map { try plan.bodyPage(near: $0,delta: delta,check: check) } ?? 0
+        let indexSample = try plan.indexPage(near: indexAnchor,check: check)
+        var fonts = try Typecase(face,style: style)
         var activeFace = face
         let titleFonts = cover && face != .kai ? try Typecase() : fonts
         var bounds = CGRect(x: 0,y: 0,width: 550,height: 778)
@@ -207,7 +294,6 @@ struct Converter {
         guard let ctx = CGContext(temp as CFURL, mediaBox: &bounds, meta as CFDictionary) else {
             throw Problem("无法创建 PDF，请检查输出目录权限和磁盘空间。")
         }
-        let sample = preview ? min(plan.sample-plan.index.count,plan.readyBody-1) : 0
         let importWarnings = book.warnings
         var coverMissing = Set<String>()
         func report() -> [String] {
@@ -229,7 +315,7 @@ struct Converter {
             state.warnings = report()
             return state
         }
-        var indices = preview ? [plan.index.count+sample,0] : Array(0..<plan.count)
+        var indices = preview ? [plan.index.count+sample,indexSample] : Array(plan.index.indices)
         var labels = [plan.poemPage.map { $0 < plan.readyBody } == true ? "诗词" : "正文","目录"]
         if preview, let (label,j) = snapshot().extra {
             indices.append(j+plan.index.count)
@@ -245,14 +331,18 @@ struct Converter {
             if !preview { ctx.setDestination("p0" as CFString,for: bounds) }
             ctx.endPDFPage()
         }
-        func drawLeaf(_ i: Int, in ctx: CGContext) {
+        func drawLeaf(_ i: Int, in ctx: CGContext, body: Leaf? = nil) {
             let toc = i < plan.index.count
-            let page = toc ? (preview ? plan.indexLeaf(i) : plan.index[i]) : plan.content[i-plan.index.count]
+            let page = toc ? (preview ? plan.indexLeaf(i) : plan.index[i]) : (body ?? plan.content[i-plan.index.count])
             ctx.beginPDFPage(nil)
             if !preview { ctx.addDestination("p\(i)" as CFString, at: CGPoint(x: 0,y: 778)) }
-            frame(ctx)
+            let fold = plan.halfRail ? plan.foldedRail(i) : nil
+            let verso = localPosition.map { !$0.isMultiple(of: 2) } ?? (fold?.verso == true)
+            let center: CGFloat = fold == nil ? 49.75 : (verso ? 550 : 0)
+            let right: CGFloat = fold == nil ? 503 : (verso ? 506.75 : 453.25)
+            frame(ctx,fold: fold == nil ? nil : center)
             for (k,column) in page.columns.enumerated() {
-                let x = 503-CGFloat(k)*41
+                let x = right-CGFloat(k)*41
                 if column.stamp { fonts.stamp(column.layer.rawValue,at: x,in: ctx) }
                 for r in column.runs {
                     fonts.draw(r, at: x, in: ctx)
@@ -273,48 +363,64 @@ struct Converter {
                     }
                 }
             }
-            func rail(_ s: String, _ y: CGFloat, _ size: CGFloat, _ space: CGFloat) {
+            func rail(_ source: String, _ y: CGFloat, _ size: CGFloat, _ space: CGFloat) {
+                let s = style == .vermilion && source.contains("【") ? (Quotations(source,title: true)?.visible ?? source) : source
                 let n = s.count
-                let split = units(s)*10>space && n>1
+                let split = fold == nil && units(s)*10>space && n>1
                 let parts = split ? [String(s.prefix((n+1)/2)),String(s.dropFirst((n+1)/2))] : [s]
                 let scale = min(split ? 16 : size,space/(max(1,parts.map(units).max() ?? 1)*1.035))
                 for (j,label) in parts.enumerated() {
-                    fonts.draw(Run(text: label,y: y,size: scale),at: split ? (j==0 ? 59 : 40.5) : 49.75,in: ctx)
+                    fonts.draw(Run(text: label,y: y,size: scale),at: split ? (j==0 ? 59 : 40.5) : center,in: ctx)
                 }
             }
             rail(runningTitle,198,21.5,135)
-            rail(page.section,350,14,105)
-            if let kind=page.columns.first(where: { $0.layer != .plain })?.layer {
-                fonts.draw(Run(text: kind.rawValue,y: 466,size: 13,accent: true),at: 49.75,in: ctx)
+            rail(localPosition == nil ? (fold?.section ?? page.section) : page.section,350,14,105)
+            if let kind = fold == nil ? page.railLayer : fold?.layer {
+                fonts.draw(Run(text: kind.rawValue,y: 466,size: 13,accent: true),at: center,in: ctx)
             }
-            rail(number(toc ? i+1 : i-plan.index.count+1),516,13,74)
+            if localPosition == nil { rail(number(fold?.folio ?? (toc ? i+1 : i-plan.index.count+1)),516,13,74) }
             if !preview {
-                ctx.setDestination("p0" as CFString, for: CGRect(x: 27,y: 440,width: 45,height: 183))
-                ctx.setDestination("p\(page.back)" as CFString,for: CGRect(x: 27,y: 155,width: 45,height: 285))
+                let x: CGFloat = fold == nil ? 27 : (verso ? 527.25 : 0)
+                let width: CGFloat = fold == nil ? 45 : 22.75
+                ctx.setDestination("p0" as CFString, for: CGRect(x: x,y: 440,width: width,height: 183))
+                ctx.setDestination("p\(page.back)" as CFString,for: CGRect(x: x,y: 155,width: width,height: 285))
             }
             ctx.endPDFPage()
         }
-        do {
-            for (n,i) in indices.enumerated() {
-                try check()
-                if n % max(1,indices.count/100) == 0 {
-                    progress(0.25+0.72*Double(n)/Double(indices.count),"写入 \(n+1) / \(indices.count) 页")
-                }
-                autoreleasepool { drawLeaf(i,in: ctx) }
+        let total = preview ? indices.count : plan.count
+        func write(_ n: Int, _ i: Int, _ body: Leaf? = nil) throws {
+            try check()
+            if n % max(1,total/100) == 0 {
+                progress(0.25+0.72*Double(n)/Double(total),"写入 \(n+1) / \(total) 页")
             }
-            if !preview { CGPDFContextSetOutline(ctx, outline(plan,cover: cover)) }
+            autoreleasepool { drawLeaf(i,in: ctx,body: body) }
+        }
+        do {
+            for (n,i) in indices.enumerated() { try write(n,i) }
+            if !preview {
+                try plan.writeBody(check: check) { i,page in
+                    let position = plan.index.count+i
+                    try write(position,position,page)
+                }
+                CGPDFContextSetOutline(ctx, outline(plan,cover: cover))
+            }
         } catch { ctx.closePDF(); throw error }
         ctx.closePDF()
         try check()
         guard preview || (!duplicates && anchors.count==plan.pairs*2) else { throw Problem("注号与注释数量不符，请核对原文或关闭「智能排版」。") }
-        guard let doc = CGPDFDocument(temp as CFURL), doc.numberOfPages == indices.count+(cover ? 1 : 0) else {
+        guard let doc = CGPDFDocument(temp as CFURL), doc.numberOfPages == total+(cover ? 1 : 0) else {
             throw Problem("PDF 写入不完整，请检查剩余空间后重试。")
         }
         var result = try save(temp,source: url,preview: preview,pages: plan.count+(cover ? 1 : 0),
                         entries: plan.itemCount,warnings: report(),pairs: plan.pairs,labels: labels)
         if preview {
             // Retain the layout and typecase, not a bitmap or PDF for every leaf.
-            result.source = PreviewSource(initial: snapshot(),sample: sample) { toc,pageIndex,choice in
+            result.source = PreviewSource(initial: snapshot(),sample: sample,indexSample: indexSample,
+                                          plan: plan,raw: raw,
+                                          settings: PreviewSettings(smart: smart,traditional: traditional,style: style,
+                                                                    omit: omitCopyright && raw.skipped > 0),
+                                          jump: plan.target) { toc,pageIndex,choice in
+                let check = previewCheck ?? self.check
                 try check()
                 if toc {
                     if pageIndex >= plan.readyIndex { try plan.extendIndex(through: pageIndex+1,check: check) }
@@ -323,7 +429,7 @@ struct Converter {
                     throw Problem("预览页码超出范围。")
                 }
                 if activeFace != choice {
-                    fonts = try Typecase(choice)
+                    fonts = try Typecase(choice,style: style)
                     activeFace = choice
                 }
                 let i = toc ? pageIndex : plan.index.count+pageIndex

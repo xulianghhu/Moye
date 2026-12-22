@@ -1,4 +1,4 @@
-"""Prepare the five optional vertical faces. See README.txt for upstream versions."""
+"""Prepare optional vertical faces. See Resources/字体来源.txt for upstream versions."""
 from copy import deepcopy
 from pathlib import Path
 import sys
@@ -14,6 +14,10 @@ faces = {
     "wenkai": ("LXGWWenKaiTC-Regular.ttf", "LXGWWenKaiTC-Regular", "InkCloudTC", "LXGW-OFL.txt"),
     "zhuque": ("ZhuqueFangsong-Regular.ttf", "ZhuqueFangsong-Regular", "InkVermilion", "Zhuque-OFL.txt"),
     "serif": ("SourceHanSerifTC-Regular.otf", "SourceHanSerifTC-Regular", "InkSerifTC", "Adobe-OFL.txt"),
+    "sung": ("ChironSungHK-Regular.ttf", "ChironSungHK-Regular", "InkHarborSerif", "ChironSung-OFL.txt"),
+    "iansui": ("Iansui-Regular.ttf", "Iansui-Regular", "InkHerb", "Iansui-OFL.txt"),
+    "huninn": ("Huninn-Regular.ttf", "Huninn-Regular", "InkPearl", "Huninn-OFL.txt"),
+    "hei": ("ChironHeiHK-Regular.ttf", "ChironHeiHK-Regular", "InkHarborSans", "ChironHei-OFL.txt"),
 }
 
 def build(folder, key):
@@ -21,6 +25,9 @@ def build(folder, key):
     font = TTFont(folder/filename)
     if font["name"].getDebugName(6) != expected:
         raise ValueError(f"Wrong face: expected {expected}")
+    # Web subsets may have the same PostScript name as the desktop face.
+    if len(font.getBestCmap()) < 10000:
+        raise ValueError(f"Expected a complete desktop font, not a subset: {filename}")
     out = Path(__file__).resolve().parents[1]/"Resources"
     em = font["head"].unitsPerEm
     mid = (font["OS/2"].sTypoAscender + font["OS/2"].sTypoDescender) // 2

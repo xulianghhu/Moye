@@ -1,11 +1,13 @@
 """Searchable vertical PDF writer shared by preview and export."""
 
 import os
+import re
 import shutil
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
-from itertools import groupby
+from itertools import chain, groupby
 from math import ceil
 from pathlib import Path
 from uuid import uuid4
@@ -13,12 +15,13 @@ from uuid import uuid4
 import pikepdf as pdf
 import pypdfium2 as pdfium
 import uharfbuzz as hb
-from books import CREATOR, VERSION, Edition, read, short_title
-from layout import Layout, Run, number, units
+from books import CREATOR, VERSION, Edition, load, prepare_book, short_title
+from layout import Layout, Run, WOOD, QUOTES, RED_STOPS, advance, number, quotations, units, use_stop
 from lxml import etree
 from pikepdf import Array, Name
 from pikepdf import Dictionary as Dict
 
+VERMILION = ".722 .196 .141 rg"
 DOCUMENT_ERRORS = (
     OSError,
     ValueError,
@@ -39,6 +42,10 @@ FACES = {
     "wenkai": ("霞鶩文楷 TC", "InkCloudTC"),
     "zhuque": ("朱雀仿宋", "InkVermilion"),
     "serif": ("思源宋體 TC", "InkSerifTC"),
+    "sung": ("昭源宋體", "InkHarborSerif"),
+    "iansui": ("芫荽", "InkHerb"),
+    "huninn": ("粉圓", "InkPearl"),
+    "hei": ("昭源黑體", "InkHarborSans"),
 }
 COLORS = {
     "湖蓝": "#2F74BA",
@@ -66,6 +73,13 @@ class Options:
     cover: bool = True
     face: str = "kai"
     color: str = COLORS["湖蓝"]
+    vermilion: bool = False
+    half_rail: bool = False
+    omit_copyright: bool = False
+
+    @property
+    def punctuation(self):
+        return int(self.vermilion)
 
 
 @dataclass
@@ -131,7 +145,7 @@ def embed(doc, name, chars):
     widths = []
     for c in chars:
         mapping.extend(gids[font(name).get_nominal_glyph(ord(c))].to_bytes(2, "big"))
-        widths.append(units(c) * 1035)
+        widths.append(0 if name == "InkWood" and c in QUOTES else units(c, name == "InkWood") * 1035)
     cid = doc.make_indirect(
         Dict(
             Type=Name.Font,
@@ -191,7 +205,7 @@ def link(doc, page, rect, target):
                 Subtype=Name.Link,
                 Rect=rect,
                 Border=[0, 0, 0],
-                Dest=[doc.pages[target].obj, Name.Fit],
+                Dest=[target.obj, Name.Fit],
             )
         )
     )
@@ -200,6 +214,8 @@ def link(doc, page, rect, target):
 class Printer:
     def __init__(self, doc, opt):
         self.doc, self.opt = doc, opt
+        # Repeated doc.pages[i] lookups can materialize the entire QPDF page list.
+        self.pages = []
         self.chars = defaultdict(dict)
         self.missing, self.fallback = set(), set()
         self.cache = {}
@@ -207,7 +223,12 @@ class Printer:
         self.anchors = defaultdict(list)
         self.seals = {}
 
-    def glyph(self, c, cover=False):
+    def glyph(self, c, cover=False, wood=False, quote=False):
+        if (quote and c in QUOTES) or ((wood or quote) and c in WOOD):
+            if not font("InkWood").get_nominal_glyph(ord(c)):
+                raise ValueError("朱色句读字库不完整，请重新解压应用。")
+            codes = self.chars["InkWood"]
+            return "InkWood", f"{codes.setdefault(c, len(codes) + 1):04X}"
         preferred = (
             not cover
             and self.opt.face != "kai"
@@ -262,7 +283,31 @@ class Printer:
         page.Resources = Dict(Font=self.fonts)
 
     def end(self):
-        self.page.Contents = self.doc.make_stream("\n".join(self.ops).encode("ascii"))
+        data = zlib.compress("\n".join(self.ops).encode("ascii"), level=3)
+        self.page.Contents = self.doc.make_stream(data, Filter=Name.FlateDecode)
+
+    def wave(self, x, cursor, length, size):
+        origin = x - .554*size
+        steps = max(1, round(4*length/size))
+        step = length/steps
+        self.ops.append(f"q .41 G {.021*size:.4f} w {origin:.4f} {778-cursor:.4f} m")
+        for j in range(steps):
+            start = 778-cursor-step*j
+            cx = origin + (.064 if j%2 == 0 else -.064)*size*2/3
+            self.ops.append(f"{cx:.4f} {start-step/3:.4f} {cx:.4f} {start-step*2/3:.4f} {origin:.4f} {start-step:.4f} c")
+        self.ops.append("S Q")
+
+    def book_marks(self, x, r):
+        hidden = set()
+        cursor, index = r.y, 0
+        for m in re.finditer("《([^《》]+)》", r.text):
+            hidden.update((m.start(), m.end()-1))
+            cursor += units(r.text[index:m.start()+1], True) * r.size * 1.035
+            length = units(m[1], True) * r.size * 1.035
+            self.wave(x, cursor, length, r.size)
+            index = m.end()
+            cursor += length + units("》", True)*r.size*1.035
+        return hidden
 
     def draw(self, x, r, cover=False):
         x += r.offset
@@ -278,21 +323,39 @@ class Printer:
             )
             self.anchors[r.link].append((self.page, (x - 18, 778 - r.end, x + 18, 778 - r.y), r.definition))
             return
-        if r.accent:
-            self.ops.append("q " + RED)
+        if r.wave:
+            self.wave(x, r.y, r.end-r.y, r.size)
+        hidden = self.book_marks(x, r) if r.wood and not r.invisible and "《" in r.text else ()
+        if r.accent or r.wood:
+            self.ops.append("q " + (".149 .141 .129 rg" if r.wood else RED))
         cursor = r.y
-        glyphs = ((self.glyph(c, cover) if not c.isspace() else ("", ""), c) for c in r.text)
-        for name, group in groupby(glyphs, lambda pair: pair[0][0]):
+
+        def glyphs():
+            for i,c in enumerate(r.text):
+                prev = r.text[i-1] if i else ""
+                wood = r.wood and use_stop(c, prev)
+                name, code = self.glyph(c, cover, wood, r.quote) if not c.isspace() else ("", "")
+                color = ""
+                if name == "InkWood":
+                    color = VERMILION if c in RED_STOPS else ".41 g"
+                yield (name, color, r.invisible or i in hidden), code, advance(c, wood)
+
+        for (name, color, invisible), group in groupby(glyphs(), lambda item: item[0]):
             start = cursor
             codes = []
-            for (_, code), c in group:
+            for _, code, width in group:
                 codes.append(code)
-                cursor += units(c) * r.size * 1.035
+                cursor += width * r.size * 1.035
             if name:
+                if color or invisible:
+                    self.ops.append("q " + color)
+                mode = "3 Tr " if invisible else ""
                 self.ops.append(
-                    f"BT /{name} 1 Tf 0 {-r.size:.6f} {r.size:.6f} 0 {x:.5f} {778 - start:.5f} Tm <{''.join(codes)}> Tj ET"
+                    f"BT {mode}/{name} 1 Tf 0 {-r.size:.6f} {r.size:.6f} 0 {x:.5f} {778 - start:.5f} Tm <{''.join(codes)}> Tj ET"
                 )
-        if r.accent:
+                if color or invisible:
+                    self.ops.append("Q")
+        if r.accent or r.wood:
             self.ops.append("Q")
 
     def stamp(self, x, label):
@@ -336,66 +399,87 @@ class Printer:
                 self.draw(x, Run(s, top, size), True)
         self.end()
 
-    def leaf(self, page, leaf, title, i, index, preview):
-        self.start(page, FRAME)
+    def leaf(self, page, leaf, title, i, plan, preview):
+        index = len(plan.index)
+        center, right = 49.75, 503
+        section, layer = leaf.section, leaf.rail_layer
+        folio = i + 1 if i < index else i - index + 1
+        frame = FRAME
+        if self.opt.half_rail:
+            verso, section, layer, folio = plan.folded_rail(i)
+            if plan.local_position is not None:
+                verso, section, layer = plan.local_position % 2, leaf.section, leaf.rail_layer
+            center, right = (550, 506.75) if verso else (0, 453.25)
+            # Only the frame changes sides; the text is never reflected.
+            matrix = "-1 0 0 1 599.75 0" if verso else "1 0 0 1 -49.75 0"
+            frame = f"q {matrix} cm {FRAME} Q"
+        self.start(page, frame)
         base = int(self.opt.cover)
         for j, col in enumerate(leaf.cols):
-            x = 503 - 41 * j
+            x = right - 41 * j
             if col.stamp:
                 self.stamp(x, col.layer)
             for run in col.runs:
                 self.draw(x, run)
             if not preview and col.target is not None:
                 if col.section is not None:
-                    link(self.doc, page, [x - 20, 192, x + 20, 722], base + col.section)
+                    link(self.doc, page, [x - 20, 192, x + 20, 722], self.pages[base + col.section])
                 link(
                     self.doc,
                     page,
                     [x - 20, 56, x + 20, 722 if col.section is None else 192],
-                    base + index + col.target,
+                    self.pages[base + index + col.target],
                 )
 
         def rail(s, y, size, space):
+            if self.opt.vermilion and "【" in s and (quoted := quotations(s, title=True)):
+                s = quoted[0]
             mid = (len(s) + 1) // 2
-            split = units(s) * 10 > space and len(s) > 1
+            split = not self.opt.half_rail and units(s) * 10 > space and len(s) > 1
             parts = [s[:mid], s[mid:]] if split else [s]
             scale = min(16 if split else size, space / (max(1, max(map(units, parts))) * 1.035))
-            for x, part in zip([59, 40.5] if split else [49.75], parts):
+            for x, part in zip([59, 40.5] if split else [center], parts):
                 self.draw(x, Run(part, y, scale))
 
         rail(title, 198, 21.5, 135)
-        rail(leaf.section, 350, 14, 105)
-        if layer := next((c.layer for c in leaf.cols if c.layer), ""):
-            self.draw(49.75, Run(layer, 466, 13, accent=True))
-        rail(number(i + 1 if i < index else i - index + 1), 516, 13, 74)
+        rail(section, 350, 14, 105)
+        if layer:
+            self.draw(center, Run(layer, 466, 13, accent=True))
+        if plan.local_position is None:
+            rail(number(folio), 516, 13, 74)
         self.end()
 
-    def navigate(self, plan):
+    def navigate(self, plan, check):
         base = int(self.opt.cover)
         if len(self.anchors) != plan.pairs:
             raise ValueError("注号与注释数量不符，请核对原文或关闭智能排版。")
-        page_ids = {p.objgen: i for i, p in enumerate(self.doc.pages)}
         markers = defaultdict(list)
         for hits in self.anchors.values():
             if len(hits) != 2 or hits[0][2] == hits[1][2]:
                 raise ValueError("注号无法唯一配对，请核对原文或关闭智能排版。")
             for (page, rect, _), (target, _, _) in zip(hits, reversed(hits)):
-                markers[page.objgen].append((rect, page_ids[target.objgen]))
-        for i, leaf in enumerate(plan.index + plan.content):
-            page = self.doc.pages[i + base]
-            for rect, dest in sorted(markers[page.objgen], key=lambda m: (-m[0][0], -m[0][3])):
+                markers[page.objgen].append((rect, target))
+        for i, leaf in enumerate(chain(plan.index, plan.content)):
+            check()
+            page = self.pages[i + base]
+            for rect, dest in sorted(markers.get(page.objgen, ()), key=lambda m: (-m[0][0], -m[0][3])):
                 link(self.doc, page, rect, dest)
-            link(self.doc, page, [27, 440, 72, 623], base)
-            link(self.doc, page, [27, 155, 72, 440], base + leaf.back)
+            left, right = (27, 72)
+            if self.opt.half_rail:
+                left, right = (527.25, 550) if i % 2 else (0, 22.75)
+            link(self.doc, page, [left, 440, right, 623], self.pages[base])
+            link(self.doc, page, [left, 155, right, 440], self.pages[base + leaf.back])
         with self.doc.open_outline(max_depth=32) as outline:
             if base:
                 outline.root.append(pdf.OutlineItem("封面", 0))
-                link(self.doc, self.doc.pages[0], [0, 0, 550, 778], 1)
+                link(self.doc, self.pages[0], [0, 0, 550, 778], self.pages[1])
             outline.root.append(pdf.OutlineItem("目錄", base))
             stack = [(0, outline.root)]
             for e in plan.entries:
+                check()
                 item = pdf.OutlineItem(
-                    e.title + ("·" + e.sub if e.sub else ""), base + len(plan.index) + e.page
+                    e.title + ("·" + e.sub if e.sub else ""),
+                    Array([self.pages[base + len(plan.index) + e.page].obj, Name.Fit]),
                 )
                 while stack[-1][0] >= e.level:
                     stack.pop()
@@ -403,12 +487,13 @@ class Printer:
                 stack.append((e.level, item.children))
 
 
-def prepare(source, opt, check, progress, preview=False):
+def prepare(source, opt, check, progress, preview=False, raw=None):
     check()
     progress(0.01, "读取文档")
-    book = read(source, opt.traditional, check)
+    raw = raw or load(source, check, preview or opt.omit_copyright)
+    book = prepare_book(raw, opt.traditional, check, opt.omit_copyright)
     progress(0.15, "编排版面")
-    return book, None if isinstance(book, Edition) else Layout(book, opt.smart, check, preview)
+    return book, None if isinstance(book, Edition) else Layout(book, opt.smart, check, preview, opt.vermilion, opt.half_rail)
 
 
 def edition(source, dest, book, opt, preview, check):
@@ -417,7 +502,7 @@ def edition(source, dest, book, opt, preview, check):
         book.pages - start + int(opt.cover),
         book.entries,
         book.pairs,
-        ["已识别墨叶成书，仅调整封面。换字体、重排或简转繁请选原始文档。"],
+        ["已识别墨叶成书，仅调整封面。换字体或标点、重排或简转繁请选原始文档。"],
         (["封面"] if opt.cover else []) + ["目录", "正文"],
         existing=True,
     )
@@ -452,7 +537,7 @@ def edition(source, dest, book, opt, preview, check):
             printer.cover(doc.pages[0], short_title(book.title), book.author, preview)
             printer.finish(result.warnings, check)
             if not preview:
-                link(doc, doc.pages[0], [0, 0, 550, 778], 1)
+                link(doc, doc.pages[0], [0, 0, 550, 778], doc.pages[1])
                 with doc.open_outline(max_depth=32) as outline:
                     outline.root.insert(0, pdf.OutlineItem("封面", 0))
         check()
@@ -476,7 +561,7 @@ def preview_leaf(source, dest, prepared, opt, i, check, warnings):
     with pdf.Pdf.new() as doc:
         printer = Printer(doc, opt)
         page = doc.add_blank_page(page_size=(550, 778))
-        printer.leaf(page, leaf, short_title(book.title), i, index, True)
+        printer.leaf(page, leaf, short_title(book.title), i, plan, True)
         printer.finish(warnings, check)
         check()
         doc.save(dest)
@@ -489,11 +574,11 @@ def render(source, dest, prepared, opt, preview, check, progress):
         progress(0.45, "调整封面")
         return edition(source, dest, book, opt, preview, check)
     if not preview and plan.preview:
-        plan = Layout(book, opt.smart, check)
+        plan = Layout(book, opt.smart, check, vermilion=opt.vermilion, half_rail=opt.half_rail)
     title = short_title(book.title)
-    leaves = plan.index + plan.content
+    total = len(plan.index) + len(plan.content)
     samples = plan.samples()
-    indices = [i for _, i in samples] if preview else range(len(leaves))
+    count = len(samples) if preview else total
     labels = (["封面"] if opt.cover else []) + [s for s, _ in samples]
     warnings = preview_warnings(book, plan) if preview else book.warnings.copy()
     with pdf.Pdf.new() as doc:
@@ -502,24 +587,28 @@ def render(source, dest, prepared, opt, preview, check, progress):
         if book.author:
             doc.docinfo.Author = book.author
         printer = Printer(doc, opt)
-        for i in range(len(indices) + int(opt.cover)):
+        for i in range(count + int(opt.cover)):
             check()
-            doc.add_blank_page(page_size=(550, 778))
+            printer.pages.append(doc.add_blank_page(page_size=(550, 778)))
         if opt.cover:
-            printer.cover(doc.pages[0], title, book.author, preview)
-        for j, i in enumerate(indices):
+            printer.cover(printer.pages[0], title, book.author, preview)
+        if preview:
+            pages = ((i, plan.index_leaf(i) if i < len(plan.index) else plan.content[i - len(plan.index)])
+                     for _, i in samples)
+        else:
+            pages = enumerate(chain(plan.index, plan.body_pages(check)))
+        for j, (i, leaf) in enumerate(pages):
             check()
-            if j % max(1, len(indices) // 100) == 0:
-                progress(0.25 + 0.65 * j / len(indices), f"写入 {j + 1} / {len(indices)} 页")
-            leaf = plan.index_leaf(i) if preview and i < len(plan.index) else leaves[i]
-            printer.leaf(doc.pages[j + int(opt.cover)], leaf, title, i, len(plan.index), preview)
+            if j % max(1, count // 100) == 0:
+                progress(0.25 + 0.65 * j / count, f"写入 {j + 1} / {count} 页")
+            printer.leaf(printer.pages[j + int(opt.cover)], leaf, title, i, plan, preview)
         if not preview:
-            printer.navigate(plan)
+            printer.navigate(plan, check)
         progress(0.92, "嵌入字形")
         printer.finish(warnings, check)
         check()
         doc.save(dest)
-    return Result(len(leaves) + int(opt.cover), len(plan.menu), plan.pairs, warnings, labels)
+    return Result(total + int(opt.cover), len(plan.menu), plan.pairs, warnings, labels)
 
 
 def export(source, folder, opt, check=lambda: None, progress=lambda *_: None, prepared=None):

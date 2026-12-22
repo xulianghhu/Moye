@@ -13,6 +13,8 @@ mkdir -p "$contents/MacOS" "$contents/Resources" "$output/InkLeaf.iconset"
 plutil -lint Info.plist
 cp Info.plist "$contents/Info.plist"
 cp Resources/*.ttf Resources/*.txt "$contents/Resources/"
+python3 Tools/Kindle/build_reader.py "$contents/MacOS/KindleReader" --sources "$contents/Resources/Kindle"
+codesign --force --sign - --timestamp=none "$contents/MacOS/KindleReader"
 swift Tools/icon.swift "$output/InkLeaf.iconset"
 iconutil --convert icns "$output/InkLeaf.iconset" --output "$contents/Resources/InkLeaf.icns"
 flags=()

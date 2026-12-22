@@ -31,6 +31,7 @@ struct Pages {
     var positions: [Int:Int] = [:]
     var labels: [String]
     var state: PreviewProgress
+    var localAnchor: Int?
 
     func range(at tab: Int) -> (page: Int, total: Int, done: Bool)? {
         guard let page = positions[tab] else { return nil }
@@ -64,7 +65,7 @@ struct Pages {
         labels = result.labels
         state = source.initial
         for (i,label) in labels.enumerated() {
-            if label == "目录" { positions[i] = 0 }
+            if label == "目录" { positions[i] = source.indexSample }
             if label == "正文" || label == "诗词" { positions[i] = source.sample }
         }
     }
@@ -81,6 +82,9 @@ final class Model: ObservableObject {
     @Published var smart = UserDefaults.standard.object(forKey: "smart") as? Bool ?? true
     @Published var cover = UserDefaults.standard.object(forKey: "cover") as? Bool ?? true
     @Published private(set) var face = BodyFace.kai
+    @Published private(set) var punctuation: Punctuation
+    @Published private(set) var halfRail: Bool
+    @Published private(set) var omitCopyright = false
     @Published private(set) var coverColor: CoverColor = {
         guard let rgb = UserDefaults.standard.object(forKey: "coverRGB") as? Int,
               (0...0xFFFFFF).contains(rgb) else { return .blue }
@@ -106,7 +110,22 @@ final class Model: ObservableObject {
     var busy: Bool { scanning || working }
     var pending: [Job] { jobs.filter { $0.output == nil } }
 
+    static func styles(_ defaults: UserDefaults) -> (Punctuation,Bool) {
+        if defaults.object(forKey: "wood") != nil {
+            if defaults.bool(forKey: "wood") { defaults.set(true,forKey: "vermilion") }
+            defaults.removeObject(forKey: "wood")
+        }
+        return (defaults.bool(forKey: "vermilion") ? .vermilion : .original,defaults.bool(forKey: "halfRail"))
+    }
+
     init() {
+        #if UI_TEST
+        punctuation = .original
+        halfRail = false
+        #else
+        (punctuation,halfRail) = Self.styles(.standard)
+        omitCopyright = UserDefaults.standard.bool(forKey: "omitCopyright")
+        #endif
         let fm = FileManager.default
         let saved = UserDefaults.standard.url(forKey: "directory")
         folder = saved.flatMap { fm.isWritableFile(atPath: $0.path) ? $0 : nil }
@@ -172,7 +191,7 @@ final class Model: ObservableObject {
                 let fresh = result.files.filter { !known.contains($0.resolvingSymlinksInPath().standardizedFileURL) }
                 if !result.failures.isEmpty { self.alert = result.failures.prefix(6).joined(separator: "\n") }
                 else if fresh.isEmpty {
-                    self.alert = result.files.isEmpty ? "未找到支持的文档。请选择 EPUB、TXT、DOCX 或文字版 PDF。" : "这些文档已在队列中。"
+                    self.alert = result.files.isEmpty ? "请选择 EPUB、无 DRM 的 MOBI / AZW / AZW3、TXT、DOCX 或文字版 PDF。" : "这些文档已在队列中。"
                 }
                 guard !fresh.isEmpty else { return }
                 let additions = fresh.map { Job(url: $0) }
@@ -197,26 +216,34 @@ final class Model: ObservableObject {
         sampleFlag = token
         let settings = traditional, intelligent = smart, includeCover = cover, typeface = face
         tab = 0
+        enlarged = false
+        let marks = punctuation, folded = halfRail, omit = omitCopyright
         turning = false
         changingFace = false
-        enlarged = false
         pages = nil
         previewError = ""
         guard let url = selected?.url ?? Bundle.main.url(forResource: "江南小記", withExtension: "txt") else { return }
         queue.async {
             autoreleasepool {
                 do {
-                    let c = Converter(traditional: settings, smart: intelligent, cover: includeCover, face: typeface, check: token.check)
+                    let c = Converter(traditional: settings, smart: intelligent, cover: includeCover, face: typeface,
+                                      style: marks, halfRail: folded, omitCopyright: omit, check: token.check)
                     let pages = try Pages(c.convert(url, to: FileManager.default.temporaryDirectory, preview: true))
                     DispatchQueue.main.async {
                         guard token === self.sampleFlag else { return }
+                        if !pages.labels.indices.contains(self.tab) { self.tab = includeCover ? 1 : 0 }
                         self.pages = pages
                         if self.face != typeface && !pages.file.existing { self.repaint() }
                     }
                 } catch is CancellationError {
                     return
                 } catch {
-                    DispatchQueue.main.async { if token === self.sampleFlag { self.previewError = error.localizedDescription } }
+                    DispatchQueue.main.async {
+                        if token === self.sampleFlag {
+                            self.enlarged = false
+                            self.previewError = error.localizedDescription
+                        }
+                    }
                 }
             }
         }
@@ -226,22 +253,112 @@ final class Model: ObservableObject {
         let target = tab
         guard !turning, !busy, let range = pages?.range(at: target) else { return }
         let page = range.page+delta
-        guard page >= 0 && (page < range.total || (!range.done && page == range.total)) else { return }
+        let local = pages?.localAnchor != nil && pages?.labels[target] != "目录"
+        guard local || (page >= 0 && (page < range.total || (!range.done && page == range.total))) else { return }
         repaint(turn: (target,page))
     }
 
-    private func repaint(turn: (Int,Int)? = nil) {
-        guard let current = pages, let source = current.file.source else { return }
+    func jump(_ point: CGPoint) {
+        guard !turning, !busy, let p = pages, p.labels[tab] == "目录", let index = p.positions[tab] else { return }
+        repaint(jump: (index,point))
+    }
+
+    private func repaint(turn: (Int,Int)? = nil, jump: (Int,CGPoint)? = nil) {
+        guard let current = pages, let base = current.file.source else { return }
         paintFlag.stop()
         let paint = StopFlag(), choice = face, token = sampleFlag
         paintFlag = paint
-        changingFace = turn == nil
+        changingFace = turn == nil && jump == nil
+        let folded = halfRail, visible = tab, include = cover
+        let settings = PreviewSettings(smart: smart,traditional: traditional,style: punctuation,
+                                       omit: omitCopyright && (base.raw?.skipped ?? 0) > 0)
+        let url = selected?.url ?? Bundle.main.url(forResource: "江南小記",withExtension: "txt")
         turning = true
         queue.async {
             autoreleasepool {
                 do {
                     try token.check()
+                    try paint.check()
+                    try base.plan?.setRail(folded,check: paint.check)
                     var updated = current
+                    var source = base
+                    var selectedSlot = visible
+                    var destination = turn
+                    if let raw = base.raw, let plan = base.plan, let url,
+                       let body = current.labels.firstIndex(where: { ["正文","诗词"].contains($0) }),
+                       let toc = current.labels.firstIndex(of: "目录"),
+                       settings != base.settings || include != (current.labels.first == "封面") ||
+                       (current.localAnchor != nil && visible == body) {
+                        let old = current.positions[body] ?? 0
+                        let anchor = try raw.retained(current.localAnchor ?? plan.content[old].origin,omit: settings.omit)
+                        let index = current.positions[toc] ?? 0
+                        var converter = Converter(traditional: settings.traditional,smart: settings.smart,cover: include,
+                                                  face: choice,style: settings.style,halfRail: folded,omitCopyright: settings.omit,
+                                                  cachedBook: raw,previewCheck: token.check,check: { try token.check(); try paint.check() })
+                        let far = old >= 8 || current.localAnchor != nil || (raw.lines.last?.origin ?? 0) > 80000 || raw.lines.count > 2000
+                        if far && current.labels[visible] == "封面" && include &&
+                            settings.traditional == base.settings?.traditional && settings.omit == base.settings?.omit {
+                            DispatchQueue.main.async {
+                                guard token === self.sampleFlag, paint === self.paintFlag else { return }
+                                self.pages?.localAnchor = anchor
+                                self.turning = false
+                                self.changingFace = false
+                                if self.tab != visible { self.repaint() }
+                            }
+                            return
+                        }
+                        if far && visible == body && turn == nil && jump == nil &&
+                            (settings != base.settings || anchor != plan.content[old].origin) &&
+                            include == (current.labels.first == "封面") {
+                            converter.cachedBook = raw.excerpt(at: anchor,omit: settings.omit)
+                            converter.localPosition = plan.position(old)
+                            converter.cover = false
+                            let proof = try Pages(converter.convert(url,to: FileManager.default.temporaryDirectory,preview: true))
+                            updated.images[body] = proof.images[0]
+                            updated.localAnchor = anchor
+                            let result = updated
+                            DispatchQueue.main.async {
+                                guard token === self.sampleFlag, paint === self.paintFlag else { return }
+                                self.pages = result
+                                self.turning = false
+                                self.changingFace = false
+                                if self.tab != visible { self.repaint() }
+                            }
+                            return
+                        }
+                        if settings == base.settings && include == (current.labels.first == "封面") &&
+                            anchor == plan.content[old].origin {
+                            updated.localAnchor = nil
+                        } else {
+                            converter.indexAnchor = plan.indexOrigin(index)
+                            let deferBody = far && (settings != base.settings || current.localAnchor != nil)
+                                && (visible != body || include != (current.labels.first == "封面")) && jump == nil
+                            if settings == base.settings { converter.cachedLayout = plan }
+                            converter.bodyAnchor = deferBody ? nil : anchor
+                            converter.delta = turn.map { $0.0 == body ? $0.1-old : 0 } ?? 0
+                            updated = try Pages(converter.convert(url,to: FileManager.default.temporaryDirectory,preview: true))
+                            if deferBody {
+                                updated.localAnchor = anchor
+                                if let slot = updated.labels.firstIndex(where: { ["正文","诗词"].contains($0) }) {
+                                    updated.images[slot] = current.images[body]
+                                }
+                            }
+                            guard let prepared = updated.file.source else { throw Problem("无法更新预览。") }
+                            source = prepared
+                            selectedSlot = updated.labels.firstIndex(of: current.labels[visible]) ?? (include ? 1 : 0)
+                            if turn?.0 == body { destination = nil }
+                        }
+                    }
+                    if let (index,point) = jump {
+                        guard let body = updated.labels.firstIndex(where: { $0 == "正文" || $0 == "诗词" }),
+                              let page = try source.jump?(index,point,paint.check) else {
+                            DispatchQueue.main.async {
+                                if token === self.sampleFlag && paint === self.paintFlag { self.turning = false }
+                            }
+                            return
+                        }
+                        destination = (body,page)
+                    }
                     func draw(_ slot: Int, _ page: Int) throws {
                         try paint.check()
                         try token.check()
@@ -249,15 +366,16 @@ final class Model: ObservableObject {
                         updated.images[slot] = image
                         updated.state = state
                     }
-                    if let (target,page) = turn {
+                    if let (target,page) = destination {
                         try draw(target,page)
                         updated.positions[target] = page
+                        if jump != nil { updated.localAnchor = nil }
                         if updated.state.bodyCount != current.state.bodyCount,
                            let toc = current.labels.firstIndex(of: "目录") {
                             try draw(toc,current.positions[toc] ?? 0)
                         }
-                    } else {
-                        for (slot,page) in current.positions { try draw(slot,page) }
+                    } else if source.plan === base.plan && updated.labels == current.labels {
+                        for (slot,page) in updated.positions { try draw(slot,page) }
                     }
                     if let (label,page) = updated.state.extra,
                        turn == nil || current.state.extra?.0 != label {
@@ -272,19 +390,21 @@ final class Model: ObservableObject {
                             updated.images.append(image)
                         }
                     }
-                    let result = updated
+                    let result = updated, targetTab = jump == nil ? (selectedSlot == visible ? nil : selectedSlot) : destination?.0
                     DispatchQueue.main.async {
                         guard token === self.sampleFlag, paint === self.paintFlag else { return }
                         self.pages = result
+                        if let targetTab { self.tab = targetTab }
+                        else if !result.labels.indices.contains(self.tab) { self.tab = include ? 1 : 0 }
                         self.turning = false
                         self.changingFace = false
+                        if result.localAnchor != nil && targetTab == nil && self.tab != visible { self.repaint() }
                     }
                 } catch {
                     DispatchQueue.main.async {
                         guard token === self.sampleFlag, paint === self.paintFlag else { return }
                         self.turning = false
                         self.changingFace = false
-                        if turn == nil { self.pages = nil; self.previewError = error.localizedDescription }
                         self.enlarged = false
                         self.alert = error.localizedDescription
                     }
@@ -294,11 +414,13 @@ final class Model: ObservableObject {
     }
 
     func changeSetting() {
+        #if !UI_TEST
         UserDefaults.standard.set(traditional, forKey: "traditional")
         UserDefaults.standard.set(smart, forKey: "smart")
         UserDefaults.standard.set(cover, forKey: "cover")
-        clearResults()
-        select(selection)
+        #endif
+        if pages?.file.existing == true { clearResults(); select(selection) }
+        else { refreshLayout() }
     }
 
     func chooseFace(_ choice: BodyFace) {
@@ -309,6 +431,44 @@ final class Model: ObservableObject {
         #endif
         clearResults()
         if let pages, !pages.file.existing { repaint() }
+    }
+
+    func choosePunctuation(_ value: Punctuation) {
+        guard !busy, value != punctuation else { return }
+        punctuation = value
+        #if !UI_TEST
+        UserDefaults.standard.set(value == .vermilion,forKey: "vermilion")
+        #endif
+        refreshLayout()
+    }
+
+    func chooseHalfRail(_ value: Bool) {
+        guard !busy, value != halfRail else { return }
+        halfRail = value
+        #if !UI_TEST
+        UserDefaults.standard.set(value,forKey: "halfRail")
+        #endif
+        refreshLayout()
+    }
+
+    func chooseCopyright(_ value: Bool) {
+        guard !busy, value != omitCopyright else { return }
+        omitCopyright = value
+        #if !UI_TEST
+        UserDefaults.standard.set(value,forKey: "omitCopyright")
+        #endif
+        refreshLayout()
+    }
+
+    private func refreshLayout() {
+        clearResults()
+        guard pages?.file.existing != true else { return }
+        if pages != nil { repaint() } else { select(selection) }
+    }
+
+    func chooseTab(_ index: Int) {
+        tab = index
+        if pages?.localAnchor != nil { repaint() }
     }
 
     func chooseColor(_ color: CoverColor) {
@@ -339,7 +499,7 @@ final class Model: ObservableObject {
         let token = StopFlag()
         batchFlag = token
         let settings = traditional, intelligent = smart, includeCover = cover, directory = folder
-        let color = coverColor, typeface = face
+        let color = coverColor, typeface = face, marks = punctuation, folded = halfRail, omit = omitCopyright
         working = true
         stopping = false
         progress = 0
@@ -352,7 +512,7 @@ final class Model: ObservableObject {
                         self.current = job.id
                         if let i = self.jobs.firstIndex(where: { $0.id == job.id }) { self.jobs[i].error = nil }
                     }
-                    let converter = Converter(traditional: settings, smart: intelligent, cover: includeCover, coverColor: color, face: typeface, check: token.check) { value,message in
+                    let converter = Converter(traditional: settings, smart: intelligent, cover: includeCover, coverColor: color, face: typeface, style: marks, halfRail: folded, omitCopyright: omit, check: token.check) { value,message in
                         DispatchQueue.main.async {
                             self.progress = (Double(n)+value)/Double(list.count)
                             self.status = "\(n+1)/\(list.count) · \(job.url.lastPathComponent) · \(message)"

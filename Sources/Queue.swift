@@ -1,7 +1,7 @@
 import Foundation
 
 struct Inputs {
-    static let formats = ["epub","docx","txt","pdf"]
+    static let formats = ["epub","mobi","azw","azw3","docx","txt","pdf"]
     var files = [URL]()
     var failures = [String]()
     private var seen = Set<URL>()
@@ -39,11 +39,11 @@ struct Inputs {
 }
 
 func exportBatch(_ arguments: [String]) -> Int32 {
-    let flags = arguments.prefix { ["--traditional","--no-cover"].contains($0) || $0.hasPrefix("--font=") }
+    let flags = arguments.prefix { ["--traditional","--no-cover","--vermilion","--wood","--half-rail","--omit-copyright"].contains($0) || $0.hasPrefix("--font=") }
     let faceID = flags.first { $0.hasPrefix("--font=") }.map { String($0.dropFirst(7)) } ?? "kai"
     let args = arguments.dropFirst(flags.count)
     guard args.count >= 2, let directory = args.first, let face = BodyFace(rawValue: faceID) else {
-        print("--export [--traditional] [--no-cover] [--font=\(BodyFace.allCases.map(\.id).joined(separator: "|"))] 输出目录 输入文件或文件夹…")
+        print("--export [--traditional] [--no-cover] [--vermilion] [--half-rail] [--omit-copyright] [--font=\(BodyFace.allCases.map(\.id).joined(separator: "|"))] 输出目录 输入文件或文件夹…")
         return 2
     }
     let jobs = Inputs(args.dropFirst().map { URL(fileURLWithPath: $0) })
@@ -52,7 +52,9 @@ func exportBatch(_ arguments: [String]) -> Int32 {
     for url in jobs.files {
         autoreleasepool {
             do {
-                let result = try Converter(traditional: flags.contains("--traditional"),cover: !flags.contains("--no-cover"),face: face)
+                let result = try Converter(traditional: flags.contains("--traditional"),cover: !flags.contains("--no-cover"),face: face,
+                                           style: flags.contains("--wood") || flags.contains("--vermilion") ? .vermilion : .original,
+                                           halfRail: flags.contains("--half-rail"),omitCopyright: flags.contains("--omit-copyright"))
                     .convert(url, to: URL(fileURLWithPath: directory))
                 print("\(result.url.lastPathComponent)　\(result.pages) 页　\(result.entries) 条目录", result.warnings.joined(separator: " "))
             } catch { print("\(url.lastPathComponent)：\(error.localizedDescription)"); failed = true }

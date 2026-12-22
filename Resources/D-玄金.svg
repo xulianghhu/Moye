@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs><linearGradient id="field" x1="35%" y1="0%" x2="65%" y2="100%"><stop stop-color="#33363a"/><stop offset="1" stop-color="#111418"/></linearGradient><linearGradient id="face" x1="35%" y1="0%" x2="65%" y2="100%"><stop stop-color="#fbe3ad"/><stop offset="1" stop-color="#d2a15c"/></linearGradient></defs>
+  <path fill="url(#field)" d="M320 0H704C816 0 871 10 923 46C945 61 963 79 978 101C1014 153 1024 208 1024 320V704C1024 816 1014 871 978 923C963 945 945 963 923 978C871 1014 816 1024 704 1024H320C208 1024 153 1014 101 978C79 963 61 945 46 923C10 871 0 816 0 704V320C0 208 10 153 46 101C61 79 79 61 101 46C153 10 208 0 320 0Z"/>
+  <path fill="none" stroke="#261b0d" stroke-opacity=".09" stroke-width="4" d="M320 0H704C816 0 871 10 923 46C945 61 963 79 978 101C1014 153 1024 208 1024 320V704C1024 816 1014 871 978 923C963 945 945 963 923 978C871 1014 816 1024 704 1024H320C208 1024 153 1014 101 978C79 963 61 945 46 923C10 871 0 816 0 704V320C0 208 10 153 46 101C61 79 79 61 101 46C153 10 208 0 320 0Z" transform="translate(2 2) scale(.99609375)"/>
+  
+  <mask id="stitch"><rect width="1024" height="1024" fill="white"/>
+    <rect x="300" y="235" width="101" height="253" rx="5"/>
+    <path fill="none" stroke="black" stroke-width="32" d="M683 165V762M683 248H800M683 393H800M683 538H800M683 683H800"/>
+    <circle cx="683" cy="248" r="30"/><circle cx="683" cy="393" r="30"/>
+    <circle cx="683" cy="538" r="30"/><circle cx="683" cy="683" r="30"/>
+  </mask>
+  <path fill="url(#face)" mask="url(#stitch)" d="M247 171H763Q794 171 794 202V789Q794 854 727 854H230V816H717C761 816 761 756 717 756H230V188Q230 171 247 171Z"/>
+  
+</svg>

@@ -148,7 +148,7 @@ extension Converter {
         guard let doc = PDFDocument(url: url), !doc.isLocked, doc.allowsCopying,
             let attrs = doc.documentAttributes,
             let creator = attrs[PDFDocumentAttribute.creatorAttribute] as? String,
-            ["墨叶 · 古籍排印 1.1", "墨叶 · 古籍排印 1.1.1", "墨叶 · 古籍排印 1.2", "墨叶 · 古籍排印 1.3", "墨叶 · 古籍排印 1.4", Self.creator, "墨叶 · 古籍排印 1.6"].contains(creator),
+            ["墨叶 · 古籍排印 1.1", "墨叶 · 古籍排印 1.1.1", "墨叶 · 古籍排印 1.2", "墨叶 · 古籍排印 1.3", "墨叶 · 古籍排印 1.4", "墨叶 · 古籍排印 1.5", Self.creator, "墨叶 · 古籍排印 1.6"].contains(creator),
             let root = doc.outlineRoot, root.numberOfChildren >= 2
         else { return nil }
         let hadCover = root.child(at: 0)?.label == "封面"
@@ -166,7 +166,7 @@ extension Converter {
         // Unbookmarked front matter belongs to the body, not the clickable index.
         if preview {
             while start > index+1, let page = doc.page(at: start-1),
-                  !page.annotations.contains(where: { $0.type == "Link" && $0.bounds.minX > 72 && $0.bounds.height > 500 }) {
+                  !page.annotations.contains(where: { $0.type == "Link" && $0.bounds.width >= 35 && $0.bounds.height > 500 }) {
                 try check()
                 start -= 1
             }
@@ -187,9 +187,9 @@ extension Converter {
         for i in start..<doc.pageCount {
             try check()
             guard let p = doc.page(at: i) else { throw Problem("PDF 第 \(i+1) 页损坏。") }
-            ends += p.annotations.filter { $0.type == "Link" && $0.bounds.minX > 72 }.count
+            ends += p.annotations.filter { $0.type == "Link" && $0.bounds.width >= 30 && $0.bounds.height < 150 }.count
         }
-        var warnings = ["已识别墨叶成书，仅调整封面。正文、目录和字体沿用原版；如需换字体、重排或简转繁，请选原始文档。"]
+        var warnings = ["已识别墨叶成书，仅调整封面。正文、目录和字体沿用原版；如需换字体或标点、重排或简转繁，请选原始文档。"]
         var labels = [String]()
         var bounds = CGRect(x: 0, y: 0, width: 550, height: 778)
         let changeColor = try !preview && hadCover && cover && !coverColor.matches(doc.page(at: 0))
@@ -266,7 +266,19 @@ extension Converter {
             warnings: warnings, pairs: ends / 2, labels: labels, existing: true)
         if preview {
             let state = PreviewProgress(indexCount: start-index,bodyCount: doc.pageCount-start)
-            result.source = PreviewSource(initial: state,sample: 0) { toc,i,_ in
+            result.source = PreviewSource(initial: state,sample: 0,jump: { i,point,_ in
+                guard (0..<state.indexCount).contains(i), let page = doc.page(at: index+i) else { return nil }
+                let hit = CGPoint(x: point.x,y: 778-point.y)
+                let links = page.annotations.filter { $0.type == "Link" && $0.bounds.width >= 35 }
+                guard let link = links.first(where: { $0.bounds.contains(hit) }) else { return nil }
+                for item in [link] + links.filter({ abs($0.bounds.midX-link.bounds.midX)<1 }) {
+                    if let dest = item.destination ?? (item.action as? PDFActionGoTo)?.destination,
+                       let p = dest.page, (start..<doc.pageCount).contains(doc.index(for: p)) {
+                        return doc.index(for: p)-start
+                    }
+                }
+                return nil
+            }) { toc,i,_ in
                 guard let page = doc.page(at: (toc ? index : start)+i) else { throw Problem("预览页面损坏。") }
                 return (page.thumbnail(of: NSSize(width: 1100,height: 1556),for: .mediaBox),state)
             }

@@ -30,7 +30,10 @@ QT = {
     "translations/qtbase_zh_CN.qm",
 }
 VC = {"msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
-FONTS = ["InkLeaf", "InkLeafExt", "InkColumnOne", "InkRiverTC", "InkCloudTC", "InkVermilion", "InkSerifTC"]
+FONTS = [
+    "InkLeaf", "InkLeafExt", "InkColumnOne", "InkRiverTC", "InkCloudTC", "InkVermilion", "InkSerifTC",
+    "InkHarborSerif", "InkHerb", "InkPearl", "InkHarborSans", "InkStops", "InkWood",
+]
 
 
 def run(*args):
@@ -139,6 +142,10 @@ def build(cache, output):
             root / "Moye.exe",
         )
         unpack(root / "runtime", py, wheels)
+        subprocess.run([
+            sys.executable, ROOT / "Tools/Kindle/build_reader.py", root / "Windows/KindleReader.exe",
+            "--sources", root / "Resources/Kindle",
+        ], check=True)
         for directory, names in [
             (
                 "Resources",
@@ -150,6 +157,10 @@ def build(cache, output):
                     "IMing-IPA.txt",
                     "LXGW-OFL.txt",
                     "Zhuque-OFL.txt",
+                    "ChironSung-OFL.txt",
+                    "Iansui-OFL.txt",
+                    "Huninn-OFL.txt",
+                    "ChironHei-OFL.txt",
                     "字体来源.txt",
                     "江南小記.txt",
                 ],
@@ -171,7 +182,7 @@ def build(cache, output):
                 ],
             ),
         ]:
-            (root / directory).mkdir()
+            (root / directory).mkdir(exist_ok=True)
             for name in names:
                 shutil.copyfile(ROOT / directory / name, root / directory / name)
         shutil.copyfile(SRC / "使用说明.txt", root / "使用说明.txt")
@@ -188,11 +199,15 @@ def build(cache, output):
                 "Moye/runtime/Lib/encodings/__init__.py",
                 "Moye/runtime/python313.dll",
                 "Moye/Windows/main.py",
+                "Moye/Windows/KindleReader.exe",
+                "Moye/Resources/Kindle/libmobi-0.12.zip",
+                "Moye/Resources/Kindle/NOTICE.txt",
                 "Moye/runtime/packages/pypdfium2_raw/pdfium.dll",
                 "Moye/runtime/packages/opencc/clib/share/opencc/s2t.json",
             }
             required.update("Moye/runtime/packages/PySide6/" + name for name in QT)
             required.update("Moye/runtime/" + name for name in VC)
+            required.update("Moye/Resources/" + name + ".ttf" for name in FONTS)
             if missing := required - set(z.namelist()):
                 raise ValueError(f"缺少运行组件：{sorted(missing)}")
             launcher = z.read("Moye/Moye.exe")
@@ -206,6 +221,6 @@ def build(cache, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache" / "moye-win64")
-    parser.add_argument("--output", type=Path, default=ROOT / "dist" / "墨叶-1.5-Windows-x64.zip")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist" / "墨叶-1.5.1-Windows-x64.zip")
     args = parser.parse_args()
     build(args.cache.resolve(), args.output.resolve())

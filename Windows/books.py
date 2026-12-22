@@ -2,7 +2,12 @@
 
 import posixpath
 import re
+import subprocess
+import sys
+import tempfile
+import time
 import unicodedata
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import cache
@@ -13,12 +18,14 @@ from zipfile import BadZipFile, ZipFile
 import opencc
 import pikepdf
 import pypdfium2 as pdfium
-from layout import units
+from layout import GENRES, VOLUME, WORK, units
 from lxml import etree as xml
 
-FORMATS = {".txt", ".epub", ".docx", ".pdf"}
+KINDLE = {".mobi", ".azw", ".azw3"}
+FORMATS = {".txt", ".epub", ".docx", ".pdf"} | KINDLE
 CREATOR = "墨叶 · 古籍排印"
-VERSION = "1.5"
+VERSION = "1.5.1"
+BYLINE = re.compile(r"^(?:作者|編者|编者|主編|主编)[：:]|(?:編纂|编纂|纂修|編著|编著|主編|主编|編選|编选|校注|選注|选注|撰|著|編|编)$")
 MIB = 1024 * 1024
 CHAPTER = re.compile(
     r"^(第[〇零一二三四五六七八九十百千两兩0-9]+[卷章回部篇節节]|卷[之第]?[〇零一二三四五六七八九十百千上下中0-9]+|序言$|前言$|後記$|后记$|附錄$|附录$|.{1,32}【有序】$)[^。！？；]*$"
@@ -71,6 +78,36 @@ def credit(value):
     return ""
 
 
+COPYRIGHT_TITLES = {
+    "版权", "版權", "版权页", "版權頁", "版权信息", "版權信息", "版權資訊", "版权声明", "版權聲明",
+    "copyright", "copyrightpage", "copyrightinformation",
+}
+NOTICE = re.compile(
+    r"(?:版权所有|版權所有|侵[权權]必究|保留所有[权權]利|allrightsreserved)[，,。.!！、；;·©]*"
+    r"(?:侵[权權]必究|翻印必究|不得翻印|保留所有[权權]利)?[。.!！]*"
+    r"|(?:copyright[:：]?©?|©)(?:[12][0-9]{3}|by)[^。！？]{0,96}[。.]?"
+    r"|(?:未经|未經)(?:作者|出版者|出版社|本社|版[权權]人)?(?:许可|許可|授权|授權|同意)[,，]?"
+    r"(?:不得|禁止|严禁|嚴禁)[^。！？]{1,70}。?"
+)
+IMPRINT_FIELD = re.compile(
+    r"(?:书名|書名|作者|著者|译者|譯者|编者|編者|出版(?:社|者|日期|时间|時間|发行|發行)?|发行|發行|"
+    r"印刷|印次|版次|定价|定價|开本|開本|字数|字數|责任编辑|責任編輯|版[权權](?:所有者|方|人|所有)|"
+    r"publisher|author|publishedby)[:：][^。！？!?]{1,80}"
+)
+CIP_DETAILS = re.compile(
+    r"[^。！？]{1,100}出版社[，,]\d{4}(?:[.年]\d{1,2}月?)?|[（(][^。！？]{1,64}[）)]|"
+    r"ⅰ[.．、].*ⅱ[.．、].*ⅲ[.．、].*|如有印装质量问题[，,][^。！？]{1,50}调换。?(?:电话[:：][0-9-]+)?"
+)
+CIP_FIELD = re.compile(
+    r"(?:责任编辑|装帧设计|责任印制|出版发行|社\s*址|邮政编码|网\s*址|印\s*刷|经\s*销|字\s*数|开\s*本|"
+    r"印\s*张|印\s*数|版\s*次|印\s*次|书\s*号|定\s*价)[\s:：]+[^。！？!?]{1,80}"
+)
+
+
+def compact(s):
+    return "".join(s.split()).lower()
+
+
 @dataclass
 class Book:
     title: str
@@ -78,6 +115,148 @@ class Book:
     lines: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     images: bool = False
+    omit_copyright: bool = False
+    boundaries: list = field(default_factory=lambda: [0])
+    copyright_starts: set = field(default_factory=set)
+    excluded: set = field(default_factory=set)
+    skipped: int = 0
+    origins: list = field(default_factory=list)
+    initial_genre: str = ""
+    initial_volume: bool = False
+
+    @property
+    def copyright_notice(self):
+        return f"已跳过 {self.skipped} 个独立版权页或章节，原文件未修改。"
+
+    def retained(self, origin, omit):
+        start = max(0, bisect_right(self.origins, origin) - 1)
+        if not omit or start not in self.excluded:
+            return origin
+        for candidates in (range(start, len(self.lines)), range(start - 1, -1, -1)):
+            for i in candidates:
+                if i not in self.excluded:
+                    return self.origins[i]
+        raise ValueError("移除版权页后没有可排版的文字，请取消勾选。")
+
+    def excerpt(self, anchor, omit):
+        start = max(0, bisect_right(self.origins, anchor) - 1)
+        while (start and not self.lines[start][1] and anchor - self.origins[start - 1] < 160
+               and not (omit and start - 1 in self.excluded)):
+            start -= 1
+        draft = Book(self.title, self.author)
+        for i in range(start - 1, -1, -1):
+            text, rank = self.lines[i]
+            if rank == 1:
+                draft.initial_genre = GENRES.get(text, "")
+                draft.initial_volume = bool(VOLUME.match(text))
+                break
+        budget = 1200
+        for i in range(start, len(self.lines)):
+            if omit and i in self.excluded:
+                continue
+            text, rank = self.lines[i]
+            offset = anchor - self.origins[i] if i == start and not rank and anchor - self.origins[i] >= 160 else 0
+            part = text[offset:offset + budget]
+            if part:
+                draft.lines.append((part, rank))
+                draft.origins.append(self.origins[i] + offset)
+            budget -= len(part)
+            if not budget or len(draft.lines) == 80:
+                break
+        return draft
+
+    def remove_printed_index(self):
+        i = next((i for i, (s, _) in enumerate(self.lines[:24])
+                  if compact(s) in ("目录", "目錄", "contents", "tableofcontents")), None)
+        if i is None:
+            return
+        names = []
+        for j in range(i+1, min(len(self.lines), i+4098)):
+            s, level = self.lines[j]
+            if level and len(names) >= 2 and s == names[0]:
+                headings = (t for t, rank in self.lines[j:] if rank)
+                if all(name in headings for name in names):
+                    def shifted(n):
+                        return n if n <= i else max(i, n-(j-i))
+                    self.boundaries = sorted({shifted(n) for n in self.boundaries})
+                    self.copyright_starts = {shifted(n) for n in self.copyright_starts if not i <= n < j}
+                    del self.lines[i:j]
+                return
+            if len(s.encode()) > 300 or re.search("[。！？；]", s):
+                return
+            names.append(re.sub(r"(?:[.…·]{2,}|\s{2,})\s*[0-9０-９]+$", "", s).strip())
+
+    def page_break(self, copyright=False):
+        if not self.omit_copyright:
+            return
+        if self.boundaries[-1] != len(self.lines):
+            self.boundaries.append(len(self.lines))
+        if copyright:
+            self.copyright_starts.add(len(self.lines))
+
+    def paged_text(self, raw, level=0):
+        if not self.omit_copyright or "\f" not in raw:
+            return self.add(raw, level)
+        for i, part in enumerate(raw.split("\f")):
+            if i:
+                self.page_break()
+            self.add(part, level)
+
+    def identify_copyright(self, pdf, check):
+        def titled(i):
+            s = self.lines[i][0]
+            return len(s.encode()) < 100 and compact(s) in COPYRIGHT_TITLES
+
+        def rights(a, b):
+            if b - a > 48:
+                return False
+            named = titled(a) or a in self.copyright_starts
+            cip = named and re.fullmatch(r"图书在版编目[（(]cip[）)]数据", compact(self.lines[a][0]))
+            legal = isbn = registration = False
+            fields = 0
+            for i in range(a, b):
+                raw = self.lines[i][0]
+                if len(raw.encode()) > 480:
+                    return False
+                if i == a and (titled(i) or cip):
+                    continue
+                s = compact(raw)
+                if cip and re.fullmatch(r"中国版本图书馆cip数据核字[（(]\d{4}[）)]第\d+号", s):
+                    registration = True
+                elif cip and CIP_DETAILS.fullmatch(s):
+                    continue
+                elif cip and CIP_FIELD.fullmatch(raw):
+                    fields += 1
+                elif NOTICE.fullmatch(s):
+                    legal = True
+                elif re.fullmatch(r"isbn(?:-1[03])?[:：]?[0-9][0-9x-]{8,21}", s):
+                    isbn = True
+                elif IMPRINT_FIELD.fullmatch(s):
+                    fields += 1
+                elif s != compact(self.title) and not re.fullmatch(r"[0-9]{1,4}", s):
+                    return False
+            if cip:
+                return registration and isbn and fields >= 2
+            return (legal or isbn or fields >= 2) if named else legal and (isbn or fields >= 2)
+
+        self.page_break()
+        remove = set()
+        count = 0
+        for a, b in zip(self.boundaries, self.boundaries[1:]):
+            check()
+            if rights(a, b):
+                remove.update(range(a, b))
+                count += 1
+            elif not pdf:
+                start = a if titled(a) or a in self.copyright_starts else None
+                for i in range(a + 1, b + 1):
+                    if i < b and not self.lines[i][1]:
+                        continue
+                    if start is not None and rights(start, i):
+                        remove.update(range(start, i))
+                        count += 1
+                    start = i if i < b and (titled(i) or i in self.copyright_starts) else None
+        self.excluded, self.skipped = remove, count
 
     def add(self, raw, level=0):
         for line in raw.splitlines():
@@ -90,11 +269,12 @@ class Book:
                 if n or len(prev) <= 30:
                     self.lines[-1] = prev + s, n or max(level, 1)
                     continue
-            if not rank and len(s.encode()) < 240:
-                if m := re.match(r"^(#{1,6}) (.+)", s):
-                    s, rank = m[2].strip(), len(m[1])
-                elif CHAPTER.match(s):
-                    rank = 1
+            if not rank and len(s.encode()) < 240 and (m := re.match(r"^(#{1,6}) (.+)", s)):
+                s, rank = m[2].strip(), len(m[1])
+            if WORK.match(s):
+                rank = 2
+            elif VOLUME.match(s) or (not rank and len(s.encode()) < 240 and CHAPTER.match(s)):
+                rank = 1
             if s:
                 self.lines.append((s, rank))
             if len(self.lines) >= 300000:
@@ -136,7 +316,7 @@ class Archive:
         if len(archive.infolist()) > 50000:
             raise ValueError("压缩包条目过多，请分卷处理。")
 
-    def parse(self, path, html=False):
+    def parse(self, path, html=False, kindle=False):
         item = self.files.get(path)
         if item is None:
             raise ValueError(f"缺少文件：{path}")
@@ -146,6 +326,11 @@ class Archive:
         if self.total > 128 * MIB or item.file_size > 48 * MIB:
             raise ValueError("解压后的文本过大，请分卷处理。")
         data = self.archive.read(item)
+        if kindle:
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError("Kindle 正文编码无效，无法可靠提取文字。") from exc
         if b"<!ENTITY" in data:
             raise ValueError("不支持自定义 XML 实体。")
         try:
@@ -185,7 +370,7 @@ def word(book, archive, check):
         if k == "t":
             return e.text or ""
         if k in ("br", "cr", "tab"):
-            return " " if k == "tab" else "\n"
+            return " " if k == "tab" else "\f" if attr(e, "type") == "page" else "\n"
         if k in ("footnoteReference", "endnoteReference"):
             note = notes.get((k, attr(e, "id")))
             if note:
@@ -200,7 +385,10 @@ def word(book, archive, check):
     for p in nodes(archive.parse("word/document.xml"), "p"):
         check()
         style = next((attr(n, "val") for n in p.findall("./{*}pPr/{*}pStyle")), "")
-        book.add("".join(map(collect, p)), outline(p) or styles.get(style) or heading(style))
+        if book.omit_copyright and any(attr(n, "val") not in ("false", "0", "off")
+                                       for n in p.findall("./{*}pPr/{*}pageBreakBefore")):
+            book.page_break()
+        book.paged_text("".join(map(collect, p)), outline(p) or styles.get(style) or heading(style))
 
 
 def resolve(base, ref):
@@ -213,9 +401,10 @@ def resolve(base, ref):
     return unicodedata.normalize("NFC", path + ("#" + unquote(anchor) if anchor else ""))
 
 
-def chapter(book, body):
+def chapter(book, body, kindle=False):
     rows, anchors, buf = [], [], []
     level, link = 0, ""
+    linked_text = None
     blocks = {
         "div",
         "section",
@@ -242,22 +431,24 @@ def chapter(book, body):
     }
 
     def flush():
-        nonlocal link
+        nonlocal link, linked_text
         s = "".join(buf).strip()
         if s:
-            rows.append((s, level, tuple(anchors), link))
+            rows.append((s, level, tuple(anchors), link if not kindle or linked_text == s else ""))
             anchors.clear()
         buf.clear()
         link = ""
+        linked_text = None
 
     def walk(e, pre=False):
-        nonlocal level, link
+        nonlocal level, link, linked_text
         k = tag(e).lower()
-        if (
-            k in ("head", "script", "style", "noscript", "rp")
-            or "hidden" in e.attrib
-            or (k == "nav" and "toc" in attr(e, "type"))
-        ):
+        if k in ("head", "script", "style", "noscript", "rp") or "hidden" in e.attrib:
+            return
+        if k == "nav" and ("toc" in attr(e, "type").split() or attr(e, "role") == "doc-toc"):
+            flush()
+            if 0 < len(rows) <= 4 and compact(rows[-1][0]) in ("目录", "目錄", "contents", "tableofcontents"):
+                rows.pop()
             return
         if k in ("svg", "img", "image", "object"):
             book.images = True
@@ -268,6 +459,8 @@ def chapter(book, body):
             anchors.append(key)
         if k == "a" and "://" not in attr(e, "href"):
             link = attr(e, "href")
+            if kindle and link:
+                linked_text = text(e)
         saved = level
         if re.fullmatch("h[1-6]", k):
             level = int(k[1])
@@ -304,7 +497,39 @@ def chapter(book, body):
     return rows
 
 
-def epub(book, archive, check):
+def kindle_book(book, path, check):
+    helper = Path(__file__).with_name("KindleReader.exe" if sys.platform == "win32" else "KindleReader")
+    if not helper.is_file():
+        raise ValueError("缺少 Kindle 导入组件，请重新解压完整应用。")
+    with path.open("rb") as source, tempfile.TemporaryFile() as result:
+        check()
+        with subprocess.Popen([helper], stdin=source, stdout=result, stderr=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as job:
+            limit = time.monotonic() + 90
+            try:
+                while job.poll() is None:
+                    check()
+                    if time.monotonic() > limit:
+                        raise ValueError("Kindle 解析超时，请检查文件或分卷处理。")
+                    time.sleep(0.03)
+            finally:
+                if job.poll() is None:
+                    job.kill()
+        if job.returncode:
+            raise ValueError({
+                3: "Kindle 电子书已加密或受 DRM 保护，仅支持无 DRM 文件。",
+                4: "不支持此 Kindle 变体。请使用无 DRM 的 MOBI7 或 KF8 文字书。",
+                5: "Kindle 文件或解压文本过大，请分卷处理。",
+                6: "无法写出 Kindle 临时文件，请检查可用空间。",
+            }.get(job.returncode, "Kindle 文件损坏或结构不完整，无法读取。"))
+        try:
+            with ZipFile(result) as z:
+                epub(book, Archive(z), check, kindle=True)
+        except BadZipFile as exc:
+            raise ValueError("Kindle 解析结果不完整。") from exc
+
+
+def epub(book, archive, check, kindle=False):
     container = archive.parse("META-INF/container.xml")
     base = next((attr(e, "full-path") for e in nodes(container, "rootfile")), "")
     root = archive.parse(base)
@@ -352,17 +577,63 @@ def epub(book, archive, check):
                             )
         except (ValueError, xml.XMLSyntaxError) as exc:
             book.warnings.append(f"目录文件 {path} 无法读取，改用正文标题：{exc}")
+    spine_files = set(spine)
+    guide_indexes = {resolve(base, attr(ref, "href")).partition("#")[0] for ref in nodes(root, "reference")
+                     if attr(ref, "type") == "toc" and attr(ref, "href")}
     for path in spine:
         check()
-        body = next(nodes(archive.parse(path, True), "body"), None)
+        doc = archive.parse(path, True, kindle=kindle)
+        body = next(nodes(doc, "body"), None)
         if body is None:
             raise ValueError(f"EPUB 章节缺少正文：{path}")
         images = book.images
-        rows = chapter(book, body)
+        rows = chapter(book, body, kindle)
+        if kindle:
+            # A MOBI7 file can put its linked index after the prose, in the same HTML part.
+            anchors = {path + "#" + anchor for row in rows for anchor in row[2]}
+            for i in reversed(range(len(rows))):
+                if len(rows[i][0]) >= 64 or compact(rows[i][0]) not in ("目录", "目錄", "contents", "tableofcontents"):
+                    continue
+                j, targets = i + 1, []
+                while j < len(rows) and rows[j][3]:
+                    key = resolve(path, rows[j][3])
+                    target = key.partition("#")[0]
+                    if not (key in anchors if target == path else target in spine_files):
+                        break
+                    targets.append(key)
+                    j += 1
+                if len(set(targets)) >= 2 and (j == len(rows) or not rows[j][3]):
+                    for key, row in zip(targets, rows[i+1:j]):
+                        toc.setdefault(key, (row[0], 1))
+                    del rows[i:j]
+            if not rows:
+                used.add(path)
+                continue
+        labels = {compact(text(t)) for t in doc.findall("./{*}head/{*}title")}
+        if path in toc:
+            labels.add(compact(toc[path][0]))
+        # A metadata label alone must not suppress linked prose or footnotes.
+        index = path in guide_indexes or labels.intersection(("目录", "目錄", "contents", "tableofcontents"))
+        if index and len(rows) >= 2 and all(row[3] for row in rows):
+            targets = [resolve(path, row[3]) for row in rows]
+            links = list(nodes(body, "a"))
+            if (len(set(targets)) >= 2 and len(links) == len(rows)
+                    and all(text(link) == row[0] for link, row in zip(links, rows))
+                    and all(key.partition("#")[0] != path and key.partition("#")[0] in spine_files for key in targets)):
+                for key, row in zip(targets, rows):
+                    if key not in toc and key.partition("#")[0] not in toc:
+                        toc[key] = row[0], 1
+                used.add(path)
+                used.update(path + "#" + anchor for row in rows for anchor in row[2])
+                book.images = images
+                continue
+        if rows:
+            book.page_break("copyright-page" in attr(body, "type").split() or attr(body, "role") == "doc-copyright"
+                            or bool(labels & COPYRIGHT_TITLES))
         if not rows and re.search("cover|titlepage", path, re.IGNORECASE):
             book.images = images
         start = 0
-        for i, row in enumerate(rows[:4]):
+        for i, row in enumerate(rows[:4] if not kindle else ()):
             if row[0].replace(" ", "") not in ("目录", "目錄", "Contents"):
                 continue
             end = i + 1
@@ -377,10 +648,17 @@ def epub(book, archive, check):
                         book.add(s, rank)
                 start = end
             break
-        for i, (s, rank, ids, _) in enumerate(rows[start:]):
-            keys = [path + "#" + a for a in ids] + ([] if i else [path])
+        file_target = start
+        if path in toc and VOLUME.match(toc[path][0]):
+            file_target = next((j for j in range(start, min(len(rows), start + 6)) if VOLUME.match(rows[j][0])), start)
+        front = re.search("cover|titlepage", path, re.IGNORECASE) or (path == spine[0] and rows and rows[0][0] == book.title)
+        for i, (s, rank, ids, _) in enumerate(rows[start:], start):
+            keys = [path + "#" + a for a in ids] + ([path] if i == file_target else [])
             matches = [k for k in keys if k in toc]
             used.update(matches)
+            if front and i < 6 and rank and len(s) <= 64 and BYLINE.search(s):
+                book.add(s)
+                continue
             if matches:
                 label, depth = toc[matches[0]]
                 if not rank and len(s) > max(48, len(label) + 10) and not s.startswith(label):
@@ -491,9 +769,10 @@ def read_pdf(book, path, check):
                     if not node.level:
                         roots.append((name, dest.get_index()))
             if creator == CREATOR and roots[:1] == [("目錄", 0)]:
+                book.omit_copyright = False
                 legacy(book, doc, headings, check)
                 return
-            if creator in {CREATOR + " " + v for v in ("1.1", "1.1.1", "1.2", "1.3", "1.4", "1.5", "1.6")}:
+            if creator in {CREATOR + " " + v for v in ("1.1", "1.1.1", "1.2", "1.3", "1.4", "1.5", VERSION, "1.6")}:
                 cover = roots[:1] == [("封面", 0)]
                 index = int(cover)
                 if (
@@ -508,7 +787,7 @@ def read_pdf(book, path, check):
                 while start > index + 1:
                     check()
                     if any(
-                        a.get("/Subtype") == "/Link" and float(a.Rect[0]) > 72
+                        a.get("/Subtype") == "/Link" and float(a.Rect[2]) - float(a.Rect[0]) >= 35
                         and float(a.Rect[3]) - float(a.Rect[1]) > 500
                         for a in doc.pages[start - 1].get("/Annots", [])
                     ):
@@ -523,7 +802,8 @@ def read_pdf(book, path, check):
                 for i in range(start, len(pdf)):
                     check()
                     ends += sum(
-                        a.get("/Subtype") == "/Link" and float(a.Rect[0]) > 72
+                        a.get("/Subtype") == "/Link" and float(a.Rect[2]) - float(a.Rect[0]) >= 30
+                        and float(a.Rect[3]) - float(a.Rect[1]) < 150
                         for a in doc.pages[i].get("/Annots", [])
                     )
                 return Edition(
@@ -548,6 +828,7 @@ def read_pdf(book, path, check):
                     else:
                         parts[j] = name, level
                     offset = j + 1
+                book.page_break()
                 for line in parts:
                     book.add(*line)
             if blank:
@@ -560,8 +841,8 @@ def converter():
     return opencc.OpenCC(str(Path(opencc.__file__).parent / "clib" / "share" / "opencc" / "s2t.json"))
 
 
-def read(path: Path, traditional, check):
-    book = Book(path.stem)
+def load(path: Path, check, inspect_copyright):
+    book = Book(path.stem, omit_copyright=inspect_copyright)
     ext = path.suffix.lower()
     if ext == ".pdf":
         if edition := read_pdf(book, path, check):
@@ -576,7 +857,9 @@ def read(path: Path, traditional, check):
                 raise UnicodeError()
         except UnicodeError as exc:
             raise ValueError("请将 TXT 另存为 UTF-8 或带 BOM 的 UTF-16。") from exc
-        book.add(s)
+        book.paged_text(s)
+    elif ext in KINDLE:
+        kindle_book(book, path, check)
     elif ext in (".epub", ".docx"):
         try:
             with ZipFile(path) as archive:
@@ -584,11 +867,32 @@ def read(path: Path, traditional, check):
         except BadZipFile as exc:
             raise ValueError("文档压缩包损坏或受密码保护。") from exc
     else:
-        raise ValueError("只支持 EPUB、TXT、DOCX 和文字版 PDF。")
+        raise ValueError("只支持 EPUB、无 DRM 的 MOBI / AZW / AZW3、TXT、DOCX 和文字版 PDF。")
     if not book.lines:
         raise ValueError("未找到可提取的文字。扫描件请先做 OCR。")
     if sum(len(s.encode()) for s, _ in book.lines) >= 32 * MIB:
         raise ValueError("文档过大，请分卷处理。")
+    book.remove_printed_index()
+    if book.omit_copyright:
+        book.identify_copyright(ext == ".pdf", check)
+    offset = 0
+    for s, _ in book.lines:
+        book.origins.append(offset)
+        offset += len(s)
+    return book
+
+
+def prepare_book(raw, traditional, check, omit_copyright=False):
+    from dataclasses import replace
+    if isinstance(raw, Edition):
+        return raw
+    book = replace(raw, lines=raw.lines.copy(), warnings=raw.warnings.copy())
+    if omit_copyright and raw.skipped:
+        book.lines = [line for i, line in enumerate(raw.lines) if i not in raw.excluded]
+        book.origins = [n for i, n in enumerate(raw.origins) if i not in raw.excluded]
+        if not book.lines:
+            raise ValueError("移除版权页后没有可排版的文字，请取消勾选。")
+        book.warnings.append(raw.copyright_notice)
     if book.images:
         book.warnings.append("检测到插图或嵌入对象，仅提取文字，图片中的字未识别。")
     if any("□" in s for s, _ in book.lines):
@@ -619,3 +923,7 @@ def read(path: Path, traditional, check):
     if len(names) == 1:
         book.author = names.pop() or book.author
     return book
+
+
+def read(path: Path, traditional, check, omit_copyright=False):
+    return prepare_book(load(path, check, omit_copyright), traditional, check, omit_copyright)

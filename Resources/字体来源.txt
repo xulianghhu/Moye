@@ -1,4 +1,7 @@
-墨叶 1.4 字体来源和授权
+墨叶 1.5.1 字体来源和授权
+
+InkStops 为墨叶自绘的三个竖排句读符号（句号、逗号、顿号），生成源码见 Tools/stops.py。PDF 文字层仍保留原标点字符。
+InkWood 为墨叶自绘的刻本句读与结构符号，生成源码见 Tools/wood.py。引号使用独立的零宽字形和 PDF 隐形文字模式。
 
 下列为墨叶内专用的竖排衍生字库，已更名；界面中的原字体名用于说明字形来源。字形旋转后配合竖排文字矩阵使用，保留可见码位的映射，同形异码分别编码。部分 CFF 曲线已转为二次曲线，不提供原字体的全部排版特性。字库不单独销售。
 
@@ -15,6 +18,20 @@
 • InkSerifTC：思源宋體 TC，SourceHanSerifTC-Regular.otf，2.003R，Adobe-OFL.txt。
   Copyright 2017–2024 Adobe, with Reserved Font Name 'Source'.
   https://github.com/adobe-fonts/source-han-serif/tree/2.003R/OTF/TraditionalChinese
+
+以下四款同样采用 SIL OFL 1.1。使用 Google Fonts 完整桌面版 Regular（400）制备，不是网页分片或样张子集。重建时请将下载文件保存为对应的原文件名，使用 Tools/columns.py 旋转并更名。原始版权声明分别保留在许可文本和衍生字体中。
+• InkHarborSerif：昭源宋體，ChironSungHK-Regular.ttf，1.019，ChironSung-OFL.txt。
+  https://github.com/chiron-fonts/chiron-sung-hk
+  https://fonts.gstatic.com/s/chironsunghk/v3/nuFtD_XLTZPpXIpS3-3dhGzHTSilFc8oGNI59hRj9OSt_krURtf4_Q.ttf
+• InkHerb：芫荽，Iansui-Regular.ttf，1.012，Iansui-OFL.txt。
+  https://github.com/ButTaiwan/iansui
+  https://fonts.gstatic.com/s/iansui/v14/w8gbH2UoTuUp5bOajSGD1FcXoQ.ttf
+• InkPearl：粉圓，Huninn-Regular.ttf，1.003，Huninn-OFL.txt。
+  https://github.com/justfont/Huninn
+  https://fonts.gstatic.com/s/huninn/v9/OpNNnoINg9bQ4xkpjiHQjittXw.ttf
+• InkHarborSans：昭源黑體，ChironHeiHK-Regular.ttf，2.530，ChironHei-OFL.txt。
+  https://github.com/chiron-fonts/chiron-hei-hk
+  https://fonts.gstatic.com/s/chironheihk/v7/wXK-E3MSr44vpVKPvzqVJaxhp3w7QQhPNY163lJtr18MkTEyjPI0.ttf
 
 采用 IPA Font License Agreement v1.0 的衍生字体：
 • InkColumnOne：基于一點明體 I.Ming 8.10，按所附 IMing-IPA.txt 的 IPA 字体许可 1.0 分发。

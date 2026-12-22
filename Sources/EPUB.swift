@@ -34,28 +34,41 @@ private struct Chapter {
     var buffer = ""
     var level = 0
     var link: String?
+    var linkedText: String?
+    var kindle = false
     var advisoryNotes = false
     static let blocks: Set<String> = ["div","section","article","header","footer","aside","p","li","dt","dd","blockquote","pre","tr","td","br","hr","h1","h2","h3","h4","h5","h6"]
     mutating func flush() {
         let s = buffer.trim
         if !s.isEmpty {
-            rows.append(HTMLLine(text: s, level: level, anchors: anchors, link: link))
+            rows.append(HTMLLine(text: s, level: level, anchors: anchors, link: !kindle || linkedText == s ? link : nil))
             anchors.removeAll()
         }
         buffer = ""
         link = nil
+        linkedText = nil
     }
 
     mutating func walk(_ e: XMLElement) {
         let name = e.tag.lowercased()
         if ["style","script","head","noscript","rp"].contains(name) || e.attr("hidden") != nil { return }
         if ["svg","img","image","object"].contains(name) { images = true; return }
-        if name == "nav", e.attr("type")?.contains("toc") == true { return }
+        if name == "nav", e.attr("type")?.split(separator: " ").contains("toc") == true || e.attr("role") == "doc-toc" {
+            flush()
+            if let last = rows.last, rows.count <= 4,
+               ["目录","目錄","contents","tableofcontents"].contains(last.text.filter { !$0.isWhitespace }.lowercased()) {
+                rows.removeLast()
+            }
+            return
+        }
         let isBlock = Self.blocks.contains(name)
         let saved = level
         if isBlock { flush() }
         if let id = e.attr("id") ?? e.attr("name") { anchors.append(id) }
-        if name == "a", let href = e.attr("href"), !href.contains("://") { link = href }
+        if name == "a", let href = e.attr("href"), !href.contains("://") {
+            link = href
+            if kindle { linkedText = e.stringValue?.trim }
+        }
         if name.hasPrefix("h"), name.count == 2, let n = name.last?.wholeNumberValue { level = n }
         if e.attr("role") == "heading" { level = Int(e.attr("aria-level") ?? "") ?? 1 }
         if name == "aside" || e.attr("type")?.contains("noteref") == true { advisoryNotes = true }
@@ -82,7 +95,7 @@ private struct Chapter {
 }
 
 extension Book {
-    mutating func epub(_ archive: Archive, check: () throws -> Void) throws {
+    mutating func epub(_ archive: Archive, kindle: Bool = false, check: () throws -> Void) throws {
         let container = try archive.xml("META-INF/container.xml")
         guard let file = try container.all("rootfile").first?.attr("full-path") else { throw Problem("EPUB 缺少 OPF 入口。") }
         let opf = try archive.xml(file)
@@ -141,22 +154,75 @@ extension Book {
                 }
             } catch { warnings.append("EPUB 导航文件无法解析，将按其他标题识别。") }
         }
+        let spineFiles = Set(spine)
+        let guideIndexes = Set(try opf.all("reference").compactMap { ref -> String? in
+            guard ref.attr("type") == "toc", let href = ref.attr("href") else { return nil }
+            return String(resolve(href,from: file).prefix { $0 != "#" })
+        })
         var used = Set<String>(), notes = false
         for path in spine {
             try check()
             try autoreleasepool {
                 let root = try archive.xml(path, html: true)
                 guard let body = try root.all("body").first else { throw Problem("EPUB 章节缺少正文：\(path)") }
-                var chapter = Chapter()
+                var chapter = Chapter(kindle: kindle)
                 chapter.walk(body)
                 chapter.flush()
+                var rows = chapter.rows
+                if kindle {
+                    // MOBI7 may contain both the book and a trailing linked index in one HTML file.
+                    let anchors = Set(rows.flatMap(\.anchors).map { path+"#"+$0 })
+                    for i in rows.indices.reversed() where rows[i].text.utf8.count < 64 &&
+                        ["目录","目錄","contents","tableofcontents"].contains(rows[i].text.filter { !$0.isWhitespace }.lowercased()) {
+                        var j = i+1
+                        var targets = [String]()
+                        while j < rows.count, let href = rows[j].link {
+                            let key = resolve(href,from: path)
+                            let base = String(key.prefix { $0 != "#" })
+                            guard base == path ? anchors.contains(key) : spineFiles.contains(base) else { break }
+                            targets.append(key)
+                            j += 1
+                        }
+                        guard Set(targets).count >= 2, j == rows.count || rows[j].link == nil else { continue }
+                        for (key,row) in zip(targets,rows[(i+1)..<j]) where toc[key] == nil {
+                            toc[key] = Reference(name: row.text,level: 1)
+                        }
+                        rows.removeSubrange(i..<j)
+                    }
+                    if rows.isEmpty { used.insert(path); return }
+                }
+                let pageTitle = root.elements.first { $0.tag == "head" }?.elements.first { $0.tag == "title" }?.stringValue
+                let labels = [pageTitle,toc[path]?.name].compactMap { $0?.filter { !$0.isWhitespace }.lowercased() }
+                // EPUB 2 often puts the contents label only in the guide, NCX or HTML head.
+                // A chapter with links in prose (including note references) is not an index.
+                if rows.count >= 2, guideIndexes.contains(path) || labels.contains(where: { ["目录","目錄","contents","tableofcontents"].contains($0) }),
+                   rows.allSatisfy({ $0.link != nil }) {
+                    let targets = rows.compactMap { $0.link.map { resolve($0,from: path) } }
+                    let links = try body.all("a")
+                    if Set(targets).count >= 2, links.count == rows.count,
+                       zip(links,rows).allSatisfy({ $0.stringValue?.trim == $1.text }),
+                       targets.allSatisfy({ key in
+                           let base = String(key.prefix { $0 != "#" })
+                           return base != path && spineFiles.contains(base)
+                       }) {
+                        for (key,row) in zip(targets,rows) where toc[key] == nil && toc[String(key.prefix { $0 != "#" })] == nil {
+                            toc[key] = Reference(name: row.text, level: 1)
+                        }
+                        used.insert(path)
+                        for row in rows { used.formUnion(row.anchors.map { path+"#"+$0 }) }
+                        return
+                    }
+                }
                 let cover = ["cover","titlepage"].contains { path.lowercased().contains($0) }
-                if chapter.images, !chapter.rows.isEmpty || !cover { hasImages = true }
+                if chapter.images, !rows.isEmpty || !cover { hasImages = true }
                 notes = notes || chapter.advisoryNotes
-                let rows = chapter.rows
+                if !rows.isEmpty {
+                    pageBreak(copyright: body.attr("type")?.split(separator: " ").contains("copyright-page") == true ||
+                              body.attr("role") == "doc-copyright" || labels.contains(where: Self.copyrightTitles.contains))
+                }
                 var start = 0
                 // Replace a front-of-book linked index only, not ordinary linked prose.
-                if let index = rows.prefix(4).firstIndex(where: { ["目录","目錄","Contents"].contains($0.text.replacingOccurrences(of: " ", with: "")) }) {
+                if !kindle, let index = rows.prefix(4).firstIndex(where: { ["目录","目錄","Contents"].contains($0.text.replacingOccurrences(of: " ", with: "")) }) {
                     var end = index+1
                     while end < rows.count, let href = rows[end].link {
                         let key = resolve(href, from: path)
@@ -174,11 +240,20 @@ extension Book {
                         start = end
                     }
                 }
+                // A file-level volume link may precede the actual heading by a few lines.
+                let fileTarget = toc[path]?.name.volumeHeading == true
+                    ? rows.indices.dropFirst(start).prefix(6).first { rows[$0].text.volumeHeading } ?? start : start
                 for (i,row) in rows.enumerated() where i >= start {
                     var keys = row.anchors.map { path+"#"+$0 }
-                    if i == start { keys.append(path) }
+                    if i == fileTarget { keys.append(path) }
                     let matches = keys.filter { toc[$0] != nil }
                     used.formUnion(matches)
+                    if (cover || (path == spine.first && rows.first?.text == title)), i < 6,
+                       row.level > 0, row.text.count <= 64,
+                       row.text.range(of: #"^(?:作者|編者|编者|主編|主编)[：:]|(?:編纂|编纂|纂修|編著|编著|主編|主编|編選|编选|校注|選注|选注|撰|著|編|编)$"#,options: .regularExpression) != nil {
+                        append(row.text)
+                        continue
+                    }
                     if let key = matches.first, let ref = toc[key] {
                         if row.level == 0 && row.text.count > max(48, ref.name.count+10) && !row.text.hasPrefix(ref.name) {
                             append(ref.name, level: ref.level)
