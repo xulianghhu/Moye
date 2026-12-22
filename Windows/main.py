@@ -13,6 +13,7 @@ def batch(args):
     from printing import DOCUMENT_ERRORS, FACES, Options, export
 
     parser = argparse.ArgumentParser()
+    parser.add_argument("--epub", action="store_true")
     parser.add_argument("--traditional", action="store_true")
     parser.add_argument("--no-cover", action="store_true")
     parser.add_argument("--vermilion", action="store_true")
@@ -25,7 +26,7 @@ def batch(args):
     cfg = parser.parse_args(args)
     files, errors = scan(cfg.paths, lambda: None)
     opt = Options(cfg.traditional, cover=not cfg.no_cover, face=cfg.font, vermilion=cfg.vermilion,
-                  half_rail=cfg.half_rail, omit_copyright=cfg.omit_copyright)
+                  half_rail=cfg.half_rail, omit_copyright=cfg.omit_copyright, epub=cfg.epub)
     for path in files:
         try:
             result = export(path, cfg.folder, opt)

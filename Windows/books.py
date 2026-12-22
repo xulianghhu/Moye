@@ -9,7 +9,7 @@ import time
 import unicodedata
 from bisect import bisect_right
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from pathlib import Path
 from urllib.parse import unquote
@@ -24,7 +24,7 @@ from lxml import etree as xml
 KINDLE = {".mobi", ".azw", ".azw3"}
 FORMATS = {".txt", ".epub", ".docx", ".pdf"} | KINDLE
 CREATOR = "墨叶 · 古籍排印"
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 BYLINE = re.compile(r"^(?:作者|編者|编者|主編|主编)[：:]|(?:編纂|编纂|纂修|編著|编著|主編|主编|編選|编选|校注|選注|选注|撰|著|編|编)$")
 MIB = 1024 * 1024
 CHAPTER = re.compile(
@@ -108,6 +108,14 @@ def compact(s):
     return "".join(s.split()).lower()
 
 
+INDEX_TITLES = {"目录", "目錄", "总目录", "總目錄", "contents", "tableofcontents"}
+TRANSLATION_REGISTRATION = re.compile(r"著作权合同登记号[:：]?图字[:：]?[0-9-]+号")
+TRANSLATION_DETAIL = re.compile(
+    r"(?:关注我们的微[博信]|意见反馈微信)[:：]@?[\w.-]{1,50}|"
+    r"(?:(?:simplified|traditional)chineseeditioncopyright©?\d{4}by|thiseditionarrangedwith|through)[a-z&.,'’-]{2,140}"
+)
+
+
 @dataclass
 class Book:
     title: str
@@ -123,6 +131,7 @@ class Book:
     origins: list = field(default_factory=list)
     initial_genre: str = ""
     initial_volume: bool = False
+    note_rows: set = field(default_factory=set)
 
     @property
     def copyright_notice(self):
@@ -158,6 +167,8 @@ class Book:
             offset = anchor - self.origins[i] if i == start and not rank and anchor - self.origins[i] >= 160 else 0
             part = text[offset:offset + budget]
             if part:
+                if i in self.note_rows:
+                    draft.note_rows.add(len(draft.lines))
                 draft.lines.append((part, rank))
                 draft.origins.append(self.origins[i] + offset)
             budget -= len(part)
@@ -180,6 +191,7 @@ class Book:
                         return n if n <= i else max(i, n-(j-i))
                     self.boundaries = sorted({shifted(n) for n in self.boundaries})
                     self.copyright_starts = {shifted(n) for n in self.copyright_starts if not i <= n < j}
+                    self.note_rows = {shifted(n) for n in self.note_rows if not i <= n < j}
                     del self.lines[i:j]
                 return
             if len(s.encode()) > 300 or re.search("[。！？；]", s):
@@ -212,6 +224,8 @@ class Book:
                 return False
             named = titled(a) or a in self.copyright_starts
             cip = named and re.fullmatch(r"图书在版编目[（(]cip[）)]数据", compact(self.lines[a][0]))
+            translation = named and any(len(s) < 240 and TRANSLATION_REGISTRATION.fullmatch(compact(s))
+                                        for s, _ in self.lines[a:b])
             legal = isbn = registration = False
             fields = 0
             for i in range(a, b):
@@ -233,10 +247,17 @@ class Book:
                     isbn = True
                 elif IMPRINT_FIELD.fullmatch(s):
                     fields += 1
+                elif translation and re.fullmatch(r"(?:书\s*名|作\s*者|译\s*者|责任编辑|出版发行)\s+[^。！？!?]{1,80}", raw):
+                    fields += 1
+                elif translation and (TRANSLATION_REGISTRATION.fullmatch(s) or TRANSLATION_DETAIL.fullmatch(s)
+                                      or (i == a + 1 and re.fullmatch(r"(?i)[a-z][a-z0-9 ,:.'’&-]{1,100} by [a-z .’'-]+", raw))):
+                    continue
                 elif s != compact(self.title) and not re.fullmatch(r"[0-9]{1,4}", s):
                     return False
             if cip:
                 return registration and isbn and fields >= 2
+            if translation:
+                return legal and isbn and fields >= 2
             return (legal or isbn or fields >= 2) if named else legal and (isbn or fields >= 2)
 
         self.page_break()
@@ -401,10 +422,13 @@ def resolve(base, ref):
     return unicodedata.normalize("NFC", path + ("#" + unquote(anchor) if anchor else ""))
 
 
-def chapter(book, body, kindle=False):
+def chapter(book, body, annotated_edition=False):
     rows, anchors, buf = [], [], []
     level, link = 0, ""
     linked_text = None
+    references, previous = set(), set()
+    following_style = None
+    note_block = False
     blocks = {
         "div",
         "section",
@@ -431,17 +455,18 @@ def chapter(book, body, kindle=False):
     }
 
     def flush():
-        nonlocal link, linked_text
+        nonlocal link, linked_text, references, previous
         s = "".join(buf).strip()
         if s:
-            rows.append((s, level, tuple(anchors), link if not kindle or linked_text == s else ""))
+            rows.append((s, level, tuple(anchors), link if linked_text == s else "", note_block))
+            previous, references = references, set()
             anchors.clear()
         buf.clear()
         link = ""
         linked_text = None
 
     def walk(e, pre=False):
-        nonlocal level, link, linked_text
+        nonlocal level, link, linked_text, note_block, following_style
         k = tag(e).lower()
         if k in ("head", "script", "style", "noscript", "rp") or "hidden" in e.attrib:
             return
@@ -455,11 +480,33 @@ def chapter(book, body, kindle=False):
             return
         if k in blocks:
             flush()
+        saved_note = note_block
+        css = attr(e, "class")
+        if k == "sup" or k == "span" and css == "sup":
+            if re.fullmatch(r"\[\d{1,3}\]|[①-⑳]", text(e)):
+                references.add(text(e))
+        if k in blocks and (css in {"footnote", "endnote", "note"} or attr(e, "type") in {"footnote", "endnote"}
+                            or annotated_edition and k == "div" and css in {"ref", "ref2"}
+                            or attr(e, "role") in {"doc-footnote", "doc-endnote"}):
+            note_block = True
+        if k == "p":
+            # A reference can restart at [1] or ① in every paragraph.
+            prefix = text(e)[:12]
+            matched = any(prefix.startswith(mark) for mark in previous)
+            continued = following_style and css in (following_style + "-np", following_style + "-last-np")
+            if matched or continued or prefix.startswith(("【集解】", "【索隐】", "【索隱】", "【正义】", "【正義】")):
+                note_block = True
+            if not continued or css.endswith("-last-np"):
+                following_style = None
+            if matched and css.endswith("-first-np"):
+                following_style = css.removesuffix("-first-np")
+        elif k in blocks and k.startswith("h"):
+            following_style = None
         if key := attr(e, "id") or attr(e, "name"):
             anchors.append(key)
         if k == "a" and "://" not in attr(e, "href"):
             link = attr(e, "href")
-            if kindle and link:
+            if link:
                 linked_text = text(e)
         saved = level
         if re.fullmatch("h[1-6]", k):
@@ -471,8 +518,11 @@ def chapter(book, body, kindle=False):
             warning = "外链脚注按原书出现顺序保留，未自动合并。"
             if warning not in book.warnings:
                 book.warnings.append(warning)
+        inline_reference = (k == "span" and css == "text-1" and not note_block and not level and not len(e)
+                            and tag(e.getparent()) == "p" and "".join(buf).strip()
+                            and (annotated_edition or text(e).startswith(("详《", "詳《", "见《", "見《", "旧注：", "舊注：", "按："))))
         wrap = (
-            k == "rt" or k == "span" and attr(e, "class") in {"note", "annotation", "jiazhu", "夹注", "夾注"}
+            k == "rt" or inline_reference or k == "span" and css in {"note", "annotation", "jiazhu", "夹注", "夾注"}
         ) and not text(e).startswith("【")
         pre |= k == "pre"
 
@@ -491,6 +541,7 @@ def chapter(book, body, kindle=False):
         if k in blocks:
             flush()
         level = saved
+        note_block = saved_note
 
     walk(body)
     flush()
@@ -538,6 +589,8 @@ def epub(book, archive, check, kindle=False):
     if len(authors) == 1:
         book.author = credit(authors[0])
     manifest, toc, used = {}, {}, set()
+    roots, volumes = {}, {}
+    pending_volume = None
     nav = ncx = None
     for e in nodes(root, "item"):
         path = resolve(base, attr(e, "href"))
@@ -562,10 +615,11 @@ def epub(book, archive, check, kindle=False):
                     href = next((attr(n, "src") for n in e if tag(n) == "content"), "")
                     name = next((text(n) for n in e if tag(n) == "navLabel"), "")
                     if href and name:
-                        toc[resolve(path, href)] = (
-                            name,
-                            1 + sum(tag(n) == "navPoint" for n in e.iterancestors()),
-                        )
+                        key = resolve(path, href)
+                        depth = 1 + sum(tag(n) == "navPoint" for n in e.iterancestors())
+                        if depth == 1 and any(tag(n) == "navPoint" for n in e):
+                            roots[key] = name
+                        toc[key] = name, depth
             else:
                 groups = sorted(nodes(doc, "nav"), key=lambda e: "toc" not in attr(e, "type"))
                 if groups:
@@ -580,14 +634,23 @@ def epub(book, archive, check, kindle=False):
     spine_files = set(spine)
     guide_indexes = {resolve(base, attr(ref, "href")).partition("#")[0] for ref in nodes(root, "reference")
                      if attr(ref, "type") == "toc" and attr(ref, "href")}
+    commentary_styles = set()
     for path in spine:
         check()
+        if path in volumes:
+            pending_volume = volumes[path]
         doc = archive.parse(path, True, kindle=kindle)
         body = next(nodes(doc, "body"), None)
         if body is None:
             raise ValueError(f"EPUB 章节缺少正文：{path}")
         images = book.images
-        rows = chapter(book, body, kindle)
+        annotated_edition = False
+        if any(tag(el).startswith("h") and attr(el, "class").startswith("heading-0") for el in body):
+            styles = {resolve(path, attr(el, "href")) for el in nodes(doc, "link") if attr(el, "rel") == "stylesheet"}
+            if any(tag(el) == "div" and attr(el, "class") in {"ref", "ref2"} for el in body):
+                commentary_styles.update(styles)
+            annotated_edition = bool(styles & commentary_styles)
+        rows = chapter(book, body, annotated_edition)
         if kindle:
             # A MOBI7 file can put its linked index after the prose, in the same HTML part.
             anchors = {path + "#" + anchor for row in rows for anchor in row[2]}
@@ -612,48 +675,59 @@ def epub(book, archive, check, kindle=False):
         labels = {compact(text(t)) for t in doc.findall("./{*}head/{*}title")}
         if path in toc:
             labels.add(compact(toc[path][0]))
-        # A metadata label alone must not suppress linked prose or footnotes.
-        index = path in guide_indexes or labels.intersection(("目录", "目錄", "contents", "tableofcontents"))
-        if index and len(rows) >= 2 and all(row[3] for row in rows):
-            targets = [resolve(path, row[3]) for row in rows]
-            links = list(nodes(body, "a"))
-            if (len(set(targets)) >= 2 and len(links) == len(rows)
-                    and all(text(link) == row[0] for link, row in zip(links, rows))
-                    and all(key.partition("#")[0] != path and key.partition("#")[0] in spine_files for key in targets)):
-                for key, row in zip(targets, rows):
-                    if key not in toc and key.partition("#")[0] not in toc:
+        # Allow consecutive bilingual headings. Only whole-line links into the
+        # spine count; prose with a note link must end the navigation block.
+        named = path in guide_indexes or labels.intersection(INDEX_TITLES)
+        first = next((i for i, row in enumerate(rows[:4]) if compact(row[0]) in INDEX_TITLES), None)
+        if not kindle and (first is not None or named):
+            begin = first if first is not None else 0
+            links = begin
+            while links < len(rows) and compact(rows[links][0]) in INDEX_TITLES:
+                links += 1
+            end = links
+            targets = []
+            anchors = {path + "#" + a for row in rows for a in row[2]}
+            while end < len(rows) and rows[end][3]:
+                key = resolve(path, rows[end][3])
+                file = key.partition("#")[0]
+                if not (key in anchors if file == path else file in spine_files):
+                    break
+                targets.append(key)
+                end += 1
+            if len(set(targets)) >= 2 and (first is not None or end == len(rows)):
+                for key, row in zip(targets, rows[links:end]):
+                    file = key.partition("#")[0]
+                    if compact(rows[begin][0]) in ("总目录", "總目錄") and roots.get(key) == row[0]:
+                        volumes[file] = row[0]
+                    if key not in toc and file not in toc:
                         toc[key] = row[0], 1
-                used.add(path)
-                used.update(path + "#" + anchor for row in rows for anchor in row[2])
-                book.images = images
-                continue
+                used.update(path + "#" + a for row in rows[begin:end] for a in row[2])
+                del rows[begin:end]
+                if path in toc and compact(toc[path][0]) in INDEX_TITLES:
+                    used.add(path)
+                if not rows:
+                    used.add(path)
+                    book.images = images
+                    continue
         if rows:
             book.page_break("copyright-page" in attr(body, "type").split() or attr(body, "role") == "doc-copyright"
                             or bool(labels & COPYRIGHT_TITLES))
         if not rows and re.search("cover|titlepage", path, re.IGNORECASE):
             book.images = images
-        start = 0
-        for i, row in enumerate(rows[:4] if not kindle else ()):
-            if row[0].replace(" ", "") not in ("目录", "目錄", "Contents"):
-                continue
-            end = i + 1
-            while end < len(rows) and rows[end][3]:
-                key = resolve(path, rows[end][3])
-                item = toc.get(key.split("#")[0])
-                toc.setdefault(key, item if item and item[0] == rows[end][0] else (rows[end][0], 1))
-                end += 1
-            if end > i + 2:
-                for s, rank, *_ in rows[:i]:
-                    if s != book.title:
-                        book.add(s, rank)
-                start = end
-            break
-        file_target = start
+        # Root, cover and index may share one NCX destination. Carry the
+        # volume across empty covers and removed indexes to its first text.
+        if path in volumes:
+            used.update(k for k in roots if k.partition("#")[0] == path)
+        if rows and pending_volume:
+            if rows[0][0] != pending_volume:
+                book.add(pending_volume, 1)
+            pending_volume = None
+        file_target = 0
         if path in toc and VOLUME.match(toc[path][0]):
-            file_target = next((j for j in range(start, min(len(rows), start + 6)) if VOLUME.match(rows[j][0])), start)
+            file_target = next((j for j in range(min(len(rows), 6)) if VOLUME.match(rows[j][0])), 0)
         front = re.search("cover|titlepage", path, re.IGNORECASE) or (path == spine[0] and rows and rows[0][0] == book.title)
-        for i, (s, rank, ids, _) in enumerate(rows[start:], start):
-            keys = [path + "#" + a for a in ids] + ([path] if i == file_target else [])
+        for i, (s, rank, ids, _, note) in enumerate(rows):
+            keys = [path + "#" + a for a in ids] + ([path] if i == file_target and path not in used else [])
             matches = [k for k in keys if k in toc]
             used.update(matches)
             if front and i < 6 and rank and len(s) <= 64 and BYLINE.search(s):
@@ -665,7 +739,12 @@ def epub(book, archive, check, kindle=False):
                     book.add(label, depth)
                 else:
                     rank = depth
+            start = len(book.lines)
             book.add(s, rank)
+            if note:
+                book.note_rows.update(j for j in range(start, len(book.lines)) if not book.lines[j][1])
+            if volumes and len(book.lines) > start and book.lines[-1][1] == 1 and s != volumes.get(path):
+                book.lines[-1] = book.lines[-1][0], 2
     if missed := len(toc.keys() - used):
         book.warnings.append(f"有 {missed} 个原目录目标未匹配，已按可识别的正文结构重建。")
 
@@ -772,7 +851,7 @@ def read_pdf(book, path, check):
                 book.omit_copyright = False
                 legacy(book, doc, headings, check)
                 return
-            if creator in {CREATOR + " " + v for v in ("1.1", "1.1.1", "1.2", "1.3", "1.4", "1.5", VERSION, "1.6")}:
+            if creator in {CREATOR + " " + v for v in ("1.1", "1.1.1", "1.2", "1.3", "1.4", "1.5", "1.5.1", VERSION, "1.6")}:
                 cover = roots[:1] == [("封面", 0)]
                 index = int(cover)
                 if (
@@ -882,12 +961,113 @@ def load(path: Path, check, inspect_copyright):
     return book
 
 
+def body_pages(value):
+    ranges = []
+    for field in value.replace("，", ",").split(","):
+        m = re.fullmatch(r"\s*([0-9]{1,7})(?:\s*-\s*([0-9]{1,7}))?\s*", field)
+        if not m or not 1 <= int(m[1]) <= int(m[2] or m[1]) <= 1_000_000:
+            raise ValueError("请输入正文页码，例如 1,3,5-8。页码从 1 开始，范围须从小到大。")
+        ranges.append((int(m[1]), int(m[2] or m[1])))
+    merged = []
+    for a, b in sorted(ranges):
+        if merged and merged[-1][1] + 1 >= a:
+            merged[-1] = merged[-1][0], max(merged[-1][1], b)
+        else:
+            merged.append((a, b))
+    return merged
+
+
+@dataclass(frozen=True)
+class BodyColumns:
+    start: tuple[int, int]
+    end: tuple[int, int]
+
+    @property
+    def label(self):
+        def name(point):
+            return f"第{point[0]+1}页第{point[1]+1}列"
+        return name(self.start) if self.start == self.end else f"{name(self.start)} 至 {name(self.end)}"
+
+
+def remove_body_pages(raw, prepared, ranges, omit, check):
+    book, plan = prepared
+    columns = ranges if isinstance(ranges, BodyColumns) else None
+    if columns:
+        if columns.start > columns.end or any(slot not in plan.body_columns(page)
+                                               for page, slot in (columns.start, columns.end)):
+            raise ValueError("选区已失效，未删除。请重新选择正文列。")
+        ranges = [(columns.start[0]+1, columns.end[0]+1)]
+    last = ranges[-1][1]
+    plan.extend(False, last - 1)
+    if last > plan.ready_body:
+        raise ValueError(f"页码超出范围，正文共 {plan.ready_body} 页。未删除任何内容。")
+    # Match all runs in order, not by searching for a page's text or by
+    # using approximate navigation offsets. Keep original (unconverted) rows.
+    source = ((i, j, c) for i, (s, _) in enumerate(book.lines) for j, c in enumerate(s) if not c.isspace())
+    mismatch = "该页排版与原文不能精确对应，未删除。请切回原有样式或关闭简转繁后重试。"
+    cuts = defaultdict(list)
+    group = 0
+    for number in range(1, last + 1):
+        check()
+        if number > ranges[group][1]:
+            group += 1
+        for slot, col in enumerate(plan.content[number - 1].cols):
+            point = number - 1, slot
+            if columns and point > columns.end:
+                break
+            remove = point >= columns.start if columns else number >= ranges[group][0]
+            for run in col.runs:
+                for c in run.text:
+                    if c.isspace():
+                        continue
+                    i, j, char = next(source, (None, None, None))
+                    if char != c:
+                        raise ValueError(mismatch)
+                    if remove:
+                        spans = cuts[book.origins[i]]
+                        if spans and spans[-1][1] == group:
+                            spans[-1][2] = j + 1
+                        else:
+                            spans.append([j, group, j + 1, len(book.lines[i][0])])
+    if not cuts:
+        raise ValueError(mismatch)
+    result = replace(raw, lines=[], origins=[], excluded=set(), note_rows=set())
+    position = 0
+    for i, (s, rank) in enumerate(raw.lines):
+        if not i % 256:
+            check()
+        spans = cuts.get(raw.origins[i])
+        if spans:
+            if len(s) != spans[0][3]:
+                raise ValueError(mismatch)
+            head, kept = 0, []
+            for start, _, end, _ in spans:
+                kept.append(s[head:start])
+                head = end
+            s = ("".join(kept) + s[head:]).strip()
+            if not s:
+                continue
+        if i in raw.note_rows:
+            result.note_rows.add(len(result.lines))
+        if i in raw.excluded:
+            result.excluded.add(len(result.lines))
+        result.lines.append((s, rank))
+        result.origins.append(position)
+        position += len(s)
+    if not result.lines or omit and len(result.excluded) == len(result.lines):
+        raise ValueError("不能删除全部正文，至少保留一页内容。")
+    if not result.excluded:
+        result.skipped = 0
+    return result
+
+
 def prepare_book(raw, traditional, check, omit_copyright=False):
-    from dataclasses import replace
     if isinstance(raw, Edition):
         return raw
     book = replace(raw, lines=raw.lines.copy(), warnings=raw.warnings.copy())
     if omit_copyright and raw.skipped:
+        book.note_rows = {j for j, i in enumerate(i for i in range(len(raw.lines)) if i not in raw.excluded)
+                          if i in raw.note_rows}
         book.lines = [line for i, line in enumerate(raw.lines) if i not in raw.excluded]
         book.origins = [n for i, n in enumerate(raw.origins) if i not in raw.excluded]
         if not book.lines:

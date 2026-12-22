@@ -9,9 +9,10 @@ from threading import Event
 
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfraw
-from books import FORMATS, VERSION, load
+from books import Book, BodyColumns, FORMATS, VERSION, body_pages, load, prepare_book, remove_body_pages, short_title
 from printing import (
     COLORS,
+    SCHEMES,
     DOCUMENT_ERRORS,
     FACES,
     RES,
@@ -20,6 +21,7 @@ from printing import (
     export,
     prepare,
     preview_leaf,
+    preview_slip,
     preview_warnings,
     render,
 )
@@ -28,6 +30,7 @@ from PySide6.QtCore import (
     QLibraryInfo,
     QObject,
     QRect,
+    QRectF,
     QSettings,
     QSignalBlocker,
     QSize,
@@ -56,11 +59,13 @@ from PySide6.QtWidgets import (
     QComboBox,
     QColorDialog,
     QDialog,
+    QInputDialog,
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
@@ -73,6 +78,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QStyle,
     QStyledItemDelegate,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -103,6 +109,9 @@ QPushButton#primary:hover {background:#276555;}
 QPushButton#primary:disabled {background:#99b0a9;}
 QPushButton#flat {border:none;background:transparent;padding:0;min-height:21px;}
 QPushButton#flat:hover {color:#327763;text-decoration:underline;}
+QToolButton {background:transparent;border:1px solid transparent;border-radius:5px;font-size:11px;}
+QToolButton:hover {background:#eff4f2;}
+QToolButton:checked {border-color:#1c4a42;color:#1c4a42;font-weight:600;}
 QPushButton#drop {background:#fcfbf8;border:1px dashed #9cb6ad;border-radius:12px;}
 QPushButton#drop:hover {background:#edf4f1;}
 QListWidget {border:1px solid #e3e4e1;border-radius:10px;background:white;outline:none;padding:4px;}
@@ -118,6 +127,11 @@ class Job:
     output: Result | None = None
     error: str = ""
     running: bool = False
+    cover_title: str = ""
+    cover_author: str | None = None
+    edited: Book | None = None
+    original: Book | None = None
+    undo: Book | None = None
 
     @property
     def state(self):
@@ -242,9 +256,26 @@ class Worker(QObject):
             check()
             if kind == "scan":
                 send("files", scan(args, check))
-            elif kind in ("preview", "restore"):
-                path, opt, base, positions, visible, anchor, delta, lifetime = args
-                raw = base.raw if base else load(path, check, True)
+            elif kind == "slip":
+                book, opt = args
+                data, warnings = preview_slip(book, opt, check)
+                check()
+                with pdfium.PdfDocument(data) as doc:
+                    send("slip", (raster(doc, 0, True), warnings))
+            elif kind in ("preview", "restore", "edit"):
+                path, opt, base, positions, visible, anchor, delta, lifetime, edited, action = args
+                raw = base.raw if base else edited or load(path, check, True)
+                if kind == "edit":
+                    if isinstance(action, (list, BodyColumns)):
+                        raw = remove_body_pages(raw, base.prepared, action, opt.omit_copyright, check)
+                        old = positions[False]
+                        if isinstance(action, BodyColumns):
+                            positions[False] = action.start[0]
+                        else:
+                            positions[False] -= sum(max(0, min(b, old) - a + 1) for a, b in action)
+                    else:
+                        raw = edited
+                    base = None
                 pending = None
                 building = True
 
@@ -261,24 +292,39 @@ class Worker(QObject):
                     anchor = raw.retained(start if anchor is None else anchor, opt.omit_copyright)
                     if (far and visible == "封面" and opt.cover and opt.traditional == base.options.traditional
                             and opt.omit_copyright == base.options.omit_copyright):
-                        send("local", (None, anchor, visible))
+                        send("local", (None, anchor, visible, None))
                         return
                     if (far and visible in ("正文", "诗词") and delta is None and opt.cover == base.options.cover
                             and (not base.matches(opt) or anchor != start)):
                         draft = raw.excerpt(anchor, opt.omit_copyright)
+                        opening = None
+                        if opt.cover and (opt.traditional != base.options.traditional
+                                          or opt.omit_copyright != base.options.omit_copyright):
+                            # Read the credit from the opening, not from the local excerpt.
+                            opening = Book(raw.title, raw.author)
+                            for i, line in enumerate(raw.lines):
+                                if opt.omit_copyright and i in raw.excluded:
+                                    continue
+                                opening.lines.append(line)
+                                if len(opening.lines) == 21:
+                                    break
+                            opening = prepare_book(opening, opt.traditional, check)
                         prepared = prepare(path, opt, check, lambda *_: None, True, draft)
                         plan = prepared[1]
                         plan.local_position = (prior.index_span[0] if prior.index_span else len(prior.index)) + old
                         with TemporaryDirectory() as folder:
                             file, i = preview_leaf(path, Path(folder) / "leaf.pdf", prepared, opt, len(plan.index), check, [])
                             with pdfium.PdfDocument(file) as doc:
-                                send("local", (raster(doc, i), anchor, visible))
+                                send("local", (raster(doc, i), anchor, visible, opening))
                         return
                 if base and base.matches(opt):
                     prepared = base.prepared
                 else:
                     prepared = prepare(path, opt, active, lambda *_: None, True, raw)
                 book, plan = prepared
+                if kind == "edit":
+                    plan.extend(False, positions[False])
+                    plan.sample = min(positions[False], plan.ready_body - 1)
                 if base:
                     plan.index_sample = (positions[True] if prior is plan else
                                          plan.index_page(prior.index_origin(positions[True]), check))
@@ -304,7 +350,7 @@ class Worker(QObject):
                     self.key = None
                     send("pages", (info, images, opt.face, Progress.snapshot(book, plan),
                                    plan.sample if plan else 0, plan.index_sample if plan else 0,
-                                   Preview(path, raw, prepared, opt), pending))
+                                   Preview(path, raw, prepared, opt), pending, action))
             elif kind == "paint":
                 opt, positions, turn, previous, jump, base = args
                 path, prepared = base.path, base.prepared
@@ -337,8 +383,8 @@ class Worker(QObject):
                             images[toc] = raster(doc, i)
                 send("painted", (state, images, turn, warnings, jump))
             else:
-                jobs, opt, folder = args
-                for i, path in enumerate(jobs):
+                jobs, folder = args
+                for i, (path, opt, edited) in enumerate(jobs):
                     check()
                     send("start", path)
 
@@ -349,7 +395,7 @@ class Worker(QObject):
                         )
 
                     try:
-                        plan = self.get(path, opt, check, progress)
+                        plan = prepare(path, opt, check, progress, raw=edited) if edited else self.get(path, opt, check, progress)
                         result = export(path, folder, opt, check, progress, plan)
                         send("result", (path, result, ""))
                     except Stopped:
@@ -377,6 +423,22 @@ def button(s, action, style=""):
     w.setCursor(Qt.CursorShape.PointingHandCursor)
     w.clicked.connect(lambda: action())
     return w
+
+
+def cover_icon(color, custom):
+    icon = QPixmap(58, 42)
+    icon.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(icon)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(color))
+    painter.drawRoundedRect(0, 0, 58, 42, 6, 6)
+    paper, ink = Options(color=color, custom_color=custom).slip_colors
+    painter.setBrush(QColor(paper))
+    painter.setPen(QColor(ink))
+    painter.drawRect(8, 4, 10, 28)
+    painter.end()
+    return QIcon(icon)
 
 
 def row(parent, *widgets, space=9):
@@ -529,12 +591,14 @@ class Window(QWidget):
         self.info = self.task = None
         self.tab = 0
         self.ranges = {}
-        self.base = self.anchor = None
+        self.base = self.anchor = self.local_opening = None
         self.turning = False
         self.zoom_view = None
         self.current = -1
         self.preview_stop = Event()
         self.paint_stop = Event()
+        self.slip_stop = Event()
+        self.custom_slip = None
         self.changing_face = False
         self.progress = None
         self.settings = settings or QSettings("Moye", "InkLeaf")
@@ -546,7 +610,7 @@ class Window(QWidget):
                 folder = Path.home()
         self.folder = folder
         face = get("face", "kai")
-        color = QColor(get("color", COLORS["湖蓝"]))
+        color = QColor(get("color", SCHEMES["松墨"][0]))
         if self.settings.contains("wood"):
             if get("wood", False, type=bool):
                 self.settings.setValue("vermilion", True)
@@ -556,10 +620,12 @@ class Window(QWidget):
             get("smart", True, type=bool),
             get("cover", True, type=bool),
             face if face in FACES else "kai",
-            color.name().upper() if color.isValid() else COLORS["湖蓝"],
+            color.name().upper() if color.isValid() else SCHEMES["松墨"][0],
             get("vermilion", False, type=bool),
             get("half_rail", False, type=bool),
             get("omit_copyright", False, type=bool),
+            custom_color=color.isValid() and (get("solid", False, type=bool)
+                                              or get("custom_color", self.settings.contains("color"), type=bool)),
         )
         self.thread = QThread(self)
         self.worker = Worker()
@@ -589,7 +655,7 @@ class Window(QWidget):
             box.setSpacing(spacing)
             return box
 
-        left = panel("left", (24, 24, 24, 24), 10)
+        self.settings_layout = left = panel("left", (24, 24, 24, 24), 10)
         left.parentWidget().setMaximumWidth(480)
         right = panel("paper", (20, 14, 20, 14), 9)
         icon = QLabel()
@@ -603,7 +669,7 @@ class Window(QWidget):
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(1)
         v.addWidget(label("墨叶", 25, INK, True))
-        v.addWidget(label("古籍竖排  ·  本地生成 PDF", 12, MUTED))
+        v.addWidget(label("古籍竖排  ·  PDF / EPUB 固定版", 12, MUTED))
         row(left, icon, brand, None, self.directory, self.files)
         self.count = label("0", 12, MUTED)
         self.count.setStyleSheet("color:#5c645e;border-radius:9px;background:#f1f2f0;padding:1px 7px;")
@@ -695,32 +761,88 @@ class Window(QWidget):
         switches(("smart", "智能排版", "识别诗词、署名、题序和评注，配对注号可双向跳转。"),
                  ("traditional", "简转繁", "本地使用 OpenCC 转为繁体，专名请核对。"))
         switches(("omit_copyright", "移除版权页", "仅在预览和导出中跳过可明确识别的独立版权页或章节，不改原件。"),
-                 ("cover", "自动封面", "生成彩底白签封面，关闭后从目录开始。"))
+                 ("cover", "自动封面", "生成题签封面，关闭后从目录开始。"))
+        self.title_box = QWidget()
+        title_row = QHBoxLayout(self.title_box)
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(5)
+
+        def cover_field(name, key, stretch):
+            title_row.addWidget(label(name, bold=True))
+            field = QLineEdit()
+            field.setAccessibleName(name)
+            field.setToolTip("清空可隐藏署名。点右侧箭头恢复自动识别。" if key == "cover_author"
+                             else "只改当前书的封面，清空后恢复自动书名。")
+            field.setStyleSheet("QLineEdit {border:1px solid #cfd7d3;border-radius:6px;padding:4px 7px;}"
+                                "QLineEdit:focus {border-color:#276555;}")
+            field.textChanged.connect(lambda text: self.edit_cover(key, text))
+            field.editingFinished.connect(lambda: self.sync_cover_fields(force=field))
+            title_row.addWidget(field, stretch)
+            reset = button("↺", lambda: self.reset_cover(key, field), "flat")
+            reset.setFixedWidth(22)
+            reset.setStyleSheet("font-size:17px;")
+            reset.setAccessibleName("恢复自动" + name)
+            reset.setToolTip("恢复自动识别的" + name)
+            title_row.addWidget(reset)
+            return field, reset
+
+        self.cover_title, self.auto_title = cover_field("封面标题", "cover_title", 3)
+        title_row.addSpacing(6)
+        self.cover_author, self.auto_author = cover_field("作者", "cover_author", 2)
+        left.addWidget(self.title_box)
         self.palette_box = QWidget()
-        palette = QHBoxLayout(self.palette_box)
-        palette.setContentsMargins(0, 0, 0, 0)
-        palette.setSpacing(6)
-        palette.addWidget(field("底色"))
+        colors = QVBoxLayout(self.palette_box)
+        colors.setContentsMargins(0, 0, 0, 0)
+        colors.setSpacing(5)
+        palette = row(colors, field("配色"), space=5)
+        self.custom_box = QWidget()
+        classic = QHBoxLayout(self.custom_box)
+        classic.setContentsMargins(0, 0, 0, 0)
+        classic.setSpacing(5)
+        classic.addWidget(field("底色"))
+        def swatch(name, width=35):
+            w = QToolButton()
+            w.setFixedSize(width, 43)
+            w.setText(name)
+            w.setCheckable(True)
+            w.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            w.setIconSize(QSize(29, 21))
+            w.setCursor(Qt.CursorShape.PointingHandCursor)
+            return w
+
         self.swatches = {}
-        for name, color in COLORS.items():
-            w = button("", lambda c=color: self.recolor(c))
-            w.setFixedSize(26, 26)
-            w.setAccessibleName(name)
-            w.setToolTip(name)
-            palette.addWidget(w)
-            self.swatches[color] = w
-        self.chosen = label("", 11, MUTED)
-        palette.addWidget(self.chosen)
+        for custom, layout, choices in ((False, palette, SCHEMES), (True, classic, COLORS)):
+            for name, value in choices.items():
+                color = value if custom else value[0]
+                w = swatch(name)
+                w.setIcon(cover_icon(color, custom))
+                w.setToolTip(f"{name}  {color}")
+                w.clicked.connect(lambda _, c=color, legacy=custom: self.recolor(c, legacy))
+                layout.addWidget(w)
+                self.swatches[color] = w
+        self.custom_scheme = swatch("自定义", 47)
+        self.custom_scheme.setToolTip("保留当前底色，改用白底题签，可自由取色")
+        self.custom_scheme.clicked.connect(lambda: self.recolor(self.opt.color))
+        palette.addWidget(self.custom_scheme)
         palette.addStretch()
-        palette.addWidget(button("自定义", self.custom, "flat"))
+        classic.addStretch()
+        classic.addWidget(button("取色", self.custom, "flat"))
         self.chip = button("", self.custom)
-        self.chip.setFixedSize(44, 22)
+        self.chip.setFixedSize(42, 22)
         self.chip.setAccessibleName("自定义封面底色")
-        palette.addWidget(self.chip)
+        self.chip.setToolTip("选择任意底色")
+        classic.addWidget(self.chip)
+        colors.addWidget(self.custom_box)
         left.addWidget(self.palette_box)
         self.location = button("", lambda: self.open_path(self.folder), "flat")
         self.change = button("更改…", self.choose_output)
-        row(left, field("保存到"), self.location, None, self.change, space=6)
+        self.output_format = QComboBox()
+        self.output_format.setAccessibleName("输出格式")
+        self.output_format.setToolTip("PDF 可检索；EPUB 以整页图片保留版式，需支持固定版的阅读器。")
+        self.output_format.addItem("PDF", False)
+        self.output_format.addItem("EPUB 固定版", True)
+        self.output_format.currentIndexChanged.connect(self.choose_format)
+        row(left, field("保存到"), self.location, None, self.change, self.output_format, space=6)
         line = QFrame()
         line.setFixedHeight(1)
         line.setStyleSheet("background:#dededb;")
@@ -758,6 +880,9 @@ class Window(QWidget):
         self.proof = Proof()
         self.proof.clicked.connect(self.page_click)
         right.addWidget(self.proof, 1)
+        self.edit_buttons = []
+        self.column_bars = []
+        self.column_points = None
         self.pagers = [self.pager(right)]
         self.summary = label("", 12, MUTED)
         self.view = button("打开 PDF", self.open_result, "flat")
@@ -766,11 +891,18 @@ class Window(QWidget):
         for key, action in (
             ("Ctrl+O", self.choose),
             ("Ctrl+Shift+O", self.choose_folder),
-            ("Delete", lambda: self.remove(self.current)),
+            ("Delete", self.delete_selection),
             ("Ctrl+Return", self.start_or_stop),
             ("F1", lambda: self.open_path(Path(__file__).with_name("使用说明.txt"))),
         ):
             QShortcut(key, self, activated=action)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        compact = event.size().height() < 700
+        inset = 14 if compact else 24
+        self.settings_layout.setContentsMargins(24, inset, 24, inset)
+        self.settings_layout.setSpacing(7 if compact else 10)
 
     @property
     def selected(self):
@@ -780,7 +912,7 @@ class Window(QWidget):
         QMessageBox.information(self, "墨叶", s)
 
     def set_status(self, s=""):
-        s = s or "重名自动编号，不覆盖原件"
+        s = s or ("固定版图片页，不支持正文搜索" if self.opt.epub else "重名自动编号，不覆盖原件")
         self.status.setToolTip(s)
         self.status.setText(
             self.status.fontMetrics().elidedText(
@@ -795,6 +927,7 @@ class Window(QWidget):
             self.files,
             self.directory,
             self.change,
+            self.output_format,
             self.drop,
             self.palette_box,
             self.switches["cover"],
@@ -812,26 +945,33 @@ class Window(QWidget):
         self.location.setText(
             "▱  "
             + self.location.fontMetrics().elidedText(
-                self.folder.name or str(self.folder), Qt.TextElideMode.ElideMiddle, 245
+                self.folder.name or str(self.folder), Qt.TextElideMode.ElideMiddle, 140
             )
         )
         self.location.setToolTip(str(self.folder))
         self.palette_box.setVisible(self.opt.cover)
+        self.title_box.setVisible(self.opt.cover and self.selected is not None)
+        self.title_box.setEnabled(not busy)
+        self.auto_title.setEnabled(bool(self.selected and self.selected.cover_title))
+        self.auto_author.setEnabled(bool(self.selected and self.selected.cover_author is not None))
         with QSignalBlocker(self.fonts):
             self.fonts.setCurrentIndex(self.fonts.findData(self.opt.face))
         for active, w in enumerate(self.punctuation):
             w.setChecked(active == self.opt.punctuation)
         for active, w in enumerate(self.rails):
             w.setChecked(active == self.opt.half_rail)
+        self.custom_box.setVisible(self.opt.custom_color)
+        self.custom_scheme.setChecked(self.opt.custom_color)
         for color, w in self.swatches.items():
-            w.setText("✓" if color == self.opt.color else "")
-            w.setStyleSheet(
-                f"QPushButton {{background-color:{color};border:1px solid white;border-radius:12px;color:white;padding:0px;min-height:24px;max-height:24px;min-width:24px;font-weight:bold;}}"
+            classic = color in COLORS.values()
+            w.setChecked(color == self.opt.color and self.opt.custom_color == classic)
+        if self.chip.property("color") != self.opt.color:
+            self.custom_scheme.setIcon(cover_icon(self.opt.color, True))
+            self.chip.setProperty("color", self.opt.color)
+            self.chip.setToolTip(f"选择任意底色 · {self.opt.color}")
+            self.chip.setStyleSheet(
+                f"QPushButton {{background-color:{self.opt.color};border:2px solid #e7e8e5;border-radius:10px;min-height:18px;max-height:18px;padding:0;}}"
             )
-        self.chosen.setText(next((n for n, c in COLORS.items() if c == self.opt.color), self.opt.color))
-        self.chip.setStyleSheet(
-            f"QPushButton {{background-color:{self.opt.color};border:2px solid #e7e8e5;border-radius:10px;min-height:18px;max-height:18px;padding:0;}}"
-        )
         self.generate.setEnabled(
             bool(self.jobs) and self.task != "scan" and not (busy and self.stop.is_set())
         )
@@ -839,11 +979,12 @@ class Window(QWidget):
             self.generate.setText("正在停止…" if self.stop.is_set() else "停止")
         else:
             self.generate.setText(
-                "全部重新生成" if self.jobs and all(j.output for j in self.jobs) else "生成 PDF"
+                ("重新生成 " if self.jobs and all(j.output for j in self.jobs) else "生成 ") + self.opt.format_name
             )
         self.bar.setVisible(self.task == "batch")
         job = self.selected
         self.preview_title.setText("版面预览" if job else "排版示例")
+        self.view.setText("打开 " + self.opt.format_name)
         self.view.setVisible(bool(job and job.output))
         self.details.setVisible(bool(job))
         info = (job.output if job else None) or self.info
@@ -873,12 +1014,19 @@ class Window(QWidget):
             self.queue.item(i).setToolTip(str(j.path))
         self.set_status()
 
+    def choose_format(self):
+        if not self.task:
+            self.opt = replace(self.opt, epub=self.output_format.currentData())
+            self.reset()
+            self.controls()
+
     def configure(self, **options):
         if self.task:
             return
         if all(getattr(self.opt, key) == value for key, value in options.items()):
             self.controls()
             return
+        self.cancel_columns()
         for name, value in options.items():
             self.settings.setValue(name, value)
         self.opt = replace(self.opt, **options)
@@ -893,24 +1041,82 @@ class Window(QWidget):
             self.controls()
             self.repaint_pages()
 
-    def recolor(self, color):
+    def delete_selection(self):
+        for field in (self.cover_title, self.cover_author):
+            if field.hasFocus():
+                field.del_()
+                return
+        self.remove(self.current)
+
+    def sync_cover_fields(self, force=None):
+        job = self.selected
+        book = self.local_opening or (self.base.prepared[0] if self.base and job else None)
+        for field, manual, automatic in (
+            (self.cover_title, job.cover_title if job else "", short_title(book.title) if book else ""),
+            (self.cover_author, job.cover_author if job else "", book.author if book else ""),
+        ):
+            if field is not force and field.hasFocus() and field.isModified():
+                continue
+            text = automatic if manual is None or (field is self.cover_title and not manual) else manual
+            if field.text() != text:
+                with QSignalBlocker(field):
+                    field.setText(text)
+                    field.setCursorPosition(0)
+
+    def reset_cover(self, key, field):
+        self.edit_cover(key, None if key == "cover_author" else "")
+        self.sync_cover_fields(force=field)
+
+    def edit_cover(self, key, text):
+        job = self.selected
+        if not job or self.task or not self.opt.cover:
+            return
+        previous = getattr(job, key)
+        value = "" if text is not None and not text.strip() else text
+        setattr(job, key, value)
+        if previous != value:
+            job.output, job.error = None, ""
+            self.queue.item(self.current).setToolTip(str(job.path))
+            self.set_status()
+            self.refresh_slip()
+        if self.info and self.info.labels[0] == "封面":
+            self.show_page(0, editing=True)
+        self.controls()
+
+    def refresh_slip(self):
+        self.slip_stop.set()
+        self.slip_stop = Event()
+        job = self.selected
+        changed = job and (job.cover_title or job.cover_author is not None)
+        if not self.opt.cover or not self.base or not (changed or self.local_opening or
+                                                       self.opt.slip_colors != self.base.options.slip_colors):
+            self.custom_slip = None
+            return
+        options = replace(self.opt, cover_title=job.cover_title, cover_author=job.cover_author) if job else self.opt
+        self.request.emit("slip", self.slip_stop, (self.local_opening or self.base.prepared[0], options))
+
+    def recolor(self, color, custom=True):
         if self.task or not self.opt.cover:
             return
-        if color != self.opt.color:
-            self.settings.setValue("color", color)
-            self.opt = replace(self.opt, color=color)
+        updated = replace(self.opt, color=color, custom_color=custom)
+        if updated != self.opt:
+            self.opt = updated
+            self.settings.remove("solid")
+            for name in ("color", "custom_color"):
+                self.settings.setValue(name, getattr(self.opt, name))
             self.reset()
+            self.refresh_slip()
         self.controls()
         if self.images:
-            self.show_page(0)
+            self.show_page(0, editing=True)
 
     def custom(self):
-        old = self.opt.color
-        picker = QColorDialog(QColor(old), self)
+        old = self.opt
+        picker = QColorDialog(QColor(old.color), self)
         picker.setWindowTitle("自定义封面底色")
         picker.currentColorChanged.connect(lambda c: self.recolor(c.name().upper()))
         if not picker.exec():
-            self.recolor(old)
+            self.recolor(old.color, old.custom_color)
         else:
             self.recolor(picker.selectedColor().name().upper())
         picker.deleteLater()
@@ -926,7 +1132,7 @@ class Window(QWidget):
             self.add([s])
 
     def choose_output(self):
-        if s := QFileDialog.getExistingDirectory(self, "选择 PDF 输出目录", str(self.folder)):
+        if s := QFileDialog.getExistingDirectory(self, f"选择 {self.opt.format_name} 输出目录", str(self.folder)):
             self.folder = Path(s)
             self.settings.setValue("directory", s)
             self.reset()
@@ -977,6 +1183,8 @@ class Window(QWidget):
         self.select(self.queue.currentRow())
 
     def select(self, i):
+        for field in (self.cover_title, self.cover_author):
+            field.clearFocus()
         self.current = i
         self.preview()
 
@@ -987,14 +1195,18 @@ class Window(QWidget):
         positions = {self.info.labels[i] == "目录": row[0] for i, row in self.ranges.items()}
         self.controls()
         self.request.emit("restore", self.paint_stop, (self.base.path, self.opt, self.base, positions,
-                          self.info.labels[self.tab], self.anchor, delta, self.preview_stop))
+                          self.info.labels[self.tab], self.anchor, delta, self.preview_stop, None, None))
 
     def preview(self):
+        self.column_points = None
         self.preview_stop.set()
         self.paint_stop.set()
+        self.slip_stop.set()
+        self.custom_slip = None
         self.preview_stop = Event()
         self.tab = 0
-        self.base = self.anchor = None
+        self.base = self.anchor = self.local_opening = None
+        self.sync_cover_fields()
         self.ranges.clear()
         self.turning = False
         self.changing_face = False
@@ -1006,16 +1218,21 @@ class Window(QWidget):
             w.hide()
         self.controls()
         source = self.selected.path if self.selected else RES / "江南小記.txt"
-        self.request.emit("preview", self.preview_stop, (source, self.opt, None, {}, "", None, None, self.preview_stop))
+        self.request.emit("preview", self.preview_stop, (source, self.opt, None, {}, "", None, None, self.preview_stop,
+                          self.selected.edited if self.selected else None, None))
 
-    def show_page(self, i):
+    def show_page(self, i, editing=False):
         changed = self.tab != i
+        if changed:
+            self.column_points = None
         self.tab = i
         self.update_pagers()
         for n, w in enumerate(self.tabs):
             w.setChecked(n == i)
         image = self.images[i]
         if self.info.labels[i] == "封面":
+            if self.custom_slip is not None:
+                image = self.custom_slip[0]
             pix = QPixmap(image.size())
             pix.fill(QColor(self.opt.color))
             painter = QPainter(pix)
@@ -1023,26 +1240,160 @@ class Window(QWidget):
             painter.end()
         else:
             pix = QPixmap.fromImage(image)
+            if self.column_points and not self.turning and not self.task and self.anchor is None:
+                page = self.ranges[i][0]
+                start, end = min(self.column_points), max(self.column_points)
+                painter = QPainter(pix)
+                painter.scale(pix.width() / 550, pix.height() / 778)
+                painter.setPen(QColor(INK))
+                painter.setBrush(QColor(28, 74, 66, 46))
+                for slot, center in self.base.prepared[1].body_columns(page).items():
+                    if start <= (page, slot) <= end:
+                        painter.drawRect(QRectF(center-20.5, 56, 41, 666))
+                painter.end()
         self.proof.image = pix
         self.proof.redraw()
         if self.zoom_view:
-            self.zoom_view.setPixmap(pix.scaledToWidth(770, Qt.TransformationMode.SmoothTransformation))
-            self.zoom_view.adjustSize()
             if changed:
-                self.zoom_scroll.verticalScrollBar().setValue(0)
-        if changed and self.anchor is not None and not self.task:
+                self.zoom_detail.setChecked(False)
+            for n, tab in enumerate(self.zoom_tabs):
+                tab.setVisible(n < len(self.info.labels))
+                if n < len(self.info.labels):
+                    tab.setText(self.info.labels[n])
+                    tab.setChecked(n == i)
+            self.zoom_view.image = pix
+            self.zoom_view.redraw()
+        if changed and self.anchor is not None and not self.task and not editing:
             self.restore()
 
     def pager(self, layout):
         prev = button("‹  上一页", lambda: self.turn(-1), "flat")
         number = label("", 13, MUTED)
         following = button("下一页  ›", lambda: self.turn(1), "flat")
-        row(layout, None, prev, number, following, None, space=16)
+        edit = button("删页 ▾", self.edit_menu, "flat")
+        self.edit_buttons.append(edit)
+        pick = button("选列删除", self.toggle_columns, "flat")
+        pick.setToolTip("点选首尾两列，可翻页。局部试排会先定位到正式正文页。")
+        row(layout, None, prev, number, following, pick, edit, None, space=12)
+        hint = label("", 12, INK, True)
+        confirm = button("确认删除…", self.confirm_columns, "flat")
+        confirm.setStyleSheet(f"color:{SEAL};")
+        row(layout, None, hint, confirm, None)
+        self.column_bars.append((pick, hint, confirm))
         return prev, number, following
+
+    def cancel_columns(self):
+        if self.column_points is not None:
+            self.column_points = None
+            self.show_page(self.tab)
+
+    def toggle_columns(self):
+        if self.column_points is not None:
+            self.cancel_columns()
+        elif (not self.task and not self.turning and self.selected and self.tab in self.ranges
+              and self.info.labels[self.tab] in ("正文", "诗词") and not self.info.existing):
+            self.column_points = []
+            if self.anchor is not None:
+                self.restore(0)
+            else:
+                self.update_pagers()
+
+    def confirm_columns(self):
+        if not self.column_points or len(self.column_points) != 2 or self.turning or self.task:
+            return
+        selection = BodyColumns(*sorted(self.column_points))
+        base = self.base
+        box = QMessageBox(self.zoom_view.window() if self.zoom_view else self)
+        box.setWindowTitle("墨叶")
+        box.setText(f"删除正文{selection.label}？")
+        box.setInformativeText("包含首尾列及栏内夹注。后文自动接排，不修改原文件，可撤销。")
+        remove = box.addButton("删除", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(box.addButton("取消", QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        if box.clickedButton() == remove and self.base is base and sorted(self.column_points or []) == [selection.start, selection.end]:
+            self.edit_pages(selection)
+
+    def edit_menu(self):
+        parent = self.zoom_view.window() if self.zoom_view else self
+        if self.info.existing:
+            QMessageBox.information(parent, "墨叶", "墨叶成书不能重排，请导入原始文档。")
+            return
+        menu = QMenu(parent)
+        button = self.edit_buttons[-1]
+        if self.anchor is not None:
+            menu.addAction("先定位到正式正文页", lambda: self.restore(0))
+        else:
+            page = self.ranges[self.tab][0] + 1
+            menu.addAction(f"删除当前页（正文第 {page} 页）", lambda: self.confirm_pages(parent, str(page)))
+            menu.addAction("输入多个页码或范围…", lambda: self.confirm_pages(parent, ""))
+            if self.selected.original:
+                menu.addSeparator()
+                undo = menu.addAction("撤销上次删除", lambda: self.edit_pages("undo"))
+                undo.setEnabled(self.selected.undo is not None)
+                menu.addAction("恢复全部正文", lambda: self.edit_pages("restore"))
+        menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+        menu.deleteLater()
+
+    def confirm_pages(self, parent, text):
+        if not text:
+            text, ok = QInputDialog.getText(parent, "删除正文页", "按当前正文预览页码输入，例如 1,3,5-8。\n不含封面和墨叶生成的目录。",
+                                            text=str(self.ranges[self.tab][0] + 1))
+            if not ok:
+                return
+        try:
+            ranges = body_pages(text)
+        except ValueError as exc:
+            QMessageBox.information(parent, "墨叶", str(exc))
+            return
+        label = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
+        total = sum(b - a + 1 for a, b in ranges)
+        box = QMessageBox(parent)
+        box.setWindowTitle("墨叶")
+        box.setText(f"删除正文第 {label} 页的内容？")
+        box.setInformativeText(f"共 {total} 页。后文自动接排，换样式和导出时仍生效。不修改原文件，可撤销。")
+        remove = box.addButton("删除", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(box.addButton("取消", QMessageBox.ButtonRole.RejectRole))
+        box.exec()
+        if box.clickedButton() == remove:
+            self.edit_pages(ranges)
+
+    def edit_pages(self, action):
+        if self.task or self.turning or not self.selected or self.info.existing or self.anchor is not None:
+            return
+        self.cancel_columns()
+        self.paint_stop.set()
+        self.paint_stop = Event()
+        self.turning = True
+        prior = self.selected.undo if action == "undo" else self.selected.original
+        self.controls()
+        self.request.emit("edit", self.paint_stop, (self.base.path, self.opt, self.base,
+                          {False: self.ranges[self.tab][0]}, "", None, None, self.preview_stop, prior, action))
 
     def update_pagers(self):
         current = self.ranges.get(self.tab)
         ready = not self.turning and not self.task
+        body = bool(current and self.selected and self.info.labels[self.tab] in ("正文", "诗词"))
+        picking = self.column_points is not None
+        for pick, hint, confirm in self.column_bars:
+            pick.setVisible(body and not self.info.existing)
+            pick.setEnabled(ready)
+            pick.setText("取消选列" if picking else "选列删除")
+            hint.setVisible(picking)
+            confirm.setVisible(picking)
+            if picking:
+                points = self.column_points
+                confirm.setEnabled(ready and len(points) == 2 and self.anchor is None)
+                if self.anchor is not None:
+                    hint.setText("正在定位正文页…")
+                elif not points:
+                    hint.setText("点选起始列，可翻页选择结束列")
+                elif len(points) == 1:
+                    hint.setText(BodyColumns(points[0], points[0]).label + " 起 · 请点结束列")
+                else:
+                    hint.setText(BodyColumns(*sorted(points)).label)
+        for edit in self.edit_buttons:
+            edit.setVisible(body and not picking)
+            edit.setEnabled(ready)
         for prev, number, following in self.pagers:
             for widget in (prev, number, following):
                 widget.setVisible(current is not None)
@@ -1065,6 +1416,17 @@ class Window(QWidget):
 
     def page_click(self, x, y):
         if self.task or self.turning or not self.info:
+            return
+        if self.column_points is not None:
+            if self.anchor is None and 56 <= y < 722:
+                page = self.ranges[self.tab][0]
+                for slot, center in self.base.prepared[1].body_columns(page).items():
+                    if center-20.5 <= x < center+20.5:
+                        if len(self.column_points) == 2:
+                            self.column_points.clear()
+                        self.column_points.append((page, slot))
+                        self.show_page(self.tab)
+                        break
             return
         if self.info.labels[self.tab] == "目录":
             self.repaint_pages(jump=(x, y))
@@ -1090,18 +1452,36 @@ class Window(QWidget):
         fonts.currentIndexChanged.connect(lambda i: self.configure(face=fonts.itemData(i)))
         return fonts
 
+    def set_zoom_detail(self, detail):
+        self.zoom_detail.setText("适合整页" if detail else "放大细节")
+        size = self.zoom_scroll.viewport().size()
+        scale = max(1.4, 1.6 * min(size.width()/550, size.height()/778)) if detail else 0
+        self.zoom_view.setMinimumSize(round(550*scale), round(778*scale))
+
     def enlarge(self):
         dialog = QDialog(self)
         dialog.setWindowTitle(self.selected.path.name if self.selected else "排版示例")
         dialog.resize(830, min(900, self.screen().availableGeometry().height() - 90))
         layout = QVBoxLayout(dialog)
+        self.zoom_tabs = []
+        for i in range(len(self.tabs)):
+            tab = button("", lambda n=i: self.show_page(n), "tab")
+            tab.setCheckable(True)
+            self.zoom_tabs.append(tab)
+        self.zoom_detail = QPushButton("放大细节")
+        self.zoom_detail.setCheckable(True)
+        self.zoom_detail.toggled.connect(self.set_zoom_detail)
+        row(layout, *self.zoom_tabs, None, self.zoom_detail, space=3)
         self.zoom_scroll = scroll = QScrollArea()
-        self.zoom_view = view = ClickablePage()
+        self.zoom_view = view = Proof()
+        view.setGraphicsEffect(None)
         view.clicked.connect(self.page_click)
-        self.show_page(self.tab)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidget(view)
         scroll.setAlignment(ALIGN.AlignCenter)
-        layout.addWidget(scroll)
+        layout.addWidget(scroll, 1)
+        self.show_page(self.tab)
         self.pagers.append(self.pager(layout))
         self.update_pagers()
         fonts = self.font_menu()
@@ -1122,7 +1502,10 @@ class Window(QWidget):
         row(layout, fonts, marks, rails, None, button("完成", dialog.accept))
         dialog.exec()
         self.pagers.pop()
+        self.edit_buttons.pop()
+        self.column_bars.pop()
         self.zoom_view = self.zoom_scroll = None
+        self.zoom_tabs = self.zoom_detail = None
         dialog.deleteLater()
 
     def open_path(self, path):
@@ -1141,16 +1524,19 @@ class Window(QWidget):
         menu = QMenu(self)
         menu.addAction("打开原件所在文件夹", lambda: self.open_path(self.selected.path.parent))
         if self.selected.output:
-            menu.addAction("打开 PDF", self.open_result)
+            menu.addAction("打开 " + self.opt.format_name, self.open_result)
             menu.addAction("打开输出文件夹", lambda: self.open_path(self.selected.output.path.parent))
         menu.addAction("从队列移除", lambda: self.remove(i))
         menu.exec(self.queue.viewport().mapToGlobal(pos))
 
     def preview_warnings(self, info):
-        if info is not self.info or self.anchor is None or not self.base.raw.skipped:
+        if info is not self.info:
             return info.warnings
+        warnings = info.warnings + list(self.custom_slip[1] if self.custom_slip else info.slip_warnings)
+        if self.anchor is None or not self.base.raw.skipped:
+            return warnings
         notice = self.base.raw.copyright_notice
-        return [w for w in info.warnings if w != notice] + ([notice] if self.opt.omit_copyright else [])
+        return [w for w in warnings if w != notice] + ([notice] if self.opt.omit_copyright else [])
 
     def report(self):
         j = self.selected
@@ -1162,13 +1548,13 @@ class Window(QWidget):
             lines.append(j.error)
         if info:
             if info.pairs:
-                lines.append(f"已配对 {info.pairs} 组注号，点击 PDF 中的朱色注号可往返原文和注释。")
+                lines.append(f"已配对 {info.pairs} 组注号，点击朱色注号可往返原文和注释。")
             lines.extend(self.preview_warnings(info))
         if not j.output:
-            lines.append("预览仅检查所示样页的缺字。生成 PDF 后可查看全书结果。")
+            lines.append("预览仅检查所示样页的缺字。导出后可查看全书结果。")
         if self.opt.traditional:
             lines.append("自动简转繁，专名与多义字请人工核对。")
-        lines.append("仅重排文字。点击 PDF 目录跳转，点击版心返回。")
+        lines.append("仅重排文字。点击目录跳转，点击版心返回。")
         dialog = QDialog(self)
         dialog.setWindowTitle("排版详情")
         dialog.resize(540, 350)
@@ -1185,23 +1571,35 @@ class Window(QWidget):
             self.stop.set()
             self.controls()
         elif self.jobs and not self.task:
+            self.cancel_columns()
             if all(j.output for j in self.jobs):
                 self.reset()
             self.stop, self.task = Event(), "batch"
             self.bar.setValue(0)
             self.set_status("准备排版")
             self.controls()
-            self.request.emit(
-                "batch", self.stop, ([j.path for j in self.jobs if not j.output], self.opt, self.folder)
-            )
+            pending = [(j.path, replace(self.opt, cover_title=j.cover_title, cover_author=j.cover_author), j.edited)
+                       for j in self.jobs if not j.output]
+            self.request.emit("batch", self.stop, (pending, self.folder))
 
     @Slot(str, object, object)
     def receive(self, kind, token, data):
+        if token is self.slip_stop and not token.is_set():
+            if kind == "slip":
+                self.custom_slip = data
+                if self.tab == 0 and self.opt.cover:
+                    self.show_page(0)
+                self.controls()
+            elif kind == "error":
+                self.message(data)
+            return
         if token is self.preview_stop or token is self.paint_stop:
             if token.is_set():
                 return
             if kind == "local":
-                image, self.anchor, visible = data
+                image, self.anchor, visible, self.local_opening = data
+                self.sync_cover_fields()
+                self.refresh_slip()
                 if image is not None:
                     self.images[self.info.labels.index(visible)] = image
                 self.turning = self.changing_face = False
@@ -1213,7 +1611,28 @@ class Window(QWidget):
             elif kind == "pages":
                 label = self.info.labels[self.tab] if self.info else None
                 previous = next((self.images[i] for i in self.ranges if self.info.labels[i] != "目录"), None)
-                (self.info, self.images, face, self.progress, sample, index_sample, self.base, self.anchor) = data
+                action = data[-1]
+                if action is not None:
+                    if self.task:
+                        self.turning = False
+                        self.controls()
+                        self.message("队列正在处理，未修改正文。")
+                        return
+                    job = self.selected
+                    if isinstance(action, (list, BodyColumns)):
+                        job.original = job.original or self.base.raw
+                        job.undo = self.base.raw
+                    else:
+                        job.undo = None
+                        if action == "restore":
+                            job.original = None
+                    job.edited = data[6].raw
+                    job.output, job.error = None, ""
+                    self.set_status()
+                (self.info, self.images, face, self.progress, sample, index_sample, self.base, self.anchor, _) = data
+                self.local_opening = None
+                self.sync_cover_fields()
+                self.refresh_slip()
                 self.turning = self.changing_face = False
                 self.ranges.clear()
                 for w in self.tabs:
@@ -1255,6 +1674,8 @@ class Window(QWidget):
                         if jump:
                             self.anchor = None
                             self.tab = i
+                            if self.zoom_view:
+                                self.zoom_detail.setChecked(False)
                     if toc in images:
                         self.images[i] = images[toc]
                     self.ranges[i] = (page, state.index, state.index_done) if toc else (page, state.body, state.body_done)
@@ -1273,8 +1694,9 @@ class Window(QWidget):
                 self.controls()
             elif kind == "error" and self.turning:
                 self.turning = self.changing_face = False
+                self.cancel_columns()
                 self.update_pagers()
-                self.message(data)
+                QMessageBox.information(self.zoom_view.window() if self.zoom_view else self, "墨叶", data)
             elif kind == "error":
                 if self.zoom_view:
                     self.zoom_view.window().reject()
@@ -1326,7 +1748,7 @@ class Window(QWidget):
                 errors = sum(bool(j.error) for j in self.jobs)
                 self.set_status(
                     ("已停止 · " if token.is_set() else "")
-                    + f"已生成 {done} 份 PDF"
+                    + f"已生成 {done} 份 {self.opt.format_name}"
                     + (f" · {errors} 份失败" if errors else "")
                 )
             else:
@@ -1344,6 +1766,7 @@ class Window(QWidget):
             return
         self.preview_stop.set()
         self.paint_stop.set()
+        self.slip_stop.set()
         self.thread.quit()
         self.thread.wait()
         self.settings.sync()

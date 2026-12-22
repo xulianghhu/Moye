@@ -10,6 +10,7 @@ struct Paragraph {
     var text: String
     var level: Int = 0
     var origin = 0
+    var note = false
 }
 
 extension String {
@@ -132,6 +133,9 @@ struct Book {
             guard let first = slice.first, slice.count <= 48, first.text.utf8.count <= 480 else { return false }
             let named = titled(first) || copyrightStarts.contains(slice.startIndex)
             let cip = named && compact(first.text).range(of: #"^图书在版编目[（(]cip[）)]数据$"#,options: .regularExpression) != nil
+            let translation = named && slice.contains {
+                $0.text.utf8.count < 240 && compact($0.text).range(of: #"^著作权合同登记号[:：]?图字[:：]?[0-9-]+号$"#, options: .regularExpression) != nil
+            }
             var legal = false, isbn = false, fields = 0
             var registration = false
             for i in slice.indices {
@@ -151,11 +155,17 @@ struct Book {
                     isbn = true
                 } else if s.range(of: #"^(?:书名|書名|作者|著者|译者|譯者|编者|編者|出版(?:社|者|日期|时间|時間|发行|發行)?|发行|發行|印刷|印次|版次|定价|定價|开本|開本|字数|字數|责任编辑|責任編輯|版[权權](?:所有者|方|人|所有)|publisher|author|publishedby)[:：][^。！？!?]{1,80}$"#,options: .regularExpression) != nil {
                     fields += 1
+                } else if translation && p.text.range(of: #"^(?:书\s*名|作\s*者|译\s*者|责任编辑|出版发行)\s+[^。！？!?]{1,80}$"#,options: .regularExpression) != nil {
+                    fields += 1
+                } else if translation && (s.range(of: #"^(?:著作权合同登记号[:：]?图字[:：]?[0-9-]+号|(?:关注我们的微[博信]|意见反馈微信)[:：]@?[\p{Han}\w.-]{1,50}|(?:(?:simplified|traditional)chineseeditioncopyright©?\d{4}by|thiseditionarrangedwith|through)[a-z&.,'’-]{2,140})$"#,options: .regularExpression) != nil ||
+                    (i == slice.startIndex+1 && p.text.range(of: #"(?i)^[a-z][a-z0-9 ,:.'’&-]{1,100} by [a-z .’'-]+$"#,options: .regularExpression) != nil)) {
+                    continue
                 } else if s != compact(title) && s.range(of: #"^[0-9]{1,4}$"#,options: .regularExpression) == nil {
                     return false
                 }
             }
             if cip { return registration && isbn && fields >= 2 }
+            if translation { return legal && isbn && fields >= 2 }
             return named ? legal || isbn || fields >= 2 : legal && (isbn || fields >= 2)
         }
         pageBreak()

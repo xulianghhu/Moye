@@ -5,6 +5,10 @@ import UniformTypeIdentifiers
 struct Job: Identifiable {
     let id = UUID()
     let url: URL
+    var coverEdits = CoverEdits()
+    var edited: Book?
+    var original: Book?
+    var undo: Book?
     var output: ResultFile?
     var error: String?
     var state: String {
@@ -32,6 +36,8 @@ struct Pages {
     var labels: [String]
     var state: PreviewProgress
     var localAnchor: Int?
+    var localSlip: CoverSlip?
+    var automaticSlip: CoverSlip? { localSlip ?? file.source?.slip }
 
     func range(at tab: Int) -> (page: Int, total: Int, done: Bool)? {
         guard let page = positions[tab] else { return nil }
@@ -48,16 +54,7 @@ struct Pages {
             guard index == 0, result.labels.first == "封面" else {
                 return page.thumbnail(of: size, for: .mediaBox)
             }
-            // Cache only the title slip. The color picker can update the background
-            // continuously without reading or laying out the book again.
-            guard let ref = page.pageRef,
-                  let context = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
-                    bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw Problem("无法绘制题签。") }
-            context.scaleBy(x: 2, y: 2)
-            context.drawPDFPage(ref)
-            guard let slip = context.makeImage() else { throw Problem("无法生成题签预览。") }
-            return NSImage(cgImage: slip, size: size)
+            return try Self.slipImage(page)
         }
         guard !images.isEmpty, let source = result.source, result.labels.count == images.count else {
             throw Problem("无法生成预览图。")
@@ -68,12 +65,27 @@ struct Pages {
             if label == "目录" { positions[i] = source.indexSample }
             if label == "正文" || label == "诗词" { positions[i] = source.sample }
         }
+
+    }
+
+    static func slipImage(_ page: PDFPage) throws -> NSImage {
+        guard let ref = page.pageRef,
+              let context = CGContext(data: nil, width: 1100, height: 1556,
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw Problem("无法绘制题签。") }
+        context.scaleBy(x: 2, y: 2)
+        context.drawPDFPage(ref)
+        guard let slip = context.makeImage() else { throw Problem("无法生成题签预览。") }
+        return NSImage(cgImage: slip, size: NSSize(width: 1100, height: 1556))
     }
 }
 
 final class Model: ObservableObject {
     @Published var over = false
-    @Published var enlarged = false
+    @Published var enlarged = false {
+        didSet { if !enlarged { showDetail = false } }
+    }
+    @Published var showDetail = false
     @Published var report = false
     @Published var jobs = [Job]()
     @Published var selection: UUID?
@@ -85,19 +97,30 @@ final class Model: ObservableObject {
     @Published private(set) var punctuation: Punctuation
     @Published private(set) var halfRail: Bool
     @Published private(set) var omitCopyright = false
-    @Published private(set) var coverColor: CoverColor = {
-        guard let rgb = UserDefaults.standard.object(forKey: "coverRGB") as? Int,
-              (0...0xFFFFFF).contains(rgb) else { return .blue }
-        return CoverColor(rgb: rgb)
-    }()
+    @Published private(set) var coverColor = CoverColor.saved(.standard)
+    @Published private(set) var format = OutputFormat.pdf
     @Published var scanning = false
     @Published var working = false
     @Published var stopping = false
     @Published var current: UUID?
     @Published var progress = 0.0
     @Published var status = ""
-    @Published var pages: Pages?
-    @Published var tab = 0
+    @Published var pages: Pages? {
+        didSet {
+            if oldValue?.file.url != pages?.file.url || oldValue?.localSlip != pages?.localSlip { refreshSlip() }
+        }
+    }
+    @Published private(set) var customSlip: (image: NSImage, warning: String?)?
+    private var slipFlag = StopFlag()
+    @Published var columnSelection: ColumnSelection?
+    @Published var tab = 0 {
+        didSet {
+            if tab != oldValue {
+                columnSelection = nil
+                showDetail = false
+            }
+        }
+    }
     @Published private(set) var turning = false
     @Published private(set) var changingFace = false
     private var paintFlag = StopFlag()
@@ -149,7 +172,7 @@ final class Model: ObservableObject {
 
     func pickFolder() {
         let panel = NSOpenPanel()
-        panel.title = "选择 PDF 输出目录"
+        panel.title = "选择 \(format.rawValue) 输出目录"
         panel.prompt = "选择"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -210,6 +233,7 @@ final class Model: ObservableObject {
     }
 
     func select(_ id: UUID?) {
+        columnSelection = nil
         selection = id
         sampleFlag.stop()
         let token = StopFlag()
@@ -217,7 +241,7 @@ final class Model: ObservableObject {
         let settings = traditional, intelligent = smart, includeCover = cover, typeface = face
         tab = 0
         enlarged = false
-        let marks = punctuation, folded = halfRail, omit = omitCopyright
+        let marks = punctuation, folded = halfRail, omit = omitCopyright, edited = selected?.edited
         turning = false
         changingFace = false
         pages = nil
@@ -227,7 +251,7 @@ final class Model: ObservableObject {
             autoreleasepool {
                 do {
                     let c = Converter(traditional: settings, smart: intelligent, cover: includeCover, face: typeface,
-                                      style: marks, halfRail: folded, omitCopyright: omit, check: token.check)
+                                      style: marks, halfRail: folded, omitCopyright: omit, cachedBook: edited, check: token.check)
                     let pages = try Pages(c.convert(url, to: FileManager.default.temporaryDirectory, preview: true))
                     DispatchQueue.main.async {
                         guard token === self.sampleFlag else { return }
@@ -258,12 +282,99 @@ final class Model: ObservableObject {
         repaint(turn: (target,page))
     }
 
+    enum PageEdit { case remove(BodyPages), undo, restore }
+
+    func beginColumns() {
+        guard !busy, !turning, selected != nil, let pages, pages.file.source?.plan != nil,
+              pages.range(at: tab) != nil, pages.labels[tab] != "目录" else { return }
+        columnSelection = ColumnSelection()
+        if pages.localAnchor != nil { turn(0) }
+    }
+
+    var visibleColumns: [(column: BodyColumn, rect: CGRect)] {
+        guard !busy, !turning, columnSelection != nil, let pages, pages.localAnchor == nil,
+              let page = pages.range(at: tab)?.page, pages.labels[tab] != "目录",
+              let plan = pages.file.source?.plan else { return [] }
+        return plan.bodyColumns(page)
+    }
+
+    func pickColumn(_ point: CGPoint) {
+        guard let hit = visibleColumns.first(where: { $0.rect.contains(point) }) else { return }
+        columnSelection?.pick(hit.column)
+    }
+
+    func editPages(_ action: PageEdit) {
+        guard !busy, !turning, let job = selected, let current = pages, let range = current.range(at: tab),
+              current.labels[tab] != "目录", let source = current.file.source, let raw = source.raw,
+              let settings = source.settings, let plan = source.plan else { return }
+        guard current.localAnchor == nil else { turn(0); return }
+        if case .remove(let pages) = action, let columns = pages.columns {
+            guard columnSelection?.range == columns else { return }
+        }
+        columnSelection = nil
+        let typeface = face, include = cover, folded = halfRail
+        let token = sampleFlag, paint = StopFlag()
+        paintFlag.stop()
+        paintFlag = paint
+        turning = true
+        queue.async {
+            do {
+                var next = job
+                var target = range.page
+                let check = { try token.check(); try paint.check() }
+                switch action {
+                case .remove(let numbers):
+                    next.edited = try raw.removing(numbers,from: plan,settings: settings,check: check)
+                    if let columns = numbers.columns { target = columns.lowerBound.page }
+                    else { target -= numbers.numbers.count(in: 0..<(range.page+1)) }
+                    next.original = job.original ?? raw
+                    next.undo = raw
+                case .undo:
+                    guard let prior = job.undo else { throw Problem("没有可以撤销的删除。") }
+                    next.edited = prior
+                    next.undo = nil
+                case .restore:
+                    next.edited = job.original
+                    next.original = nil
+                    next.undo = nil
+                }
+                let converter = Converter(traditional: settings.traditional,smart: settings.smart,cover: include,
+                    face: typeface,style: settings.style,halfRail: folded,omitCopyright: settings.omit,
+                    cachedBook: next.edited,bodyNumber: target,previewCheck: token.check,check: check)
+                let proof = try Pages(converter.convert(job.url,to: FileManager.default.temporaryDirectory,preview: true))
+                next.output = nil
+                next.error = nil
+                let result = next
+                DispatchQueue.main.async {
+                    guard token === self.sampleFlag, paint === self.paintFlag,
+                          let index = self.jobs.firstIndex(where: { $0.id == job.id }) else { return }
+                    self.turning = false
+                    guard !self.busy else { self.alert = "队列正在处理，未修改正文。"; return }
+                    let edits = self.jobs[index].coverEdits
+                    self.jobs[index] = result
+                    self.jobs[index].coverEdits = edits
+                    self.status = ""
+                    self.tab = proof.labels.firstIndex(where: { ["正文","诗词"].contains($0) }) ?? 0
+                    self.pages = proof
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard token === self.sampleFlag, paint === self.paintFlag else { return }
+                    self.turning = false
+                    if self.enlarged { NSAlert(error: error).runModal() }
+                    else { self.alert = error.localizedDescription }
+                }
+            }
+        }
+    }
+
     func jump(_ point: CGPoint) {
         guard !turning, !busy, let p = pages, p.labels[tab] == "目录", let index = p.positions[tab] else { return }
         repaint(jump: (index,point))
     }
 
     private func repaint(turn: (Int,Int)? = nil, jump: (Int,CGPoint)? = nil) {
+        if turn == nil { columnSelection = nil }
         guard let current = pages, let base = current.file.source else { return }
         paintFlag.stop()
         let paint = StopFlag(), choice = face, token = sampleFlag
@@ -316,6 +427,17 @@ final class Model: ObservableObject {
                             let proof = try Pages(converter.convert(url,to: FileManager.default.temporaryDirectory,preview: true))
                             updated.images[body] = proof.images[0]
                             updated.localAnchor = anchor
+                            updated.localSlip = nil
+                            if include && (settings.traditional != base.settings?.traditional || settings.omit != base.settings?.omit) {
+                                // A local excerpt may be thousands of pages away from the printed credit.
+                                var opening = Book(title: raw.title,author: raw.author)
+                                for i in raw.lines.indices where !settings.omit || !raw.excluded.contains(i) {
+                                    opening.lines.append(raw.lines[i])
+                                    if opening.lines.count == 20 { break }
+                                }
+                                let book = try opening.prepared(traditional: settings.traditional,omitCopyright: false,check: paint.check)
+                                updated.localSlip = book.automaticSlip
+                            }
                             let result = updated
                             DispatchQueue.main.async {
                                 guard token === self.sampleFlag, paint === self.paintFlag else { return }
@@ -329,6 +451,7 @@ final class Model: ObservableObject {
                         if settings == base.settings && include == (current.labels.first == "封面") &&
                             anchor == plan.content[old].origin {
                             updated.localAnchor = nil
+                            updated.localSlip = nil
                         } else {
                             converter.indexAnchor = plan.indexOrigin(index)
                             let deferBody = far && (settings != base.settings || current.localAnchor != nil)
@@ -405,6 +528,7 @@ final class Model: ObservableObject {
                         guard token === self.sampleFlag, paint === self.paintFlag else { return }
                         self.turning = false
                         self.changingFace = false
+                        self.columnSelection = nil
                         self.enlarged = false
                         self.alert = error.localizedDescription
                     }
@@ -421,6 +545,12 @@ final class Model: ObservableObject {
         #endif
         if pages?.file.existing == true { clearResults(); select(selection) }
         else { refreshLayout() }
+    }
+
+    func chooseFormat(_ value: OutputFormat) {
+        guard !busy, value != format else { return }
+        format = value
+        clearResults()
     }
 
     func chooseFace(_ choice: BodyFace) {
@@ -477,9 +607,51 @@ final class Model: ObservableObject {
         guard color != coverColor else { return }
         coverColor = color
         #if !UI_TEST
-        UserDefaults.standard.set(color.rgb, forKey: "coverRGB")
+        color.save(.standard)
         #endif
+        refreshSlip()
         if !status.isEmpty || jobs.contains(where: { $0.output != nil || $0.error != nil }) { clearResults() }
+    }
+
+    func editCover(_ field: WritableKeyPath<CoverEdits,String?>, _ text: String?, for id: UUID) {
+        guard !busy, cover, id == selection, let i = jobs.firstIndex(where: { $0.id == id }) else { return }
+        let previous = jobs[i].coverEdits[keyPath: field]?.trim
+        let value = text?.trim.isEmpty == true ? (field == \.title ? nil : "") : text
+        jobs[i].coverEdits[keyPath: field] = value
+        if pages?.labels.first == "封面" { tab = 0 }
+        guard previous != value?.trim else { return }
+        jobs[i].output = nil
+        jobs[i].error = nil
+        status = ""
+        refreshSlip()
+    }
+
+    private func refreshSlip() {
+        slipFlag.stop()
+        let token = StopFlag()
+        slipFlag = token
+        let theme = coverColor, edits = selected?.coverEdits ?? CoverEdits()
+        guard cover, pages?.labels.first == "封面", let automatic = pages?.automaticSlip,
+              !edits.isEmpty || pages?.localSlip != nil || theme != .pine else {
+            customSlip = nil
+            return
+        }
+        let slip = edits.applying(to: automatic)
+        queue.async {
+            do {
+                try token.check()
+                let proof = try slip.proof(theme)
+                DispatchQueue.main.async {
+                    if token === self.slipFlag { self.customSlip = proof }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                DispatchQueue.main.async {
+                    if token === self.slipFlag { self.alert = error.localizedDescription }
+                }
+            }
+        }
     }
 
     private func clearResults() {
@@ -494,8 +666,10 @@ final class Model: ObservableObject {
 
     func start() {
         guard !busy, !jobs.isEmpty else { return }
+        columnSelection = nil
         if pending.isEmpty { for i in jobs.indices { jobs[i].output = nil } }
         let list = pending
+        let outputFormat = format
         let token = StopFlag()
         batchFlag = token
         let settings = traditional, intelligent = smart, includeCover = cover, directory = folder
@@ -512,7 +686,7 @@ final class Model: ObservableObject {
                         self.current = job.id
                         if let i = self.jobs.firstIndex(where: { $0.id == job.id }) { self.jobs[i].error = nil }
                     }
-                    let converter = Converter(traditional: settings, smart: intelligent, cover: includeCover, coverColor: color, face: typeface, style: marks, halfRail: folded, omitCopyright: omit, check: token.check) { value,message in
+                    let converter = Converter(traditional: settings, smart: intelligent, cover: includeCover, coverColor: color, coverEdits: job.coverEdits, face: typeface, style: marks, halfRail: folded, omitCopyright: omit, format: outputFormat, cachedBook: job.edited, check: token.check) { value,message in
                         DispatchQueue.main.async {
                             self.progress = (Double(n)+value)/Double(list.count)
                             self.status = "\(n+1)/\(list.count) · \(job.url.lastPathComponent) · \(message)"
@@ -535,7 +709,7 @@ final class Model: ObservableObject {
                 self.working = false
                 let done = self.jobs.filter { $0.output != nil }.count
                 let errors = self.jobs.filter { $0.error != nil }.count
-                self.status = (self.stopping ? "已停止 · " : "") + "已生成 \(done) 份 PDF" + (errors == 0 ? "" : " · \(errors) 份失败")
+                self.status = (self.stopping ? "已停止 · " : "") + "已生成 \(done) 份 \(outputFormat.rawValue)" + (errors == 0 ? "" : " · \(errors) 份失败")
                 self.stopping = false
             }
         }

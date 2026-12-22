@@ -173,6 +173,7 @@ def build(cache, output):
                     "desktop.py",
                     "layout.py",
                     "printing.py",
+                    "fixed_epub.py",
                     "Moye.ico",
                     "GPL-3.0.txt",
                     "LGPL-3.0.txt",
@@ -199,6 +200,7 @@ def build(cache, output):
                 "Moye/runtime/Lib/encodings/__init__.py",
                 "Moye/runtime/python313.dll",
                 "Moye/Windows/main.py",
+                "Moye/Windows/fixed_epub.py",
                 "Moye/Windows/KindleReader.exe",
                 "Moye/Resources/Kindle/libmobi-0.12.zip",
                 "Moye/Resources/Kindle/NOTICE.txt",
@@ -221,6 +223,6 @@ def build(cache, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache" / "moye-win64")
-    parser.add_argument("--output", type=Path, default=ROOT / "dist" / "墨叶-1.5.1-Windows-x64.zip")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist" / "墨叶-1.5.2-Windows-x64.zip")
     args = parser.parse_args()
     build(args.cache.resolve(), args.output.resolve())

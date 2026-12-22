@@ -36,6 +36,7 @@ struct Article {
     var volume = ""
     var body = [Passage]()
     var links = [String:Int]()
+    var structuredNotes = false
     var volumeWork = false
     var imprint: Imprint?
     var origin = 0
@@ -154,7 +155,7 @@ private func attachNotes(_ articles: inout [Article], check: () throws -> Void) 
             guard let offsets=splits[j]?.sorted() else { passages.append(p); continue }
             let bounds = offsets + [p.text.endIndex]
             if let start = offsets.first, start > p.text.startIndex {
-                passages.append(Passage(text: String(p.text[..<start])))
+                passages.append(Passage(text: String(p.text[..<start]),layer: p.layer))
             }
             for (left,right) in zip(bounds,bounds.dropFirst()) {
                 passages.append(Passage(text: String(p.text[left..<right]),layer: .notes))
@@ -198,7 +199,7 @@ private func classify(_ article: inout Article) {
         var kind = p.layer
         if kind == .notes { afterWork = true }
         else if let label = explicit(s) { kind = label }
-        else if previous == .notes && annotated && !hasRef && !genrePoem {
+        else if previous == .notes && annotated && !hasRef && !genrePoem && !article.structuredNotes {
             kind = .notes
         } else if genrePoem && !afterWork {
             if j==0 && plain.count<=18 && !plain.contains(where: { "，。！？；".contains($0) }) && article.body.count>1 &&
@@ -291,7 +292,8 @@ func articles(_ book: Book, smart: Bool, wood: Bool = false, check: () throws ->
             result.append(Article(title: p.text,level: p.level,origin: p.origin))
         } else {
             if result.isEmpty { result.append(Article(origin: p.origin)) }
-            result[result.count-1].body.append(Passage(text: p.text))
+            if p.note { result[result.count-1].structuredNotes = true }
+            result[result.count-1].body.append(Passage(text: p.text,layer: p.note ? .notes : .plain))
         }
     }
     guard smart else { return (result,0) }

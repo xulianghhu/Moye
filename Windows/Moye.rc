@@ -1,8 +1,8 @@
 1 ICON "Moye.ico"
 1 24 "Moye.manifest"
 1 VERSIONINFO
- FILEVERSION 1,5,1,13
- PRODUCTVERSION 1,5,1,0
+ FILEVERSION 1,5,2,18
+ PRODUCTVERSION 1,5,2,0
  FILEOS 0x40004
  FILETYPE 1
 BEGIN
@@ -11,9 +11,9 @@ BEGIN
         BLOCK "080404B0"
         BEGIN
             VALUE "FileDescription", "Moye - InkLeaf"
-            VALUE "FileVersion", "1.5.1"
+            VALUE "FileVersion", "1.5.2"
             VALUE "ProductName", "Moye"
-            VALUE "ProductVersion", "1.5.1"
+            VALUE "ProductVersion", "1.5.2"
             VALUE "OriginalFilename", "Moye.exe"
         END
     END

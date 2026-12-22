@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import zlib
+from io import BytesIO
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
@@ -16,7 +17,8 @@ import pikepdf as pdf
 import pypdfium2 as pdfium
 import uharfbuzz as hb
 from books import CREATOR, VERSION, Edition, load, prepare_book, short_title
-from layout import Layout, Run, WOOD, QUOTES, RED_STOPS, advance, number, quotations, units, use_stop
+from fixed_epub import fixed_epub
+from layout import Layout, Run, WOOD, QUOTES, RED_STOPS, advance, column_right, number, quotations, units, use_stop
 from lxml import etree
 from pikepdf import Array, Name
 from pikepdf import Dictionary as Dict
@@ -47,6 +49,15 @@ FACES = {
     "huninn": ("粉圓", "InkPearl"),
     "hei": ("昭源黑體", "InkHarborSans"),
 }
+SCHEMES = {
+    "玄金": ("#222529", "#E7C285", "#111418"),
+    "松墨": ("#13413C", "#F6F1DC", "#092D2B"),
+    "靛青": ("#2A446B", "#F7EDD3", "#182E52"),
+    "紫檀": ("#6C3141", "#F8E3C5", "#501F31"),
+    "青瓷": ("#A9CFC2", "#14403C", "#FFFCEE"),
+    "宣朱": ("#F6EDDB", "#B93424", "#FFF9E6"),
+    "朱砂": ("#C33E2C", "#FCEDCA", "#91271E"),
+}
 COLORS = {
     "湖蓝": "#2F74BA",
     "朱砂": "#B83232",
@@ -72,10 +83,26 @@ class Options:
     smart: bool = True
     cover: bool = True
     face: str = "kai"
-    color: str = COLORS["湖蓝"]
+    color: str = SCHEMES["松墨"][0]
     vermilion: bool = False
     half_rail: bool = False
     omit_copyright: bool = False
+    cover_title: str = ""
+    cover_author: str | None = None
+    custom_color: bool = False
+    epub: bool = False
+
+    @property
+    def format_name(self):
+        return "EPUB" if self.epub else "PDF"
+
+    @property
+    def slip_colors(self):
+        if not self.custom_color:
+            for background, paper, ink in SCHEMES.values():
+                if self.color == background:
+                    return paper, ink
+        return "#FFFFFF", "#231F20"
 
     @property
     def punctuation(self):
@@ -91,6 +118,7 @@ class Result:
     labels: list
     path: Path | None = None
     existing: bool = False
+    slip_warnings: tuple = ()
 
 
 @lru_cache(maxsize=4)
@@ -374,11 +402,18 @@ class Printer:
         self.ops.append("Q")
 
     def cover(self, page, title, author, preview):
-        rgb = " ".join(f"{v / 255:.7f}" for v in bytes.fromhex(self.opt.color[1:]))
-        self.start(page, "" if preview else rgb + " rg 0 0 550 778 re f")
+        title = self.opt.cover_title.strip() or title
+        if self.opt.cover_author is not None:
+            author = self.opt.cover_author.strip()
+        def rgb(color):
+            return " ".join(f"{v / 255:.7f}" for v in bytes.fromhex(color[1:]))
+
+        self.start(page, "" if preview else rgb(self.opt.color) + " rg 0 0 550 778 re f")
         short = len(title) <= 3 and not author
         w, h, top = (76, 294, 94) if short else (95, 472, 79)
-        self.ops.append(f"1 g .137 .122 .125 RG 1.8 w 54 {722 - h} {w} {h} re B .137 .122 .125 rg")
+        paper, ink = self.opt.slip_colors
+        self.ops.append(f"{rgb(paper)} rg {rgb(ink)} RG 1.8 w 54 {722 - h} {w} {h} re B")
+        self.ops.append(f"{rgb(ink)} rg")
         limit = 56 + h - 24
         if author:
             size = min(25, 120 / (1.035 * units(author)))
@@ -401,7 +436,7 @@ class Printer:
 
     def leaf(self, page, leaf, title, i, plan, preview):
         index = len(plan.index)
-        center, right = 49.75, 503
+        center, verso = 49.75, False
         section, layer = leaf.section, leaf.rail_layer
         folio = i + 1 if i < index else i - index + 1
         frame = FRAME
@@ -409,10 +444,11 @@ class Printer:
             verso, section, layer, folio = plan.folded_rail(i)
             if plan.local_position is not None:
                 verso, section, layer = plan.local_position % 2, leaf.section, leaf.rail_layer
-            center, right = (550, 506.75) if verso else (0, 453.25)
+            center = 550 if verso else 0
             # Only the frame changes sides; the text is never reflected.
             matrix = "-1 0 0 1 599.75 0" if verso else "1 0 0 1 -49.75 0"
             frame = f"q {matrix} cm {FRAME} Q"
+        right = column_right(self.opt.half_rail, verso)
         self.start(page, frame)
         base = int(self.opt.cover)
         for j, col in enumerate(leaf.cols):
@@ -496,6 +532,17 @@ def prepare(source, opt, check, progress, preview=False, raw=None):
     return book, None if isinstance(book, Edition) else Layout(book, opt.smart, check, preview, opt.vermilion, opt.half_rail)
 
 
+def preview_slip(book, opt, check):
+    warnings = []
+    with pdf.Pdf.new() as doc:
+        printer = Printer(doc, opt)
+        printer.cover(doc.add_blank_page(page_size=(550, 778)), short_title(book.title), book.author, True)
+        printer.finish(warnings, check)
+        data = BytesIO()
+        doc.save(data)
+        return data.getvalue(), warnings
+
+
 def edition(source, dest, book, opt, preview, check):
     start = int(book.cover)
     result = Result(
@@ -508,16 +555,25 @@ def edition(source, dest, book, opt, preview, check):
     )
     if not preview and book.cover == opt.cover:
         same = not opt.cover
-        if opt.cover:
+        if opt.cover and not opt.cover_title.strip() and opt.cover_author is None:
             with pdfium.PdfDocument(source) as d:
-                rgb = d[0].render(scale=0.1).to_pil().getpixel((30, 30))[:3]
-                same = all(abs(x - y) <= 1 for x, y in zip(rgb, bytes.fromhex(opt.color[1:])))
+                image = d[0].render(scale=2).to_pil()
+                paper, ink = opt.slip_colors
+                def matches(x, y, expected):
+                    rgb = image.getpixel((2*x, 2*y))[:3]
+                    return all(abs(a-b) <= 1 for a, b in zip(rgb, bytes.fromhex(expected[1:])))
+
+                original = "".join(d[0].get_textpage().get_text_bounded().split())
+                title = "".join(short_title(book.title).split())
+                author = book.author or ""
+                same = (original in (author + title, title + author)
+                        and matches(300, 300, opt.color) and matches(60, 62, paper)
+                        and matches(54, 62, ink))
         if same:
             shutil.copyfile(source, dest)
             return result
     with pdf.open(source) as original, pdf.Pdf.new() as sample:
         doc = sample if preview else original
-        doc.docinfo.Creator = f"{CREATOR} {VERSION}"
         if preview:
             for i in (start, book.start):
                 sample.pages.append(original.pages[i])
@@ -535,7 +591,12 @@ def edition(source, dest, book, opt, preview, check):
             del doc.pages[-1]
             printer = Printer(doc, opt)
             printer.cover(doc.pages[0], short_title(book.title), book.author, preview)
-            printer.finish(result.warnings, check)
+            warnings = []
+            printer.finish(warnings, check)
+            if preview:
+                result.slip_warnings = tuple(warnings)
+            else:
+                result.warnings.extend(warnings)
             if not preview:
                 link(doc, doc.pages[0], [0, 0, 550, 778], doc.pages[1])
                 with doc.open_outline(max_depth=32) as outline:
@@ -581,6 +642,7 @@ def render(source, dest, prepared, opt, preview, check, progress):
     count = len(samples) if preview else total
     labels = (["封面"] if opt.cover else []) + [s for s, _ in samples]
     warnings = preview_warnings(book, plan) if preview else book.warnings.copy()
+    slip_warnings = []
     with pdf.Pdf.new() as doc:
         doc.docinfo.Title = book.title
         doc.docinfo.Creator = f"{CREATOR} {VERSION}"
@@ -591,7 +653,10 @@ def render(source, dest, prepared, opt, preview, check, progress):
             check()
             printer.pages.append(doc.add_blank_page(page_size=(550, 778)))
         if opt.cover:
-            printer.cover(printer.pages[0], title, book.author, preview)
+            slip = Printer(doc, opt) if preview else printer
+            slip.cover(printer.pages[0], title, book.author, preview)
+            if preview:
+                slip.finish(slip_warnings, check)
         if preview:
             pages = ((i, plan.index_leaf(i) if i < len(plan.index) else plan.content[i - len(plan.index)])
                      for _, i in samples)
@@ -608,18 +673,22 @@ def render(source, dest, prepared, opt, preview, check, progress):
         printer.finish(warnings, check)
         check()
         doc.save(dest)
-    return Result(total + int(opt.cover), len(plan.menu), plan.pairs, warnings, labels)
+    return Result(total + int(opt.cover), len(plan.menu), plan.pairs, warnings, labels, slip_warnings=tuple(slip_warnings))
 
 
 def export(source, folder, opt, check=lambda: None, progress=lambda *_: None, prepared=None):
     temp = folder / ("." + uuid4().hex + ".pdf")
+    product = temp.with_suffix(".epub") if opt.epub else temp
     try:
+        writing = (lambda value, message: progress(0.5*value, message)) if opt.epub else progress
         result = render(
-            source, temp, prepared or prepare(source, opt, check, progress), opt, False, check, progress
+            source, temp, prepared or prepare(source, opt, check, writing), opt, False, check, writing
         )
         with pdfium.PdfDocument(temp) as proof:
             if len(proof) != result.pages:
                 raise ValueError("PDF 页数不符，未保存成品。")
+            if opt.epub:
+                fixed_epub(proof, product, opt.cover, check, progress)
         check()
         suffix = (
             ("題簽版" if opt.cover else "無封面")
@@ -628,12 +697,12 @@ def export(source, folder, opt, check=lambda: None, progress=lambda *_: None, pr
         )
         stem = source.stem.encode()[:212].decode("utf-8", "ignore") + "・" + suffix
         for i in range(1, 10000):
-            dest = folder / (stem + ("" if i == 1 else f" ({i})") + ".pdf")
+            dest = folder / (stem + ("" if i == 1 else f" ({i})") + product.suffix)
             try:
                 if os.name == "nt":
-                    temp.rename(dest)  # MoveFileEx without REPLACE_EXISTING
+                    product.rename(dest)  # MoveFileEx without REPLACE_EXISTING
                 else:
-                    os.link(temp, dest)
+                    os.link(product, dest)
             except FileExistsError:
                 continue
             result.path = dest
@@ -641,3 +710,5 @@ def export(source, folder, opt, check=lambda: None, progress=lambda *_: None, pr
         raise ValueError("同名文件过多，请选择其他输出目录。")
     finally:
         temp.unlink(missing_ok=True)
+        if opt.epub:
+            product.unlink(missing_ok=True)

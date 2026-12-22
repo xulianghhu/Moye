@@ -5,17 +5,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from zipfile import ZipFile
+from xml.etree import ElementTree as ET
+from io import BytesIO
+from PIL import Image
 
 import pikepdf
 import pypdfium2 as pdfium
 from desktop import Switch, Window, raster
-from books import Book, load, prepare_book
-from layout import Layout, prose
-from printing import FACES, Options, export
+from books import Book, BodyColumns, body_pages, load, prepare_book, remove_body_pages
+from layout import Layout, articles, prose
+from printing import COLORS, FACES, SCHEMES, Options, export
 from PySide6.QtCore import QMimeData, QPoint, QSettings, Qt, QTimer, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QIcon
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox
+from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox
 
 
 class Desktop(unittest.TestCase):
@@ -55,6 +58,392 @@ class Desktop(unittest.TestCase):
             self.app.processEvents()
             sleep(0.005)
             self.assertLess(monotonic(), end, self.w.proof.text())
+
+    def test_fixed_epub_queue(self):
+        w = self.w
+        self.assertFalse(w.opt.epub)
+        self.assertEqual(next(iter(SCHEMES)), "玄金")
+        w.add([self.src])
+        self.wait(lambda: not w.task and w.info and w.selected)
+        w.generate.click()
+        self.wait(lambda: not w.task)
+        original = w.selected.output.path
+        plan = w.base.prepared[1]
+        w.output_format.setCurrentIndex(w.output_format.findData(True))
+        self.assertIsNone(w.selected.output)
+        self.assertIs(w.base.prepared[1], plan)
+        self.assertEqual(w.generate.text(), "生成 EPUB")
+        w.generate.click()
+        self.assertFalse(w.output_format.isEnabled())
+        self.wait(lambda: not w.task)
+        result = w.selected.output
+        self.assertEqual(result.path, original.with_suffix(".epub"))
+        self.assertGreater(result.pairs, 0)
+        with ZipFile(result.path) as z, pdfium.PdfDocument(original) as doc:
+            self.assertIsNone(z.testzip())
+            self.assertEqual(z.infolist()[0].filename, "mimetype")
+            self.assertEqual(z.read("mimetype"), b"application/epub+zip")
+            opf = ET.fromstring(z.read("book.opf"))
+            spine = opf.find("{*}spine")
+            self.assertEqual(spine.get("page-progression-direction"), "rtl")
+            self.assertEqual(len(spine), len(doc))
+            nav = ET.fromstring(z.read("nav.xhtml"))
+            self.assertEqual([(a.text,a.get("href")) for a in nav.iterfind(".//{*}a")],
+                             [(b.get_title(), f"p{b.get_dest().get_index()+1}.xhtml") for b in doc.get_toc()])
+            for n in range(1, len(doc)+1):
+                page = ET.fromstring(z.read(f"p{n}.xhtml"))
+                self.assertEqual(page.find(".//{*}meta").get("content"), "width=1100, height=1556")
+                with Image.open(BytesIO(z.read(f"p{n}.png"))) as image:
+                    self.assertEqual(image.tobytes(), doc[n-1].render(scale=2).to_pil().tobytes())
+            cover = ET.fromstring(z.read("p1.xhtml"))
+            self.assertEqual(cover.find(".//{*}a").get("{http://www.w3.org/1999/xlink}href"), "p2.xhtml")
+        w.generate.click()
+        self.wait(lambda: not w.task)
+        self.assertTrue(w.selected.output.path.name.endswith(" (2).epub"))
+        w.output_format.setCurrentIndex(0)
+        self.assertFalse(w.opt.epub)
+        self.assertTrue(original.exists() and result.path.exists())
+
+    def test_cancel_epub_after_render(self):
+        def progress(value, text):
+            if text.startswith("生成 EPUB"):
+                raise InterruptedError
+        with self.assertRaises(InterruptedError):
+            export(self.src, self.out, Options(epub=True), progress=progress)
+        self.assertFalse(list(self.out.iterdir()))
+
+    def test_cover_schemes_and_white_slip(self):
+        w = self.w
+        self.assertEqual(w.opt.color, "#13413C")
+        self.assertFalse(w.opt.custom_color or w.custom_box.isVisible())
+        w.add([self.src])
+        self.wait(lambda: not w.task and w.info and w.selected)
+        plan = w.base.prepared[1]
+        def check_cover(background, paper, ink):
+            self.wait(lambda: w.proof.image.toImage().pixelColor(120, 124).name().upper() == paper)
+            self.assertIs(w.base.prepared[1], plan)
+            w.generate.click()
+            self.wait(lambda: not w.task)
+            with pdfium.PdfDocument(w.selected.output.path) as doc:
+                page = doc[0].render(scale=2).to_pil()
+                for point, expected in [((600, 600), background), ((120, 124), paper), ((108, 124), ink)]:
+                    self.assertEqual(page.getpixel(point), tuple(bytes.fromhex(expected[1:])))
+                    self.assertEqual(w.proof.image.toImage().pixelColor(*point).name().upper(), expected)
+        for background, paper, ink in SCHEMES.values():
+            w.swatches[background].click()
+            self.assertFalse(w.custom_box.isVisible())
+            check_cover(background, paper, ink)
+            w.custom_scheme.click()
+            self.assertTrue(w.custom_box.isVisible())
+            check_cover(background, "#FFFFFF", "#231F20")
+        for color in COLORS.values():
+            w.swatches[color].click()
+            check_cover(color, "#FFFFFF", "#231F20")
+        w.recolor("#F6EDDB")
+        check_cover("#F6EDDB", "#FFFFFF", "#231F20")
+        restored = Window(settings=self.settings)
+        self.addCleanup(restored.close)
+        self.assertEqual(restored.opt, w.opt)
+        self.settings.setValue("custom_color", False)
+        self.settings.setValue("solid", True)
+        migrated = Window(settings=self.settings)
+        self.addCleanup(migrated.close)
+        self.assertEqual(migrated.opt, w.opt)
+        migrated.swatches["#F6EDDB"].click()
+        self.assertFalse(migrated.opt.custom_color or self.settings.contains("solid"))
+        self.settings.remove("custom_color")
+        legacy = Window(settings=self.settings)
+        self.addCleanup(legacy.close)
+        self.assertEqual(legacy.opt.color, "#F6EDDB")
+        self.assertEqual(legacy.opt.slip_colors, ("#FFFFFF", "#231F20"))
+
+    def test_hide_and_restore_author(self):
+        source = self.root / "春山集.txt"
+        source.write_text("作者：林小山\n# 春日\n山色入簾。", encoding="utf8")
+        w = self.w
+        w.add([source, self.src])
+        self.wait(lambda: not w.task and w.info and w.selected)
+        self.assertEqual(w.cover_author.text(), "林小山")
+        w.cover_author.setFocus()
+        w.cover_author.selectAll()
+        QTest.keyClick(w.cover_author, Qt.Key.Key_Backspace)
+        QTest.keyClick(w.cover_author, Qt.Key.Key_Return)
+        w.cover_title.setFocus()
+        w.queue.setCurrentRow(1)
+        self.wait(lambda: w.info)
+        self.assertIsNone(w.selected.cover_author)
+        w.queue.setCurrentRow(0)
+        self.wait(lambda: w.info and w.custom_slip)
+        w.swatches["#222529"].click()
+        for edit, expected in (("", ""), ("山人校注", "山人校注"), (None, "林小山")):
+            if edit is None:
+                w.auto_author.click()
+            elif edit:
+                w.cover_author.setText(edit)
+            self.assertEqual(w.cover_author.text(), expected)
+            self.assertEqual(w.selected.cover_author, edit)
+            w.generate.click()
+            self.wait(lambda: not w.task)
+            with pdfium.PdfDocument(w.selected.output.path) as doc:
+                self.assertEqual(doc.get_metadata_dict()["Author"], "林小山")
+                text = "".join(doc[0].get_textpage().get_text_bounded().split())
+                self.assertIn(text, ("春山集" + expected, expected + "春山集"))
+        hidden = export(w.selected.output.path, self.out, Options(color=w.opt.color, cover_author=""))
+        with pdfium.PdfDocument(hidden.path) as doc:
+            self.assertEqual("".join(doc[0].get_textpage().get_text_bounded().split()), "春山集")
+
+    def test_editable_automatic_cover_fields(self):
+        source = self.root / "江南小记（选本）.txt"
+        source.write_text("作者：陈云\n# 春日\n江南春早，山光水色。\n# 秋日\n秋水长天。", encoding="utf8")
+        w = self.w
+        w.add([source, self.src])
+        self.wait(lambda: not w.task and w.info and w.selected)
+        self.assertEqual((w.cover_title.text(), w.cover_author.text()), ("江南小记", "陈云"))
+        self.assertFalse(w.auto_title.isEnabled() or w.auto_author.isEnabled())
+        plan = w.base.prepared[1]
+        w.cover_author.setText("林小山撰")
+        self.wait(lambda: w.custom_slip is not None)
+        self.assertIs(plan, w.base.prepared[1])
+        w.configure(traditional=True)
+        w.cover_author.setText("林小山校注")
+        self.wait(lambda: not w.turning)
+        self.assertEqual((w.cover_title.text(), w.cover_author.text()), ("江南小記", "林小山校注"))
+        w.cover_title.setText("山居別集")
+        w.auto_author.click()
+        self.assertEqual((w.cover_title.text(), w.cover_author.text()), ("山居別集", "陳雲"))
+        w.cover_title.clear()
+        w.cover_title.editingFinished.emit()
+        self.assertEqual(w.cover_title.text(), "江南小記")
+        w.cover_author.setText("林小山撰")
+        w.queue.setCurrentRow(1)
+        w.cover_author.setText("新署名")
+        self.wait(lambda: w.info and w.custom_slip)
+        self.assertEqual(w.cover_author.text(), "新署名")
+        w.auto_author.click()
+        self.assertEqual(w.cover_author.text(), "")
+        w.queue.setCurrentRow(0)
+        self.wait(lambda: w.info and w.custom_slip)
+        self.assertEqual(w.cover_author.text(), "林小山撰")
+        w.generate.click()
+        self.wait(lambda: not w.task)
+        pdf = w.selected.output.path
+        changed = export(pdf, self.out, Options(cover_author="西溪林小山校注" * 4, cover_title="山中四時" * 22))
+        with pdfium.PdfDocument(pdf) as a, pdfium.PdfDocument(changed.path) as b:
+            for doc in (a, b):
+                self.assertEqual(doc.get_metadata_dict()["Author"], "陳雲")
+                self.assertEqual(doc.get_metadata_dict()["Title"], "江南小記（選本）")
+            self.assertIn("林小山撰", a[0].get_textpage().get_text_bounded())
+            self.assertIn("西溪林小山校注" * 4, "".join(b[0].get_textpage().get_text_bounded().split()))
+            self.assertEqual(a[2].get_textpage().get_text_bounded(), b[2].get_textpage().get_text_bounded())
+        author_only = export(pdf, self.out, Options(cover_author="山人"))
+        with pdfium.PdfDocument(author_only.path) as doc:
+            self.assertIn("山人", doc[0].get_textpage().get_text_bounded())
+
+    def test_cover_and_removal_are_per_job(self):
+        w = self.w
+        source = self.root / "山居集.txt"
+        source.write_text("## 序言\n开篇。\n" + "".join(f"# 山居第{i}篇\n山雨初晴。\n" for i in range(1, 17)), encoding="utf8")
+        w.add([source, self.src])
+        self.wait(lambda: not w.task and w.info)
+        first = w.base.prepared[1]
+        self.assertFalse(first.body_done)
+        w.cover_title.setText("溪山拾遺")
+        self.wait(lambda: w.custom_slip is not None)
+        self.assertIs(w.base.prepared[1], first)
+        w.switches["cover"].click()
+        self.wait(lambda: not w.turning and not w.title_box.isVisible())
+        w.switches["cover"].click()
+        self.wait(lambda: not w.turning and w.custom_slip is not None)
+        w.tabs[1].click()
+        w.edit_pages(body_pages("1,3，5-8,6-8"))
+        self.wait(lambda: not w.turning)
+        self.assertEqual([s for s, level in w.selected.edited.lines if level][:3], ["山居第1篇", "山居第3篇", "山居第8篇"])
+        w.edit_pages("undo")
+        self.wait(lambda: not w.turning)
+        self.assertEqual(w.selected.edited.lines, load(source, lambda: None, True).lines)
+        w.edit_pages(body_pages("1,3,5-8"))
+        self.wait(lambda: not w.turning)
+        w.queue.setCurrentRow(1)
+        self.wait(lambda: w.info)
+        self.assertEqual(w.cover_title.text(), "試排")
+        self.assertFalse(w.cover_author.text() or w.custom_slip or w.selected.edited)
+        w.queue.setCurrentRow(0)
+        self.wait(lambda: w.info and w.custom_slip is not None)
+        self.assertEqual(w.cover_title.text(), "溪山拾遺")
+        w.configure(vermilion=True, traditional=True, half_rail=True, omit_copyright=True)
+        self.wait(lambda: not w.turning)
+        w.generate.click()
+        self.wait(lambda: not w.task)
+        self.assertTrue(w.selected.output, w.selected.error)
+        pdf = w.selected.output.path
+        self.assertTrue(pdf.name.startswith("山居集"))
+        changed = export(pdf, self.out, Options(cover_title="山居雜錄"))
+        with pdfium.PdfDocument(pdf) as a, pdfium.PdfDocument(changed.path) as b:
+            self.assertIn("溪山拾遺", a[0].get_textpage().get_text_bounded())
+            self.assertIn("山居雜錄", b[0].get_textpage().get_text_bounded())
+            toc = [(n.get_title(), n.get_dest().get_index()) for n in a.get_toc()]
+            self.assertEqual(toc, [(n.get_title(), n.get_dest().get_index()) for n in b.get_toc()])
+            self.assertEqual([s for s, _ in toc[2:]], [f"山居第{i}篇" for i in [1, 3, *range(8, 17)]])
+            for i in range(1, len(a)):
+                self.assertEqual(a[i].get_textpage().get_text_bounded(), b[i].get_textpage().get_text_bounded())
+        w.auto_title.click()
+        self.assertIsNone(w.custom_slip)
+        w.tabs[1].click()
+        w.edit_pages("restore")
+        self.wait(lambda: not w.turning)
+        self.assertEqual(w.base.raw.lines[0][0], "序言")
+
+    def test_remove_ranges_preserve_unselected_text(self):
+        check = lambda: None
+        s = "春風又綠江南岸。" * 1400
+        self.src.write_text(s, encoding="utf8")
+        raw = load(self.src, check, True)
+        plan = Layout(raw, True, check, True, True)
+        for invalid in ("", "-1", "3-1", "1,,2", "3.4", "0", "1-2-3"):
+            with self.assertRaises(ValueError):
+                body_pages(invalid)
+        edited = remove_body_pages(raw, (raw, plan), body_pages("2,4-5,4,12"), False, check)
+        self.assertFalse(plan.body_done)
+        plan.extend(False, 999)
+        text = "".join(run.text for i, page in enumerate(plan.content, 1) if i not in (2, 4, 5, 12)
+                       for col in page.cols for run in col.runs)
+        self.assertEqual(edited.lines, [(text, 0)])
+        columns = BodyColumns((0, 9), (2, 2))
+        partial = remove_body_pages(raw, (raw, plan), columns, False, check)
+        retained = "".join(run.text for i, page in enumerate(plan.content) for j, col in enumerate(page.cols)
+                           if not columns.start <= (i, j) <= columns.end for run in col.runs)
+        self.assertEqual(partial.lines, [(retained, 0)])
+        for bad in (BodyColumns((0, 0), (0, 11)), BodyColumns((0, 0), (plan.ready_body-1, len(plan.content[-1].cols)-1))):
+            with self.assertRaises(ValueError):
+                remove_body_pages(raw, (raw, plan), bad, False, check)
+        for spec in ("1,999", f"1-{plan.ready_body}"):
+            with self.assertRaises(ValueError):
+                remove_body_pages(raw, (raw, plan), body_pages(spec), False, check)
+        self.assertEqual(raw.lines, [(s, 0)])
+
+    def test_pick_body_columns(self):
+        w = self.w
+        src = self.root / "行記.txt"
+        rows = ["春日", "朝行。", "山中【山名清涼，一名青嶺。】有松。", *[f"林間第{i}亭。" for i in range(14)]]
+        src.write_text("# " + "\n".join(rows), encoding="utf8")
+        w.add([src, self.src])
+        self.wait(lambda: not w.task and w.info)
+        w.tabs[1].click()
+        pick, hint, confirm = w.column_bars[0]
+        pick.click()
+        w.page_click(48, 150)
+        w.page_click(462, 8)
+        self.assertEqual(w.column_points, [])
+        w.page_click(421+8, 200)
+        w.page_click(421-8, 200)
+        self.assertEqual(w.column_points, [(0, 2), (0, 2)])
+        self.assertTrue(confirm.isEnabled())
+        QTimer.singleShot(50, lambda: self.app.activeModalWidget().reject())
+        confirm.click()
+        self.assertIsNone(w.selected.edited)
+        QTimer.singleShot(50, lambda: next(b for b in self.app.activeModalWidget().buttons()
+                                           if self.app.activeModalWidget().buttonRole(b) == QMessageBox.DestructiveRole).click())
+        confirm.click()
+        self.wait(lambda: not w.turning)
+        self.assertEqual([t for t, _ in w.selected.edited.lines], rows[:2]+rows[3:])
+        w.edit_pages("undo")
+        self.wait(lambda: not w.turning)
+        w.configure(half_rail=True)
+        self.wait(lambda: not w.turning)
+        pick.click()
+        w.turn(1)
+        self.wait(lambda: not w.turning)
+        w.page_click(453.25-41, 200)
+        w.turn(-1)
+        self.wait(lambda: not w.turning)
+        w.page_click(506.75-9*41, 200)
+        self.assertEqual(w.column_points, [(1, 1), (0, 9)])
+        self.assertEqual(hint.text(), "第1页第10列 至 第2页第2列")
+        w.edit_pages(BodyColumns(*sorted(w.column_points)))
+        self.wait(lambda: not w.turning)
+        self.assertEqual([t for t, _ in w.selected.edited.lines], rows[:9]+rows[13:])
+        pick.click()
+        w.configure(vermilion=True)
+        self.wait(lambda: not w.turning)
+        self.assertIsNone(w.column_points)
+        self.assertEqual([t for t, _ in w.base.raw.lines], rows[:9]+rows[13:])
+        pick.click()
+        w.queue.setCurrentRow(1)
+        self.wait(lambda: w.info)
+        self.assertIsNone(w.column_points)
+        self.assertIsNone(w.selected.edited)
+
+    def test_epub_mixed_indexes_and_restarted_notes(self):
+        src = self.root / "混排.epub"
+        with ZipFile(src, "w") as z:
+            z.writestr("META-INF/container.xml", '<container><rootfile full-path="book.opf"/></container>')
+            z.writestr("book.opf", '<package><manifest><item id="x" href="x.html"/></manifest>'
+                       '<spine><itemref idref="x"/></spine></package>')
+            z.writestr("x.html", '<html><body><h1>目录</h1><p>CONTENTS</p><p><a href="#a">序</a></p>'
+                       '<p><a href="#b">目录学</a></p><h1 id="a">序</h1><p>序文。</p><h1 id="b">目录学</h1>'
+                       '<p>甲<span class="sup">[1]</span>。</p><p>[1] 释甲。</p>'
+                       '<p>乙<span class="sup">[1]</span>。</p><p>[1] 释乙。</p>'
+                       '<p>丙<sup>①</sup>。</p><p>①释丙。</p><p class="note">校记。</p><p>恢复正文。</p>'
+                       '<p>目录</p><p>此为<a href="#a">序文</a>，并非链接列表。</p></body></html>')
+        raw = load(src, lambda: None, True)
+        parts, _ = articles(raw, True, lambda: None)
+        self.assertEqual([a.title for a in parts], ["序", "目录学"])
+        self.assertEqual([s for s, k in parts[1].body if k == "注釋"], ["[1] 释甲。", "[1] 释乙。", "①释丙。", "校记。"])
+        self.assertIn(("恢复正文。", ""), parts[1].body)
+        self.assertIn(("目录", ""), parts[1].body)
+
+    def test_fit_preview_and_detail(self):
+        w = self.w
+        w.add([self.src])
+        self.wait(lambda: not w.task and w.info)
+        w.custom_scheme.click()
+        sizes = []
+
+        def measure(view):
+            self.app.processEvents()
+            self.app.processEvents()
+            size = view.pixmap().deviceIndependentSize()
+            sizes.append((min(view.width()/550, view.height()/778), size.width(), size.height()))
+
+        for dimensions in ((1050, 755), (930, 625)):
+            w.resize(*dimensions)
+            for i in (0, 1, 2):
+                w.tabs[i].click()
+                measure(w.proof)
+            self.assertGreaterEqual(w.custom_box.height(), w.custom_box.minimumSizeHint().height())
+        scroll_ranges = []
+        def exercise():
+            view = w.zoom_view
+            try:
+                for dimensions in ((830, 790), (600, 485)):
+                    view.window().resize(*dimensions)
+                    for i in (0, 1, 2):
+                        w.zoom_tabs[i].click()
+                        measure(view)
+                        scroll_ranges.append((w.zoom_scroll.horizontalScrollBar().maximum(),
+                                              w.zoom_scroll.verticalScrollBar().maximum()))
+                w.zoom_detail.click()
+                self.app.processEvents()
+                scroll_ranges.append(w.zoom_scroll.verticalScrollBar().maximum())
+                w.zoom_tabs[1].click()
+                w.column_bars[1][0].click()
+                measure(view)
+                scroll_ranges.append(w.zoom_scroll.verticalScrollBar().maximum())
+                size = view.pixmap().deviceIndependentSize()
+                point = QPoint(round((view.width()-size.width())/2 + size.width()*503/550), view.height()//2)
+                QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=point)
+            finally:
+                view.window().accept()
+        QTimer.singleShot(30, exercise)
+        w.zoom.click()
+        self.assertEqual(len(sizes), 13)
+        for scale, width, height in sizes:
+            self.assertAlmostEqual(width, 550*scale, delta=1)
+            self.assertAlmostEqual(height, 778*scale, delta=1)
+        self.assertEqual(scroll_ranges[:6], [(0, 0)]*6)
+        self.assertGreater(scroll_ranges[6], 0)
+        self.assertEqual(scroll_ranges[7], 0)
+        self.assertEqual(w.column_points, [(0, 0)])
 
     def test_paging(self):
         w = self.w

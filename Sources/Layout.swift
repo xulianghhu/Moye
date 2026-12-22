@@ -26,6 +26,10 @@ struct Run {
     var end: CGFloat { quote ? y : y + (link == nil ? measure(text,wood)*pitch : markerHeight(size)) }
 }
 
+func columnRight(halfRail: Bool, verso: Bool) -> CGFloat {
+    halfRail ? (verso ? 506.75 : 453.25) : 503
+}
+
 struct Column {
     var runs: [Run] = []
     var target: Int?
@@ -1021,7 +1025,7 @@ final class Layout {
 
     func target(_ page: Int, at point: CGPoint, check: () throws -> Void) throws -> Int? {
         guard (0..<readyIndex).contains(page), (56...722).contains(point.y) else { return nil }
-        let right: CGFloat = halfRail ? (page.isMultiple(of: 2) ? 453.25 : 506.75) : 503
+        let right = columnRight(halfRail: halfRail,verso: !page.isMultiple(of: 2))
         let slot = Int(((right-point.x)/41).rounded())
         guard index[page].columns.indices.contains(slot), abs(point.x-(right-CGFloat(slot)*41)) <= 20,
               let ordinal = index[page].columns[slot].target else { return nil }

@@ -223,6 +223,7 @@ struct PreviewProgress {
 struct PreviewSource {
     let initial: PreviewProgress
     let sample: Int
+    let slip: CoverSlip
     var indexSample = 0
     var plan: Layout?
     var raw: Book?
@@ -249,18 +250,26 @@ struct ResultFile {
     var source: PreviewSource?
 }
 
+enum OutputFormat: String {
+    case pdf = "PDF"
+    case epub = "EPUB"
+}
+
 struct Converter {
-    static let creator = "墨叶 · 古籍排印 1.5.1"
+    static let creator = "墨叶 · 古籍排印 1.5.2"
     let traditional: Bool
     var smart = true
     var cover = true
-    var coverColor = CoverColor.blue
+    var coverColor = CoverColor.pine
+    var coverEdits = CoverEdits()
     var face = BodyFace.kai
     var style = Punctuation.original
     var halfRail = false
     var omitCopyright = false
+    var format = OutputFormat.pdf
     var cachedBook: Book?
     var cachedLayout: Layout?
+    var bodyNumber: Int?
     var bodyAnchor: Int?
     var indexAnchor: Int?
     var delta = 0
@@ -281,16 +290,23 @@ struct Converter {
         let book = try raw.prepared(traditional: traditional,omitCopyright: omitCopyright,check: check)
         progress(0.15,"编排版面")
         let plan = try cachedLayout ?? Layout(book,smart: smart,preview: preview,style: style,halfRail: halfRail,check: check)
-        let sample = try bodyAnchor.map { try plan.bodyPage(near: $0,delta: delta,check: check) } ?? 0
+        let sample: Int
+        if let bodyNumber {
+            try plan.extendBody(through: bodyNumber,check: check)
+            sample = min(bodyNumber,plan.readyBody-1)
+        } else {
+            sample = try bodyAnchor.map { try plan.bodyPage(near: $0,delta: delta,check: check) } ?? 0
+        }
         let indexSample = try plan.indexPage(near: indexAnchor,check: check)
         var fonts = try Typecase(face,style: style)
         var activeFace = face
-        let titleFonts = cover && face != .kai ? try Typecase() : fonts
+        let titleFonts = cover && (preview || face != .kai) ? try Typecase() : fonts
         var bounds = CGRect(x: 0,y: 0,width: 550,height: 778)
-        let runningTitle = displayTitle(plan.title)
-        let author = printedCredit(book.lines.prefix(20).map(\.text)) ?? book.author
+        let automatic = book.automaticSlip
+        let runningTitle = automatic.title
+        var slip = coverEdits.applying(to: automatic)
         var meta = [kCGPDFContextTitle as String: book.title, kCGPDFContextCreator as String: Self.creator]
-        if let author { meta[kCGPDFContextAuthor as String] = author }
+        if let author = automatic.author { meta[kCGPDFContextAuthor as String] = author }
         guard let ctx = CGContext(temp as CFURL, mediaBox: &bounds, meta as CFDictionary) else {
             throw Problem("无法创建 PDF，请检查输出目录权限和磁盘空间。")
         }
@@ -326,8 +342,9 @@ struct Converter {
         if cover {
             labels.insert("封面",at: 0)
             ctx.beginPDFPage(nil)
-            titleFonts.cover(runningTitle, author: author, background: preview ? nil : coverColor, in: ctx)
-            coverMissing = titleFonts.missing
+            titleFonts.cover(slip.title, author: slip.author,theme: coverColor,preview: preview,in: ctx)
+            if preview { slip.missing = titleFonts.missing }
+            else { coverMissing = titleFonts.missing }
             if !preview { ctx.setDestination("p0" as CFString,for: bounds) }
             ctx.endPDFPage()
         }
@@ -339,7 +356,7 @@ struct Converter {
             let fold = plan.halfRail ? plan.foldedRail(i) : nil
             let verso = localPosition.map { !$0.isMultiple(of: 2) } ?? (fold?.verso == true)
             let center: CGFloat = fold == nil ? 49.75 : (verso ? 550 : 0)
-            let right: CGFloat = fold == nil ? 503 : (verso ? 506.75 : 453.25)
+            let right = columnRight(halfRail: fold != nil,verso: verso)
             frame(ctx,fold: fold == nil ? nil : center)
             for (k,column) in page.columns.enumerated() {
                 let x = right-CGFloat(k)*41
@@ -391,7 +408,7 @@ struct Converter {
         func write(_ n: Int, _ i: Int, _ body: Leaf? = nil) throws {
             try check()
             if n % max(1,total/100) == 0 {
-                progress(0.25+0.72*Double(n)/Double(total),"写入 \(n+1) / \(total) 页")
+                progress(0.25+(format == .epub ? 0.24 : 0.72)*Double(n)/Double(total),"写入 \(n+1) / \(total) 页")
             }
             autoreleasepool { drawLeaf(i,in: ctx,body: body) }
         }
@@ -415,7 +432,7 @@ struct Converter {
                         entries: plan.itemCount,warnings: report(),pairs: plan.pairs,labels: labels)
         if preview {
             // Retain the layout and typecase, not a bitmap or PDF for every leaf.
-            result.source = PreviewSource(initial: snapshot(),sample: sample,indexSample: indexSample,
+            result.source = PreviewSource(initial: snapshot(),sample: sample,slip: slip,indexSample: indexSample,
                                           plan: plan,raw: raw,
                                           settings: PreviewSettings(smart: smart,traditional: traditional,style: style,
                                                                     omit: omitCopyright && raw.skipped > 0),
@@ -456,10 +473,21 @@ struct Converter {
         var stem = url.deletingPathExtension().lastPathComponent
         while stem.utf8.count > 212 { stem.removeLast() }
         if preview { stem = UUID().uuidString }
+        let product = !preview && format == .epub ? temp.deletingPathExtension().appendingPathExtension("epub") : temp
+        if product != temp { try Data().write(to: product,options: .withoutOverwriting) }
+        defer {
+            if product != temp && FileManager.default.fileExists(atPath: product.path) {
+                try? FileManager.default.removeItem(at: product)
+            }
+        }
+        if product != temp {
+            try fixedEPUB(temp,to: product,pages: pages)
+            try check()
+        }
         for copy in 1...9999 {
-            let name = stem+suffix+(copy == 1 ? "" : " (\(copy))")+".pdf"
+            let name = stem+suffix+(copy == 1 ? "" : " (\(copy))")+"."+product.pathExtension
             let dest = directory.appendingPathComponent(name)
-            if renamex_np(temp.path,dest.path,UInt32(RENAME_EXCL)) == 0 {
+            if renamex_np(product.path,dest.path,UInt32(RENAME_EXCL)) == 0 {
                 return ResultFile(url: dest,pages: pages,entries: entries,warnings: warnings,pairs: pairs,labels: labels,existing: existing)
             }
             if errno != EEXIST { throw Problem("无法保存：\(String(cString: strerror(errno)))。请换用可写的本地目录。") }

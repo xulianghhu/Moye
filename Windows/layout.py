@@ -135,6 +135,7 @@ class Article:
     origin: int = 0
     byline: str = ""
     inline_author: bool = False
+    structured_notes: bool = False
 
     def clean(self, s):
         return MARK.sub(lambda m: "" if m[0] in self.links else m[0], s).strip() if self.links else s
@@ -182,10 +183,10 @@ def pair_notes(parts, check):
                 match(name, hits)
     for i, art in enumerate(parts):
         body = []
-        for j, (s, _) in enumerate(art.body):
+        for j, (s, kind) in enumerate(art.body):
             offsets = sorted(splits.get((i, j), [])) + [len(s)]
             if offsets[0]:
-                body.append((s[: offsets[0]], ""))
+                body.append((s[: offsets[0]], kind))
             body.extend((s[a:b], "注釋") for a, b in pairwise(offsets))
         art.body = body
     return count
@@ -221,7 +222,7 @@ def classify(art):
             after = True
         elif label := explicit(s):
             kind = label
-        elif prev == "注釋" and art.links and not ref and not poem:
+        elif prev == "注釋" and art.links and not ref and not poem and not art.structured_notes:
             kind = "注釋"
         elif poem and not after:
             punct = bool(re.search("[，。！？；]", p))
@@ -320,7 +321,9 @@ def articles(book, smart, check, wood=False):
         else:
             if not parts:
                 parts.append(Article(origin=origin))
-            parts[-1].body.append((s, ""))
+            note = i in book.note_rows
+            parts[-1].structured_notes |= note
+            parts[-1].body.append((s, "注釋" if note else ""))
     if not smart:
         return parts, 0
     result, genre, parent, nested = [], book.initial_genre, int(bool(book.initial_genre)), False
@@ -401,6 +404,10 @@ class Run:
         return self.y + (
             units(self.text, self.wood) * self.size * 1.035 if self.link is None else max(17, self.size * 0.68)
         )
+
+
+def column_right(half_rail, verso):
+    return (506.75 if verso else 453.25) if half_rail else 503
 
 
 @dataclass(slots=True)
@@ -1203,10 +1210,18 @@ class Layout:
         self.extend(False, page)
         return min(page, self.ready_body - 1)
 
+    def body_columns(self, page):
+        if not 0 <= page < self.ready_body:
+            return {}
+        position = (self.index_span[0] if self.index_span else len(self.index)) + page
+        right = column_right(self.half_rail, position % 2)
+        return {i: right - 41 * i for i, col in enumerate(self.content[page].cols)
+                if any(not r.invisible and r.text.strip() for r in col.runs)}
+
     def target(self, page, x, y, check):
         if not 0 <= page < self.ready_index or not 56 <= y <= 722:
             return None
-        right = (506.75 if page % 2 else 453.25) if self.half_rail else 503
+        right = column_right(self.half_rail, page % 2)
         slot = round((right-x)/41)
         if not 0 <= slot < len(self.index[page].cols) or abs(x-(right-41*slot)) > 20:
             return None

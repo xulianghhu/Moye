@@ -1,6 +1,7 @@
 """Independent PDF regression checks. Requires PyMuPDF, only for development."""
 import sys
 import subprocess
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
@@ -405,6 +406,70 @@ def epub_front_matter(command, tmp):
             assert body.count("ISBN") == 2-int(omit) and "江上一篇" not in body
             assert all(s in body for s in ("山中访友","旧作秋水","本章考察古代出版制度","此为原序","另见正文"))
 
+def mixed_epub(command, tmp):
+    src = Path(tmp)/"江村志.epub"
+    rights = ("<h1>版权信息</h1><p>River Village by Lee</p><p>Copyright © 2009 by Lee</p>"
+              "<p>著作权合同登记号：图字01-2020-123号</p><p>书　名　江村志</p><p>译　者　李某</p>"
+              "<p>ISBN 978-7-1234-5678-9</p><p>意见反馈微信：river</p>")
+    pages = [rights, '<h1>目录</h1><p>CONTENTS</p><p><a href="#pre">序</a></p><p><a href="#main">目录学</a></p>'
+             '<h1 id="pre">序</h1><p>岁时有记。</p><h1 id="main">目录学</h1>'
+             '<p>甲<span class="sup">[1]</span>。</p><p>[1] 溪畔。</p>'
+             '<p>乙<span class="sup">[1]</span>。</p><p>[1] 桥边。</p>'
+             '<p>丙<sup>①</sup>。</p><p>①集解。</p><p class="note">校记。</p><p>舟过山前。</p>',
+             rights+"<p>本节专论旧籍出版。</p>"]
+    with ZipFile(src, "w") as z:
+        z.writestr("META-INF/container.xml", '<container><rootfile full-path="book.opf"/></container>')
+        manifest = "".join(f'<item id="x{i}" href="x{i}.html"/>' for i in range(len(pages)))
+        spine = "".join(f'<itemref idref="x{i}"/>' for i in range(len(pages)))
+        z.writestr("book.opf", f"<package><manifest>{manifest}</manifest><spine>{spine}</spine></package>")
+        for i, body in enumerate(pages):
+            z.writestr(f"x{i}.html", f"<html><body>{body}</body></html>")
+    for omit in (False, True):
+        out = Path(tmp)/f"mixed-{omit}"
+        out.mkdir()
+        subprocess.run(command + ["--vermilion"] + ["--omit-copyright"]*omit + [str(out),str(src)], check=True)
+        with pdf.open(next(out.glob("*.pdf"))) as doc:
+            text = "".join("".join(p.get_text().split()) for p in list(doc)[2:])
+            assert text.count("ISBN") == 2-int(omit) and "CONTENTS" not in text
+            assert all(s in text for s in ("目录学","岁时有记","本节专论旧籍出版"))
+            sizes = {chr(c[0]): round(t["size"], 1) for p in list(doc)[2:] for t in p.get_texttrace() for c in t["chars"]}
+            assert all(sizes[c] == 22 for c in "溪桥集校") and all(sizes[c] == 29.5 for c in "甲乙丙舟"), sizes
+
+def fixed_epub(command, tmp):
+    src = Path(tmp)/"春山 & 秋水.txt"
+    src.write_text("作者：林小山\n# 詩\n## 山行[1]【有序】\n風起山雲動，石間泉水清。\n[1]山路。\n"
+                   "# 雜記\n" + "溪水【一作春水】初平，晚雲歸岫。\n"*28)
+    out = Path(tmp)/"fixed"
+    out.mkdir()
+    for flags in ([],["--epub"],["--epub"]):
+        subprocess.run(command+flags+["--vermilion",str(out),str(src)],check=True)
+    path = next(out.glob("*.pdf"))
+    assert sorted(p.suffix for p in out.iterdir()) == [".epub",".epub",".pdf"]
+    with ZipFile(path.with_suffix(".epub")) as z, pdf.open(path) as doc:
+        first = z.infolist()[0]
+        assert first.filename == "mimetype" and first.compress_type == 0 and not first.extra
+        assert z.read(first) == b"application/epub+zip" and z.testzip() is None
+        opf = ET.fromstring(z.read("book.opf"))
+        assert opf.find(".//{*}title").text == src.stem
+        spine = opf.find("{*}spine")
+        assert spine.get("page-progression-direction") == "rtl" and len(spine) == len(doc)
+        nav = ET.fromstring(z.read("nav.xhtml"))
+        assert [(a.text,a.get("href")) for a in nav.iterfind(".//{*}a")] == [
+            (label,f"p{page}.xhtml") for _,label,page in doc.get_toc()]
+        for i,page in enumerate(doc,1):
+            html = ET.fromstring(z.read(f"p{i}.xhtml"))
+            assert html.find(".//{*}meta").get("content") == "width=1100, height=1556"
+            links = list(html.iterfind(".//{*}a"))
+            assert len(links) == len(page.get_links())
+            for a,link in zip(links,page.get_links()):
+                assert a.get("{http://www.w3.org/1999/xlink}href") == f'p{link["page"]+1}.xhtml'
+                rect = a.find("{*}rect")
+                x,y,w,h = [int(rect.get(k)) for k in ("x","y","width","height")]
+                assert all(abs(v-2*c) < 1.01 for v,c in zip((x,y,x+w,y+h),link["from"]))
+            png = pdf.Pixmap(z.read(f"p{i}.png"))
+            assert (png.width,png.height) == (1100,1556)
+            assert png.pixel(5,5) != (255,255,255) if i == 1 else png.pixel(44,200)[0] < 128
+
 def run(app):
     with TemporaryDirectory() as tmp:
         src = Path(tmp)/"in"
@@ -420,7 +485,8 @@ def run(app):
             with pdf.open(f) as d:
                 assert d.get_toc()[:2] == [[1,"封面",1],[1,"目錄",2]]
                 rgb = d[0].get_pixmap().pixel(300,300)
-                assert all(abs(a-b) <= 1 for a,b in zip(rgb,(47,116,186))),rgb
+                assert all(abs(a-b) <= 1 for a,b in zip(rgb,(19,65,60))),rgb
+                assert all(abs(a-b) <= 1 for a,b in zip(d[0].get_pixmap().pixel(60,62),(246,241,220)))
                 assert d[0].get_links()[0]["page"] == 1
                 assert d[1].get_links()[0]["page"] == 2
                 assert d[-1].get_links()[0]["page"] == 1
@@ -458,6 +524,8 @@ def run(app):
         folded(cmd[:2],tmp)
         rights_and_gloss(cmd[:2],tmp)
         epub_front_matter(cmd[:2],tmp)
+        mixed_epub(cmd[:2],tmp)
+        fixed_epub(cmd[:2],tmp)
         print("PASS")
 
 if __name__ == "__main__":

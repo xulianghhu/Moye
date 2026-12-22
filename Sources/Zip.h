@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stddef.h>
+#include <zlib.h>
 // macOS ships libarchive but not its public headers in the macOS SDK.
 struct archive;
 struct archive_entry;

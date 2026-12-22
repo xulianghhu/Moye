@@ -2,6 +2,18 @@ import PDFKit
 
 struct CoverColor: Equatable {
     let rgb: Int
+    let paper: Int
+    let ink: Int
+    static let pine = CoverColor(rgb: 0x13413C, paper: 0xF6F1DC, ink: 0x092D2B)
+    static let schemes: [(name: String, color: CoverColor)] = [
+        ("玄金", CoverColor(rgb: 0x222529, paper: 0xE7C285, ink: 0x111418)),
+        ("松墨", pine),
+        ("靛青", CoverColor(rgb: 0x2A446B, paper: 0xF7EDD3, ink: 0x182E52)),
+        ("紫檀", CoverColor(rgb: 0x6C3141, paper: 0xF8E3C5, ink: 0x501F31)),
+        ("青瓷", CoverColor(rgb: 0xA9CFC2, paper: 0x14403C, ink: 0xFFFCEE)),
+        ("宣朱", CoverColor(rgb: 0xF6EDDB, paper: 0xB93424, ink: 0xFFF9E6)),
+        ("朱砂", CoverColor(rgb: 0xC33E2C, paper: 0xFCEDCA, ink: 0x91271E))
+    ]
     static let blue = CoverColor(rgb: 0x2F74BA)
     static let palette: [(name: String, color: CoverColor)] = [
         ("湖蓝", blue), ("朱砂", CoverColor(rgb: 0xB83232)),
@@ -9,28 +21,54 @@ struct CoverColor: Equatable {
         ("绛紫", CoverColor(rgb: 0x70425D)), ("赭石", CoverColor(rgb: 0x98552D))
     ]
 
-    var name: String { Self.palette.first { $0.color == self }?.name ?? String(format: "#%06X", rgb) }
-    var red: CGFloat { self == .blue ? 0.183 : CGFloat(rgb >> 16) / 255 }
-    var green: CGFloat { self == .blue ? 0.454 : CGFloat((rgb >> 8) & 255) / 255 }
-    var blueComponent: CGFloat { self == .blue ? 0.730 : CGFloat(rgb & 255) / 255 }
-    var color: NSColor { NSColor(srgbRed: red, green: green, blue: blueComponent, alpha: 1) }
-
-    init(rgb: Int) { self.rgb = rgb }
+    var custom: Bool { paper == 0xFFFFFF }
+    var hex: String { String(format: "#%06X", rgb) }
+    var color: NSColor { Self.srgb(rgb) }
+    static func srgb(_ rgb: Int) -> NSColor {
+        NSColor(srgbRed: CGFloat(rgb >> 16)/255,green: CGFloat((rgb >> 8) & 255)/255,
+                blue: CGFloat(rgb & 255)/255,alpha: 1)
+    }
+    init(rgb: Int, paper: Int = 0xFFFFFF, ink: Int = 0x231F20) {
+        self.rgb = rgb
+        self.paper = paper
+        self.ink = ink
+    }
     init?(color: NSColor) {
         guard let c = color.usingColorSpace(.sRGB) else { return nil }
         func byte(_ value: CGFloat) -> Int { Int((min(1, max(0, value)) * 255).rounded()) }
-        rgb = byte(c.redComponent) << 16 | byte(c.greenComponent) << 8 | byte(c.blueComponent)
+        self.init(rgb: byte(c.redComponent) << 16 | byte(c.greenComponent) << 8 | byte(c.blueComponent))
+    }
+
+    static func saved(_ defaults: UserDefaults) -> CoverColor {
+        guard let rgb = defaults.object(forKey: "coverRGB") as? Int, (0...0xFFFFFF).contains(rgb) else { return .pine }
+        if defaults.bool(forKey: "coverPreset"), !defaults.bool(forKey: "coverSolid"),
+           let scheme = schemes.first(where: { $0.color.rgb == rgb }) { return scheme.color }
+        return CoverColor(rgb: rgb)
+    }
+
+    func save(_ defaults: UserDefaults) {
+        defaults.set(rgb,forKey: "coverRGB")
+        defaults.set(!custom,forKey: "coverPreset")
+        defaults.removeObject(forKey: "coverSolid")
     }
 
     func matches(_ page: PDFPage?) throws -> Bool {
+        // Older books can have the same background but a different slip or no frame.
+        try pixel(page,300,300,rgb) && pixel(page,60,716,paper) && pixel(page,54,716,ink)
+    }
+
+    private func pixel(_ page: PDFPage?, _ x: CGFloat, _ y: CGFloat, _ expected: Int) throws -> Bool {
         guard let ref = page?.pageRef, let space = CGColorSpace(name: CGColorSpace.sRGB),
               let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
                 space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
               let data = context.data else { throw Problem("无法读取原封面底色。") }
-        context.translateBy(x: -300, y: -300)
+        context.scaleBy(x: 3, y: 3)
+        context.translateBy(x: -x, y: -y)
         context.drawPDFPage(ref)
         let pixel = data.assumingMemoryBound(to: UInt8.self)
-        return pixel[3] == 255 && (Int(pixel[0]) << 16 | Int(pixel[1]) << 8 | Int(pixel[2])) == rgb
+        return pixel[3] == 255 && (0..<3).allSatisfy { i in
+            abs(Int(pixel[i]) - ((expected >> (16-8*i)) & 255)) <= 1
+        }
     }
 }
 
@@ -94,19 +132,19 @@ func printedCredit(_ lines: [String]) -> String? {
 }
 
 extension Typecase {
-    func cover(_ title: String, author: String?, background: CoverColor?, in ctx: CGContext) {
+    func cover(_ title: String, author: String?, theme: CoverColor, preview: Bool, in ctx: CGContext) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
-        if let background {
-            ctx.setFillColor(background.color.cgColor)
+        if !preview {
+            ctx.setFillColor(theme.color.cgColor)
             ctx.fill(CGRect(x: 0, y: 0, width: 550, height: 778))
         }
         let short = title.count <= 3 && author == nil
         let width: CGFloat = short ? 76 : 95
         let height: CGFloat = short ? 294 : 472
         let rect = CGRect(x: 54, y: 778 - 56 - height, width: width, height: height)
-        let ink = CGColor(red: 0.137, green: 0.122, blue: 0.125, alpha: 1)
-        ctx.setFillColor(gray: 1, alpha: 1)
+        let ink = CoverColor.srgb(theme.ink).cgColor
+        ctx.setFillColor(CoverColor.srgb(theme.paper).cgColor)
         ctx.fill(rect)
         ctx.setStrokeColor(ink)
         ctx.stroke(rect, width: 1.8)
@@ -141,6 +179,52 @@ extension Typecase {
     }
 }
 
+extension Book {
+    var automaticSlip: CoverSlip {
+        CoverSlip(title: displayTitle(title), author: printedCredit(lines.prefix(20).map(\.text)) ?? author)
+    }
+}
+
+struct CoverEdits {
+    var title: String?
+    // nil follows the source; an explicitly empty author suppresses the byline.
+    var author: String?
+
+    var isEmpty: Bool { title == nil && author == nil }
+
+    func applying(to original: CoverSlip) -> CoverSlip {
+        let name = author?.trim ?? original.author
+        return CoverSlip(title: title?.trim ?? original.title, author: name == "" ? nil : name)
+    }
+}
+
+struct CoverSlip: Equatable {
+    let title: String
+    let author: String?
+    var missing = Set<String>()
+
+    var warning: String? {
+        missing.isEmpty ? nil : "封面缺字，已标为 □：\(missing.sorted().prefix(16).joined(separator: "、"))。"
+    }
+
+    func proof(_ theme: CoverColor) throws -> (image: NSImage, warning: String?) {
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 550, height: 778)
+        guard let consumer = CGDataConsumer(data: data),
+              let context = CGContext(consumer: consumer, mediaBox: &box, nil) else {
+            throw Problem("无法创建题签预览。")
+        }
+        let fonts = try Typecase()
+        context.beginPDFPage(nil)
+        fonts.cover(title, author: author, theme: theme, preview: true, in: context)
+        context.endPDFPage()
+        context.closePDF()
+        guard let page = PDFDocument(data: data as Data)?.page(at: 0) else { throw Problem("无法读取题签预览。") }
+        let slip = CoverSlip(title: title, author: author, missing: fonts.missing)
+        return (try Pages.slipImage(page), slip.warning)
+    }
+}
+
 extension Converter {
     // Existing editions already have named links and editorial labels. Change
     // only their front matter rather than importing running heads as paragraphs.
@@ -148,7 +232,7 @@ extension Converter {
         guard let doc = PDFDocument(url: url), !doc.isLocked, doc.allowsCopying,
             let attrs = doc.documentAttributes,
             let creator = attrs[PDFDocumentAttribute.creatorAttribute] as? String,
-            ["墨叶 · 古籍排印 1.1", "墨叶 · 古籍排印 1.1.1", "墨叶 · 古籍排印 1.2", "墨叶 · 古籍排印 1.3", "墨叶 · 古籍排印 1.4", "墨叶 · 古籍排印 1.5", Self.creator, "墨叶 · 古籍排印 1.6"].contains(creator),
+            ["墨叶 · 古籍排印 1.1", "墨叶 · 古籍排印 1.1.1", "墨叶 · 古籍排印 1.2", "墨叶 · 古籍排印 1.3", "墨叶 · 古籍排印 1.4", "墨叶 · 古籍排印 1.5", "墨叶 · 古籍排印 1.5.1", Self.creator, "墨叶 · 古籍排印 1.6"].contains(creator),
             let root = doc.outlineRoot, root.numberOfChildren >= 2
         else { return nil }
         let hadCover = root.child(at: 0)?.label == "封面"
@@ -192,19 +276,26 @@ extension Converter {
         var warnings = ["已识别墨叶成书，仅调整封面。正文、目录和字体沿用原版；如需换字体或标点、重排或简转繁，请选原始文档。"]
         var labels = [String]()
         var bounds = CGRect(x: 0, y: 0, width: 550, height: 778)
-        let changeColor = try !preview && hadCover && cover && !coverColor.matches(doc.page(at: 0))
-        let changeCover = hadCover != cover || changeColor
+        let author = (attrs[PDFDocumentAttribute.authorAttribute] as? String).flatMap(credit)
+            ?? printedCredit((first.string ?? "").components(separatedBy: .newlines))
+        var slip = coverEdits.applying(to: CoverSlip(title: displayTitle(title), author: author))
+        var changeCover = hadCover != cover
+        if !preview && hadCover && cover {
+            // A previous export may have a custom slip but the original PDF title.
+            let original = (doc.page(at: 0)?.string ?? "").filter { !$0.isWhitespace }
+            let expected = slip.title.filter { !$0.isWhitespace }
+            let name = author ?? ""
+            let sameColor = try coverColor.matches(doc.page(at: 0))
+            changeCover = !sameColor || !coverEdits.isEmpty ||
+                (original != name + expected && original != expected + name)
+        }
         func drawCover(in ctx: CGContext) throws {
             let fonts = try Typecase()
-            let lines = (first.string ?? "").components(separatedBy: .newlines)
-            let author = (attrs[PDFDocumentAttribute.authorAttribute] as? String).flatMap(credit)
-                ?? printedCredit(lines)
             ctx.beginPDFPage(nil)
-            fonts.cover(displayTitle(title), author: author, background: preview ? nil : coverColor, in: ctx)
+            fonts.cover(slip.title, author: slip.author, theme: coverColor, preview: preview, in: ctx)
             ctx.endPDFPage()
-            if !fonts.missing.isEmpty {
-                warnings.append("封面缺字，已标为 □：\(fonts.missing.sorted().joined(separator:"、"))。")
-            }
+            slip.missing = fonts.missing
+            if !preview, let warning = slip.warning { warnings.append(warning) }
         }
         if !preview && changeCover {
             guard doc.allowsDocumentAssembly else { throw Problem("此 PDF 不允许增删页面，无法更改封面。") }
@@ -237,7 +328,7 @@ extension Converter {
                 bookmark.destination = PDFDestination(page: page, at: CGPoint(x: 0, y: 778))
                 root.insertChild(bookmark, at: 0)
             }
-            doc.documentAttributes?[PDFDocumentAttribute.creatorAttribute] = Self.creator
+            doc.documentAttributes = attrs
         }
         try check()
         if preview {
@@ -266,7 +357,7 @@ extension Converter {
             warnings: warnings, pairs: ends / 2, labels: labels, existing: true)
         if preview {
             let state = PreviewProgress(indexCount: start-index,bodyCount: doc.pageCount-start)
-            result.source = PreviewSource(initial: state,sample: 0,jump: { i,point,_ in
+            result.source = PreviewSource(initial: state,sample: 0,slip: slip,jump: { i,point,_ in
                 guard (0..<state.indexCount).contains(i), let page = doc.page(at: index+i) else { return nil }
                 let hit = CGPoint(x: point.x,y: 778-point.y)
                 let links = page.annotations.filter { $0.type == "Link" && $0.bounds.width >= 35 }

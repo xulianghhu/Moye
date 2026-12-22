@@ -23,7 +23,7 @@ if [[ "${UI_TEST:-0}" == 1 ]]; then
 fi
 swiftc -swift-version 5 -O -whole-module-optimization -target arm64-apple-macos13.0 \
     -import-objc-header Sources/Zip.h Sources/*.swift ${flags[@]+"${flags[@]}"} \
-    -larchive -o "$contents/MacOS/InkLeaf"
+    -larchive -lz -o "$contents/MacOS/InkLeaf"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
 if [[ "${UI_TEST:-0}" != 1 ]]; then

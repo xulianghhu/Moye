@@ -22,6 +22,38 @@ private struct Pill: ButtonStyle {
     }
 }
 
+private struct CoverField: View {
+    let label: String
+    let automatic: String
+    @Binding var manual: String?
+    @FocusState private var focused: Bool
+    private typealias FieldState = SwiftUI.State<Bool>
+    @FieldState private var clearing = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(label).font(.headline).fixedSize()
+            TextField("", text: Binding(
+                get: { manual ?? (clearing ? "" : automatic) },
+                set: { clearing = $0.trim.isEmpty; manual = $0 }
+            ))
+            .textFieldStyle(.roundedBorder).focused($focused)
+            .accessibilityLabel(label)
+            .help(label == "作者" ? "清空可隐藏署名。点右侧箭头恢复自动识别。" : "只改当前书的封面，清空后恢复自动书名。")
+            .onChange(of: focused) { if !$0 { clearing = false } }
+            .onSubmit { clearing = false }
+            Button {
+                clearing = false
+                manual = nil
+            } label: {
+                Image(systemName: "arrow.counterclockwise").frame(width: 20,height: 22)
+            }
+            .buttonStyle(.plain).foregroundStyle(ink).disabled(manual == nil)
+            .help("恢复自动识别的\(label)").accessibilityLabel("恢复自动\(label)")
+        }
+    }
+}
+
 struct WindowContent: View {
     @ObservedObject var model: Model
 
@@ -59,7 +91,9 @@ struct WindowContent: View {
         .sheet(isPresented: $model.enlarged) {
             VStack {
                 HStack {
-                    Text(model.selected?.url.lastPathComponent ?? "排版示例").font(.headline).lineLimit(1)
+                    if let p = model.pages {
+                        pageTabs(p).help(model.selected?.url.lastPathComponent ?? "排版示例")
+                    }
                     Spacer()
                     if model.pages?.file.existing != true {
                         punctuation.labelsHidden().frame(width: 115)
@@ -69,17 +103,18 @@ struct WindowContent: View {
                         }.labelsHidden().frame(width: 115).disabled(model.busy)
                         typefaces.frame(width: 180)
                     }
-                    pager
+                    Button(model.showDetail ? "适合整页" : "放大细节") { model.showDetail.toggle() }
                     Button("完成") { model.enlarged = false }.keyboardShortcut(.cancelAction)
                 }
                 if let p = model.pages, p.images.indices.contains(model.tab) {
-                    ScrollView([.horizontal,.vertical]) {
-                        pageImage(p).frame(width: 770,height: 1089)
-                    }.id("\(model.tab)-\(p.positions[model.tab] ?? 0)")
+                    pageViewport(p, detail: model.showDetail)
                 } else {
                     ProgressView("正在更新预览…").frame(maxWidth: .infinity,maxHeight: .infinity)
                 }
-            }.padding(18).frame(width: 830,height: min(900,(NSScreen.main?.visibleFrame.height ?? 800)-120))
+                pager
+            }.padding(18)
+                .frame(minWidth: 800,idealWidth: 830,maxWidth: .infinity,
+                       minHeight: 460,idealHeight: min(900,(NSScreen.main?.visibleFrame.height ?? 800)-120),maxHeight: .infinity)
         }
         .sheet(isPresented: $model.report) { details }
     }
@@ -89,7 +124,7 @@ struct WindowContent: View {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52,height: 52)
             VStack(alignment: .leading,spacing: 3) {
                 Text("墨叶").font(.system(size: 25,weight: .semibold, design: .serif)).foregroundStyle(ink)
-                Text("古籍竖排  ·  本地生成 PDF").font(.system(size: 12)).foregroundStyle(muted)
+                Text("古籍竖排  ·  PDF / EPUB 固定版").font(.system(size: 12)).foregroundStyle(muted)
             }
             Spacer()
             Button(action: model.pickFiles) { Label("添加文档",systemImage: "plus") }
@@ -146,7 +181,7 @@ struct WindowContent: View {
             if let result = job.output {
                 Button { NSWorkspace.shared.activateFileViewerSelecting([result.url]) } label: {
                     Image(systemName: "magnifyingglass")
-                }.buttonStyle(.plain).help("在访达中显示生成的 PDF")
+                }.buttonStyle(.plain).help("在访达中显示生成的 \(model.format.rawValue)")
             }
             Button { model.remove(job.id) } label: { Image(systemName: "xmark").font(.system(size: 11)) }
                 .buttonStyle(.plain).disabled(model.busy).foregroundStyle(muted).help("从队列移除")
@@ -157,7 +192,7 @@ struct WindowContent: View {
             .contextMenu {
                 Button("在访达中显示原件") { NSWorkspace.shared.activateFileViewerSelecting([job.url]) }
                 if let result = job.output {
-                    Button("打开 PDF") { open(result.url) }
+                    Button("打开 \(model.format.rawValue)") { open(result.url) }
                 }
             }
     }
@@ -203,10 +238,22 @@ struct WindowContent: View {
                        "仅在预览和导出中跳过可明确识别的独立版权页或章节，不改原件。")
                     .disabled(fixed)
                 Divider().frame(height: 16)
-                option("自动封面",$model.cover,"生成彩底白签封面，关闭后从目录开始。")
+                option("自动封面",$model.cover,"生成题签封面，关闭后从目录开始。")
                     .onChange(of: model.cover) { _ in model.changeSetting() }
             }.disabled(model.busy)
-            if model.cover { palette }
+            if model.cover {
+                if let job = model.selected {
+                    HStack(spacing: 12) {
+                        CoverField(label: "封面标题", automatic: model.pages?.automaticSlip?.title ?? "", manual: Binding(
+                            get: { job.coverEdits.title }, set: { model.editCover(\.title,$0,for: job.id) }
+                        ))
+                        CoverField(label: "作者", automatic: model.pages?.automaticSlip?.author ?? "", manual: Binding(
+                            get: { job.coverEdits.author }, set: { model.editCover(\.author,$0,for: job.id) }
+                        )).frame(width: 165)
+                    }.id(job.id).disabled(model.busy)
+                }
+                palette
+            }
             HStack(spacing: 8) {
                 field("保存到")
                 Button { open(model.folder) } label: {
@@ -215,11 +262,16 @@ struct WindowContent: View {
                 }.buttonStyle(.plain).foregroundStyle(ink).help(model.folder.path)
                 Spacer()
                 Button("更改…",action: model.pickFolder).buttonStyle(Pill()).disabled(model.busy)
+                Picker("输出格式",selection: Binding(get: { model.format },set: model.chooseFormat)) {
+                    Text("PDF").tag(OutputFormat.pdf)
+                    Text("EPUB 固定版").tag(OutputFormat.epub)
+                }.labelsHidden().frame(width: 122).disabled(model.busy)
+                    .help("PDF 可检索；EPUB 以整页图片保留版式，需支持固定版的阅读器。")
             }
             Divider()
             HStack(spacing: 14) {
                 VStack(alignment: .leading,spacing: 6) {
-                    Text(model.status.isEmpty ? "重名自动编号，不覆盖原件" : model.status)
+                    Text(model.status.isEmpty ? (model.format == .epub ? "固定版图片页，不支持正文搜索" : "重名自动编号，不覆盖原件") : model.status)
                         .font(.system(size: 12)).foregroundStyle(muted).lineLimit(2).truncationMode(.middle)
                     if model.working { ProgressView(value: model.progress).progressViewStyle(.linear) }
                 }
@@ -227,7 +279,7 @@ struct WindowContent: View {
                 if model.working {
                     Button(model.stopping ? "正在停止…" : "停止",action: model.stop).buttonStyle(Pill()).disabled(model.stopping)
                 } else {
-                    Button(model.pending.isEmpty && !model.jobs.isEmpty ? "全部重新生成" : "生成 PDF",action: model.start)
+                    Button((model.pending.isEmpty && !model.jobs.isEmpty ? "重新生成 " : "生成 ") + model.format.rawValue,action: model.start)
                         .buttonStyle(Pill(primary: true)).disabled(model.busy || model.jobs.isEmpty)
                 }
             }.frame(height: 42)
@@ -260,69 +312,192 @@ struct WindowContent: View {
             .help("更换正文字体，保留当前阅读位置。封面题签不变。")
     }
 
-    private var palette: some View {
-        HStack(spacing: 7) {
-            field("底色").help("封面底色")
-            ForEach(CoverColor.palette, id: \.color.rgb) { item in
-                let selected = item.color == model.coverColor
-                Button { model.chooseColor(item.color) } label: {
-                    Circle().fill(Color(nsColor: item.color.color)).frame(width: 22, height: 22)
-                        .overlay {
-                            if selected {
-                                Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(.white)
-                            }
-                        }
-                        .padding(2)
-                        .overlay(Circle().strokeBorder(selected ? Color(nsColor: item.color.color) : .clear, lineWidth: 1))
-                }
-                .buttonStyle(.plain).help(item.name).accessibilityLabel(item.name)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-            Text(model.coverColor.name).font(.system(size: 11, design: .monospaced)).foregroundStyle(muted)
-            Spacer(minLength: 0)
-            ColorPicker("自定义", selection: Binding(
-                get: { Color(nsColor: model.coverColor.color) },
-                set: { value in
-                    guard let color = CoverColor(color: NSColor(value)) else {
-                        model.alert = "无法转换为 RGB 颜色，请重新选色。"
-                        return
+    private func swatch(_ name: String, _ color: CoverColor) -> some View {
+        let selected = color == model.coverColor
+        return Button { model.chooseColor(color) } label: {
+            VStack(spacing: 2) {
+                RoundedRectangle(cornerRadius: 3).fill(Color(nsColor: color.color))
+                    .frame(width: 29,height: 21)
+                    .overlay(alignment: .topLeading) {
+                        Rectangle().fill(Color(nsColor: CoverColor.srgb(color.paper)))
+                            .frame(width: 5,height: 14)
+                            .overlay(Rectangle().strokeBorder(Color(nsColor: CoverColor.srgb(color.ink)),lineWidth: 0.6))
+                            .offset(x: 4,y: 2)
                     }
-                    model.chooseColor(color)
-                }), supportsOpacity: false)
-                .fixedSize().help("使用系统颜色面板选择整批文档的封面底色")
+                    .padding(2).overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(selected ? ink : .clear,lineWidth: 1.5))
+                Text(name).font(.system(size: 11,weight: selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? ink : muted)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).help("\(name)  \(color.hex)").accessibilityLabel(name)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var palette: some View {
+        VStack(spacing: 7) {
+            HStack(spacing: 7) {
+                field("配色")
+                ForEach(CoverColor.schemes,id: \.color.rgb) { item in swatch(item.name,item.color) }
+                swatch("自定义",CoverColor(rgb: model.coverColor.rgb))
+                Spacer(minLength: 0)
+            }
+            if model.coverColor.custom {
+                HStack(spacing: 7) {
+                    field("底色")
+                    ForEach(CoverColor.palette,id: \.color.rgb) { item in swatch(item.name,item.color) }
+                    Spacer(minLength: 0)
+                    ColorPicker("取色",selection: Binding(
+                        get: { Color(nsColor: model.coverColor.color) },
+                        set: { value in
+                            guard let color = CoverColor(color: NSColor(value)) else {
+                                model.alert = "无法转换为 RGB 颜色，请重新选色。"
+                                return
+                            }
+                            model.chooseColor(color)
+                        }),supportsOpacity: false)
+                        .fixedSize().help("用系统颜色面板选择任意底色 · \(model.coverColor.hex)")
+                }
+            }
         }.disabled(model.busy)
     }
 
+    private func pageTabs(_ pages: Pages) -> some View {
+        Picker("预览内容",selection: Binding(get: { model.tab },set: model.chooseTab)) {
+            ForEach(pages.labels.indices,id: \.self) { i in Text(pages.labels[i]).tag(i) }
+        }.labelsHidden().pickerStyle(.segmented).fixedSize()
+    }
+
+    private func pageViewport(_ pages: Pages, detail: Bool = false) -> some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+            let scale = min(size.width/550, size.height/778)
+            if detail {
+                let zoom = max(1.4, scale*1.6)
+                ScrollView([.horizontal,.vertical]) {
+                    pageImage(pages).frame(width: 550*zoom,height: 778*zoom)
+                        .frame(minWidth: size.width,minHeight: size.height)
+                }.id("\(model.tab)-\(pages.positions[model.tab] ?? 0)")
+            } else {
+                pageImage(pages).frame(width: 550*scale,height: 778*scale)
+                    .shadow(color: .black.opacity(0.13),radius: 9,x: 0,y: 3)
+                    .position(x: size.width/2,y: size.height/2)
+            }
+        }
+    }
+
     private func pageImage(_ pages: Pages) -> some View {
-        Image(nsImage: pages.images[model.tab]).resizable()
+        let slip = pages.labels[model.tab] == "封面" ? model.customSlip?.image : nil
+        return Image(nsImage: slip ?? pages.images[model.tab]).resizable()
             .background(pages.labels[model.tab] == "封面" ? Color(nsColor: model.coverColor.color) : .white)
             .overlay {
                 GeometryReader { proxy in
+                    if let selection = model.columnSelection {
+                        ForEach(model.visibleColumns, id: \.column.slot) { hit in
+                            if selection.range?.contains(hit.column) ?? (hit.column == selection.first) {
+                                let box = hit.rect
+                                Rectangle().fill(ink.opacity(0.18))
+                                    .overlay(Rectangle().strokeBorder(ink.opacity(0.7),lineWidth: 1))
+                                    .frame(width: box.width*proxy.size.width/550,height: box.height*proxy.size.height/778)
+                                    .position(x: box.midX*proxy.size.width/550,y: box.midY*proxy.size.height/778)
+                            }
+                        }
+                    }
                     Color.clear.contentShape(Rectangle()).onTapGesture { point in
-                        if pages.labels[model.tab] == "目录" {
-                            model.jump(CGPoint(x: point.x*550/proxy.size.width,y: point.y*778/proxy.size.height))
+                        let hit = CGPoint(x: point.x*550/proxy.size.width,y: point.y*778/proxy.size.height)
+                        if model.columnSelection != nil { model.pickColumn(hit) }
+                        else if pages.labels[model.tab] == "目录" {
+                            model.jump(hit)
                         } else { model.enlarged = true }
                     }
                 }
             }
     }
 
+    private func confirmColumns(_ selection: ColumnSelection) {
+        guard let range = selection.range, let job = model.selected, let file = model.pages?.file.url else { return }
+        let alert = NSAlert()
+        alert.messageText = "删除正文\(selection.label)？"
+        alert.informativeText = "包含首尾列及栏内夹注。后文自动接排，不修改原文件，可撤销。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "删除").hasDestructiveAction = true
+        if alert.runModal() == .alertSecondButtonReturn, job.id == model.selection,
+           file == model.pages?.file.url, selection == model.columnSelection {
+            model.editPages(.remove(BodyPages(columns: range)))
+        }
+    }
+
     private func open(_ url: URL) {
         if !NSWorkspace.shared.open(url) { model.alert = "无法打开 \(url.path)，请确认文件仍在原处。" }
+    }
+
+    private func removePages(_ page: Int, multiple: Bool) {
+        var input = String(page)
+        if multiple {
+            let alert = NSAlert()
+            alert.messageText = "删除正文页"
+            alert.informativeText = "按当前正文预览页码输入，例如 1,3,5-8。不含封面和墨叶生成的目录。"
+            let field = NSTextField(string: input)
+            field.frame.size = NSSize(width: 300,height: 24)
+            alert.accessoryView = field
+            alert.window.initialFirstResponder = field
+            alert.addButton(withTitle: "下一步")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            input = field.stringValue
+        }
+        do {
+            let pages = try BodyPages(input)
+            let alert = NSAlert()
+            alert.messageText = "删除正文第 \(pages.label) 页的内容？"
+            alert.informativeText = "共 \(pages.numbers.count) 页。后文自动接排，换样式和导出时仍生效。不修改原文件，可撤销。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "删除").hasDestructiveAction = true
+            if alert.runModal() == .alertSecondButtonReturn { model.editPages(.remove(pages)) }
+        } catch { NSAlert(error: error).runModal() }
     }
 
     @ViewBuilder private var pager: some View {
         if let range = model.pages?.range(at: model.tab) {
             let local = model.pages?.localAnchor != nil && model.pages?.labels[model.tab] != "目录"
-            HStack(spacing: 16) {
+            HStack(spacing: 12) {
                 Button { model.turn(-1) } label: { Label("上一页",systemImage: "chevron.left") }
                     .disabled(range.page == 0 && (!local || model.pages?.localAnchor == 0))
                 Text(local ? "局部试排" : "\(range.page+1) / \(range.done ? String(range.total) : "…")").monospacedDigit().foregroundStyle(muted)
                 Button { model.turn(1) } label: {
                     HStack(spacing: 5) { Text("下一页"); Image(systemName: "chevron.right") }
                 }.disabled(!local && range.done && range.page+1 == range.total)
+                if model.columnSelection != nil {
+                    Button("取消选列") { model.columnSelection = nil }
+                } else if let job = model.selected, model.pages?.labels[model.tab] != "目录" {
+                    if model.pages?.file.existing == false {
+                        Button("选列删除",action: model.beginColumns)
+                            .help("点选首尾两列，可翻页。局部试排会先定位到正式正文页。")
+                    }
+                    Menu("删页") {
+                        if model.pages?.file.existing == true {
+                            Text("墨叶成书不能重排，请导入原始文档")
+                        } else if local {
+                            Button("先定位到正式正文页") { model.turn(0) }
+                        } else {
+                            Button("删除当前页（正文第 \(range.page+1) 页）") { removePages(range.page+1,multiple: false) }
+                            Button("输入多个页码或范围…") { removePages(range.page+1,multiple: true) }
+                            if job.original != nil {
+                                Divider()
+                                Button("撤销上次删除") { model.editPages(.undo) }.disabled(job.undo == nil)
+                                Button("恢复全部正文") { model.editPages(.restore) }
+                            }
+                        }
+                    }.menuStyle(.borderlessButton).fixedSize()
+                }
             }.fixedSize().buttonStyle(.plain).foregroundStyle(ink)
                 .font(.system(size: 13,weight: .medium)).disabled(model.turning || model.busy)
+            if let selection = model.columnSelection {
+                HStack(spacing: 12) {
+                    Text(local ? "正在定位正文页…" : selection.label).foregroundStyle(ink)
+                    Button("确认删除…") { confirmColumns(selection) }
+                        .buttonStyle(.plain).foregroundStyle(seal)
+                        .disabled(selection.range == nil || local || model.turning || model.busy)
+                }.font(.system(size: 12,weight: .medium))
+            }
         }
     }
 
@@ -330,6 +505,10 @@ struct WindowContent: View {
         if let output = model.selected?.output { return output.warnings }
         guard let p = model.pages else { return [] }
         var warnings = p.state.warnings ?? p.file.warnings
+        if p.labels.first == "封面",
+           let warning = model.customSlip == nil ? p.file.source?.slip.warning : model.customSlip?.warning {
+            warnings.append(warning)
+        }
         if p.localAnchor != nil, let raw = p.file.source?.raw, raw.skipped > 0 {
             warnings.removeAll { $0 == raw.copyrightNotice }
             if model.omitCopyright { warnings.append(raw.copyrightNotice) }
@@ -343,17 +522,14 @@ struct WindowContent: View {
                 Text(model.selected == nil ? "排版示例" : "版面预览").font(.system(size: 16,weight: .semibold))
                 Spacer()
                 if let p = model.pages {
-                    Picker("",selection: Binding(get: { model.tab },set: model.chooseTab)) {
-                        ForEach(p.labels.indices,id: \.self) { i in Text(p.labels[i]).tag(i) }
-                    }.labelsHidden().pickerStyle(.segmented).fixedSize()
+                    pageTabs(p)
                     Button { model.enlarged = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
                         .buttonStyle(.plain).help("放大预览")
                 }
             }.frame(height: 32)
             ZStack {
                 if let p = model.pages, p.images.indices.contains(model.tab) {
-                    pageImage(p).aspectRatio(550/778,contentMode: .fit)
-                        .background(.white).shadow(color: .black.opacity(0.13),radius: 9,x: 0,y: 3)
+                    pageViewport(p)
                 } else if !model.previewError.isEmpty {
                     VStack(spacing: 12) {
                         Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(seal)
@@ -379,7 +555,7 @@ struct WindowContent: View {
                     }
                     Spacer()
                     if let output = selected.output {
-                        Button("打开 PDF") { open(output.url) }.buttonStyle(.plain).foregroundStyle(ink)
+                        Button("打开 \(model.format.rawValue)") { open(output.url) }.buttonStyle(.plain).foregroundStyle(ink)
                     }
                     let n = previewWarnings.count
                     Button(n > 0 ? "需核对 \(n) 项" : "详情") { model.report = true }.buttonStyle(.plain).foregroundStyle(n > 0 ? seal : ink)
@@ -402,13 +578,13 @@ struct WindowContent: View {
                     if let error = model.selected?.error { Text(error).foregroundStyle(seal) }
                     Divider()
                     if let file = model.selected?.output ?? model.pages?.file, file.pairs>0 {
-                        Text("已配对 \(file.pairs) 组注号，点击 PDF 中的朱色注号可往返原文和注释。")
+                        Text("已配对 \(file.pairs) 组注号，点击朱色注号可往返原文和注释。")
                     }
                     let messages = previewWarnings
                     ForEach(messages,id: \.self) { message in Text(message).foregroundStyle(seal) }
-                    if model.selected?.output == nil { Text("预览仅检查所示样页的缺字。生成 PDF 后可查看全书结果。") }
+                    if model.selected?.output == nil { Text("预览仅检查所示样页的缺字。导出后可查看全书结果。") }
                     if model.traditional { Text("系统自动简转繁，专名与多义字请人工核对。") }
-                    Text("按文本重排，不还原原图、复杂表格或原页码。点击 PDF 目录跳转，点击版心返回。")
+                    Text("按文本重排，不还原原图、复杂表格或原页码。点击目录跳转，点击版心返回。")
                 }.textSelection(.enabled).frame(maxWidth: .infinity,alignment: .leading)
             }
             HStack { Spacer(); Button("完成") { model.report = false }.keyboardShortcut(.cancelAction) }

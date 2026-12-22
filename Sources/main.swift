@@ -24,7 +24,9 @@ final class App: NSObject, NSApplicationDelegate {
         file.addItem(withTitle: "添加文档或文件夹…", action: #selector(choose), keyEquivalent: "o").target = self
         file.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = submenu("编辑")
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         NSApp.mainMenu = menu
         let rect = NSRect(x: 0, y: 0, width: 1050, height: min(755, (NSScreen.main?.visibleFrame.height ?? 830)-60))
@@ -35,8 +37,12 @@ final class App: NSObject, NSApplicationDelegate {
         window.contentView = NSHostingView(rootView: WindowContent(model: model))
         window.contentMinSize = NSSize(width: 930,height: 665)
         window.center()
+        #if UI_TEST
+        window.orderBack(nil)
+        #else
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        #endif
         if incoming.isEmpty { model.select(nil) }
         else { model.add(incoming); incoming = [] }
         #if UI_TEST
