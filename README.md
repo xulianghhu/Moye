@@ -2,18 +2,18 @@
 
 墨叶是一款适用于 macOS 和 Windows 的古籍排版工具。拖入电子书或文稿，即可在本机预览、调整并批量生成从右向左阅读的竖排书。
 
-**正式版 v1.5.1（构建 13）** 可导入 EPUB，输出可检索的 PDF。**`main` 源码 v1.5.2（构建 18，尚未发布）** 还支持导出 EPUB 3 固定版、编辑封面题签、按页或按列删除正文，以及整页预览。要使用这些新功能，请[从源码构建](#从源码构建)。
+默认生成可检索的 PDF，也可导出保留原版式的 EPUB 3 图片书。导出前可整页预览、编辑封面题签，或按页、按列删除正文。
 
-## [墨叶 1.5.1](https://github.com/xulianghhu/Moye/releases/tag/v1.5.1) · 构建 13 · 免费下载
+## [墨叶 1.5.2](https://github.com/xulianghhu/Moye/releases/tag/v1.5.2) · 构建 18 · 免费下载
 
 [查看更新日志](CHANGELOG.md) · [所有正式版本](https://github.com/xulianghhu/Moye/releases)
 
 | 完整安装包 | 系统要求 | 大小（字节） |
 | --- | --- | ---: |
-| [Mac 版](https://github.com/xulianghhu/Moye/releases/download/v1.5.1/Moye-1.5.1-Mac.zip) | Apple Silicon（M 系列），macOS 13 或更高版本；不支持 Intel Mac | 128,642,046 |
-| [Windows 便携版](https://github.com/xulianghhu/Moye/releases/download/v1.5.1/Moye-1.5.1-Windows-x64.zip) | Windows 10 1809 或更高版本、Windows 11，x64 | 175,636,975 |
+| [Mac 版](https://github.com/xulianghhu/Moye/releases/download/v1.5.2/Moye-1.5.2-Mac.zip) | Apple Silicon（M 系列），macOS 13 或更高版本；不支持 Intel Mac | 128,759,723 |
+| [Windows 便携版](https://github.com/xulianghhu/Moye/releases/download/v1.5.2/Moye-1.5.2-Windows-x64.zip) | Windows 10 1809 或更高版本、Windows 11，x64 | 175,650,782 |
 
-只需下载对应平台的一个 ZIP，无需安装字体或运行环境。GitHub 自动生成的 `Source code` 是源码，不是应用。旧版 [1.5](https://github.com/xulianghhu/Moye/releases/tag/v1.5) 和 [1.4（Mac）](https://github.com/xulianghhu/Moye/releases/tag/v1.4) 仍可下载。
+只需下载对应平台的一个 ZIP，无需安装字体或运行环境。GitHub 自动生成的 `Source code` 是源码，不是应用。旧版 [1.5.1](https://github.com/xulianghhu/Moye/releases/tag/v1.5.1)、[1.5](https://github.com/xulianghhu/Moye/releases/tag/v1.5) 和 [1.4（Mac）](https://github.com/xulianghhu/Moye/releases/tag/v1.4) 仍可下载。
 
 ## Mac 操作演示 · 构建 17
 
@@ -23,7 +23,7 @@
 
 [单独查看动图](docs/images/moye-mac-build17-demo.gif) · [旧版 1.4 演示](docs/images/moye-mac-1.4.gif)。动图录制于构建 17，未展示构建 18 新增的 EPUB 导出；新版将「玄金」移到了配色列表首位。
 
-## 使用方法 · v1.5.2（main，构建 18）
+## 使用方法 · v1.5.2
 
 ### 导入与排版
 
@@ -74,25 +74,25 @@ EPUB 指定从右向左翻页，包含分级导航和可点击的目录、版心
 在下载文件夹中核对 ZIP 的 SHA-256（不是解压后的应用）。Mac 用「终端」，Windows 用 PowerShell：
 
 ```sh
-shasum -a 256 Moye-1.5.1-Mac.zip
+shasum -a 256 Moye-1.5.2-Mac.zip
 ```
 
 ```powershell
-Get-FileHash .\Moye-1.5.1-Windows-x64.zip -Algorithm SHA256
+Get-FileHash .\Moye-1.5.2-Windows-x64.zip -Algorithm SHA256
 ```
 
 预期 SHA-256：
 
 ```text
-7cdc0c8bad8efc14ae4b18498f2e32e08073da2b1b6aa5b89731d2466deb3ce9  Moye-1.5.1-Mac.zip
-aba05e73979627d5a1732915533985dbfaeb87a2ea7aca570dfdc84200f12784  Moye-1.5.1-Windows-x64.zip
+d693c2895d0d2ce5ff7e4bc34d4ca9d9ea6171cbd25c56f95adb1ef0880fe73a  Moye-1.5.2-Mac.zip
+5bedfcf54955f622fa51af2eae2888865d9d87db8cfaa2e65ca4efeeb20af70e  Moye-1.5.2-Windows-x64.zip
 ```
 
 使用方法见 Mac 应用菜单「墨叶」→「使用说明」，或在 Windows 版中按 F1。
 
 ## 从源码构建
 
-`main` 构建生成 `墨叶-1.5.2-Mac.zip` 或 `墨叶-1.5.2-Windows-x64.zip`。上方下载链接和校验值只适用于已发布的 v1.5.1（构建 13）。要查看正式版源码，请切换到 [v1.5.1 标签](https://github.com/xulianghhu/Moye/tree/v1.5.1)。
+正式版源码见 [v1.5.2 标签](https://github.com/xulianghhu/Moye/tree/v1.5.2)。本地构建生成 `墨叶-1.5.2-Mac.zip` 或 `墨叶-1.5.2-Windows-x64.zip`。上方校验值仅适用于 GitHub 发布的安装包。
 
 两个平台都会构建独立的 KindleReader，随包提供其源码、构建脚本与许可，详见 [KindleReader 说明](Tools/Kindle/NOTICE.txt)。
 
