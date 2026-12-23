@@ -1,0 +1,31 @@
+[package]
+name = "moye-export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+moye-layout.workspace = true
+moye-model.workspace = true
+serde.workspace = true
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+getrandom = { version = "0.4", features = ["std"] }
+pdf-writer = "0.14"
+quick-xml = "0.41"
+regex-lite = "0.1"
+skera = "0.3"
+skrifa = { version = "0.43.1", default-features = false, features = ["std"] }
+tempfile = "3"
+thiserror = "2"
+unicode-normalization = "0.1"
+unicode-segmentation.workspace = true
+write-fonts = { version = "0.49.2", default-features = false, features = ["read", "tables"] }
+zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+moye-import = { path = "../moye-import" }
+roxmltree = "0.21"
+serde_json.workspace = true

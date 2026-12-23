@@ -1,0 +1,2366 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui' show PointerDeviceKind;
+
+import 'package:flutter/rendering.dart' show RenderParagraph;
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:moye/main.dart';
+import 'package:moye/src/book.dart';
+import 'package:moye/src/engine.dart';
+import 'package:moye/src/files.dart' show macDocuments;
+import 'package:moye/src/fonts.dart';
+import 'package:moye/src/panels.dart'
+    show muted, noticeColor, progressColor, savedColor, seal;
+import 'package:moye/src/preferences.dart';
+import 'package:moye/src/reader.dart';
+import 'package:moye/src/sheet.dart';
+import 'package:moye/src/workbench.dart';
+import 'package:moye/src/workspace.dart';
+
+import 'native.dart';
+
+class _LocationReader extends Reader {
+  _LocationReader(super.engine);
+
+  (String, bool)? opened;
+
+  @override
+  Future<void> openLocation(String path, {bool folder = false}) async {
+    opened = (path, folder);
+  }
+}
+
+// Hold the first page read after a real in-place edit across a full frame.
+class _DelayedPage extends Fake implements Engine {
+  _DelayedPage(this.native);
+  final Engine native;
+  final resume = Completer<void>();
+  bool editing = false;
+  bool waiting = false;
+
+  @override
+  Future<OpenBook> openFile(String path, LayoutOptions options) =>
+      native.openFile(path, options);
+
+  @override
+  Future<SamplePages> samplePages(int session, {int? current}) =>
+      native.samplePages(session, current: current);
+
+  @override
+  Future<OpenBook> remove(int session, int index, {int? column}) {
+    editing = true;
+    return native.remove(session, index, column: column);
+  }
+
+  @override
+  Future<OpenBook> removeColumns(int session, ColumnRange columns) {
+    editing = true;
+    return native.removeColumns(session, columns);
+  }
+
+  @override
+  Future<PageResult> page(
+    int session,
+    int index, {
+    BookPart part = BookPart.body,
+    BookOptions book = const BookOptions(),
+    bool deferTargets = true,
+  }) async {
+    if (editing) {
+      waiting = true;
+      await resume.future;
+    }
+    return native.page(
+      session,
+      index,
+      part: part,
+      book: book,
+      deferTargets: deferTargets,
+    );
+  }
+
+  @override
+  Future<void> shutdown() => native.shutdown();
+}
+
+Future<void> settleReader(WidgetTester tester, Reader reader) async {
+  await tester.pump();
+  // Native export and font I/O run on a real clock, not tester.pump's clock.
+  final elapsed = Stopwatch()..start();
+  while (reader.busy ||
+      find.byType(CircularProgressIndicator).evaluate().isNotEmpty) {
+    if (elapsed.elapsed > const Duration(seconds: 10)) {
+      fail('等待工作台空闲超时：${reader.activity ?? '载入预览'}');
+    }
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 5)),
+    );
+    await tester.pump(const Duration(milliseconds: 16));
+  }
+  await tester.pumpAndSettle();
+  expect(reader.busy, isFalse);
+  expect(reader.failed, isFalse, reason: reader.message);
+}
+
+Future<void> scrollWheel(WidgetTester tester, double dy, {Offset? at}) async {
+  final mouse = TestPointer(42, PointerDeviceKind.mouse);
+  final position = at ?? tester.getCenter(find.byType(BookViewport));
+  await tester.sendEventToBinding(mouse.hover(position));
+  await tester.sendEventToBinding(mouse.scroll(Offset(0, dy)));
+  await tester.pumpAndSettle();
+}
+
+Color? textColor(WidgetTester tester, Finder label, {String? part}) {
+  final text = tester.renderObject<RenderParagraph>(label).text;
+  final offset = part == null ? 0 : text.toPlainText().indexOf(part);
+  expect(offset, greaterThanOrEqualTo(0));
+  return text.getSpanForPosition(TextPosition(offset: offset))?.style?.color ??
+      text.style?.color;
+}
+
+Future<void> activateByTab(WidgetTester tester, Finder target) async {
+  final label = tester.element(target);
+  final focus = Focus.of(label);
+  final steps = FocusScope.of(label).traversalDescendants.length;
+  for (var i = 0; i < steps && !focus.hasPrimaryFocus; i++) {
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+  }
+  expect(focus.hasPrimaryFocus, isTrue);
+  await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+}
+
+Finder formatItem(BookFormat format) => find.byWidgetPredicate(
+  (w) => w is CheckedPopupMenuItem<BookFormat> && w.value == format,
+);
+
+Future<void> chooseFormat(WidgetTester tester, BookFormat format) async {
+  await tester.tap(find.byType(PopupMenuButton<BookFormat>));
+  await tester.pumpAndSettle();
+  await tester.tap(formatItem(format));
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  testWidgets('左栏原地展开配置，键盘可改格式；全稿被过滤时能关闭过滤并重试', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 610);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    late File file;
+    await tester.runAsync(() async {
+      final folder = await Directory.systemTemp.createTemp('moye-sidebar-');
+      addTearDown(() => folder.delete(recursive: true));
+      file = await File.fromUri(folder.uri.resolve('独页.txt'))
+          .writeAsString('# 版权页\n版权所有。');
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.resetToExample();
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    final queue = find.byType(DocumentQueue);
+    final preview = find.byType(BookViewport);
+    final size = tester.getSize(queue);
+    final page = tester.getRect(preview);
+    final save = tester.getRect(find.text('生成 PDF'));
+    final font = tester.getRect(find.byType(PopupMenuButton<BodyFace>));
+    final format = tester.getRect(find.byType(PopupMenuButton<BookFormat>));
+    expect(font.top, format.top);
+    expect(font.right, lessThan(format.left));
+    expect(find.text('玄金'), findsOneWidget);
+    expect(find.text('朱色句读 · 半边版心 · 简转繁 · 移除版权页'), findsOneWidget);
+    expect(find.byType(Switch), findsNothing);
+    final more = find.text('更多配置');
+    await activateByTab(tester, more);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(preview), page);
+    expect(tester.getRect(find.text('生成 PDF')), save);
+    expect(
+      tester.getSize(queue).height,
+      inInclusiveRange(100, size.height - 1),
+    );
+    expect(tester.widgetList<Switch>(find.byType(Switch)).map((s) => s.value), [
+      true,
+      true,
+      true,
+      true,
+    ]);
+    await tester.ensureVisible(find.text('恢复默认排版'));
+    await tester.pumpAndSettle();
+    expect(find.text('恢复默认排版').hitTestable(), findsOneWidget);
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(queue), size);
+    await activateByTab(tester, find.text('PDF'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<CheckedPopupMenuItem<BookFormat>>(formatItem(BookFormat.pdf))
+          .checked,
+      isTrue,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.text('生成 EPUB'), findsOneWidget);
+    await tester.runAsync(() => reader.openFile(file.path));
+    await tester.pumpAndSettle();
+    expect(reader.failed, isTrue);
+    expect(reader.book, isNull);
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    final filter = find.descendant(
+      of: find.byWidgetPredicate(
+        (w) => w is Semantics && w.properties.label == '移除版权页',
+      ),
+      matching: find.byType(Switch),
+    );
+    await tester.tap(filter);
+    await settleReader(tester, reader);
+    expect(reader.page!.sourceText, '版權頁\n版權所有。');
+    expect(reader.queue.single.error, isNull);
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('简转繁 · 保留版权页'), findsOneWidget);
+    expect(reader.format, BookFormat.epub);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('保存位置在空队列可点按或键盘打开，窄窗可独立打开和更改，不触发生成', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(930, 665);
+    addTearDown(tester.view.reset);
+    const name = '校读 #1 · 江南小記新印本的排印成品';
+    late Directory folder;
+    late Reader reader;
+    late BookFonts fonts;
+    final opened = <Uri>[];
+    interceptLaunch((uri) {
+      opened.add(uri);
+      return true;
+    });
+    await tester.runAsync(() async {
+      final root = await Directory.systemTemp.createTemp('moye-open-');
+      addTearDown(() => root.delete(recursive: true));
+      folder = await Directory.fromUri(
+        root.uri.resolve(Uri.encodeComponent(name)),
+      ).create();
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.resetToExample();
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    expect(find.text('生成时选择'), findsOneWidget);
+    expect(find.byIcon(Icons.folder_open_outlined), findsNothing);
+    await reader.chooseOutput(folder);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip(folder.path), findsOneWidget);
+    expect(find.text('更改…'), findsOneWidget);
+    await activateByTab(tester, find.text(name));
+    await settleReader(tester, reader);
+    expect(opened, [folder.uri]);
+    await tester.tap(find.byIcon(Icons.folder_open_outlined));
+    await settleReader(tester, reader);
+    await tester.tap(find.text(name));
+    await settleReader(tester, reader);
+    expect(opened, List.filled(3, folder.uri));
+
+    tester.view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    Future<void> openFrom(String tooltip) async {
+      await tester.tap(find.byTooltip(tooltip));
+      await tester.pumpAndSettle();
+      expect(find.text('更改保存位置'), findsOneWidget);
+      expect(find.text('下次沿用'), findsOneWidget);
+      final open = find.text('打开保存文件夹');
+      await tester.ensureVisible(open);
+      await tester.pumpAndSettle();
+      await tester.tap(open);
+      await settleReader(tester, reader);
+    }
+
+    await openFrom('排版设置');
+    expect(reader.queue, isEmpty);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(
+      () => reader.openDraft(const Manuscript(title: '春窗', text: '一簾春雨。')),
+    );
+    await settleReader(tester, reader);
+    await openFrom('导出');
+    expect(find.text('导出 PDF'), findsNothing);
+    expect(opened, List.filled(5, folder.uri));
+    expect(reader.remaining, 1);
+    expect(reader.selected!.lastSaved, isNull);
+    await tester.runAsync(() async {
+      await folder.delete();
+      await reader.openOutputFolder();
+      expect(await folder.exists(), isFalse);
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('重新选择保存文件夹'), findsOneWidget);
+    expect(opened, hasLength(5));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('保存授权损坏时明确要求重选，窄屏空队列也可撤回', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(930, 665);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    late File record;
+    await tester.runAsync(() async {
+      final root = await Directory.systemTemp.createTemp('moye-folder-');
+      addTearDown(() => root.delete(recursive: true));
+      final file = File.fromUri(root.uri.resolve('preferences.json'));
+      record = await OutputFolder.location(file).create();
+      reader = Reader(await startNativeEngine());
+      await reader.initialize(preferencesFile: file);
+      fonts = await BookFonts.load();
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    expect(reader.outputDirectory, isNull);
+    expect(reader.failed, isTrue);
+    expect(find.textContaining('请重新选择保存文件夹'), findsOneWidget);
+    expect(find.text('请重选保存文件夹'), findsOneWidget);
+    tester.view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('排版设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('打开保存文件夹'), findsNothing);
+    expect(find.text('更改保存位置'), findsOneWidget);
+    await tester.ensureVisible(find.text('下次沿用'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('下次沿用'));
+    await settleReader(tester, reader);
+    expect(reader.rememberOutput, isFalse);
+    expect(find.text('生成时选择'), findsOneWidget);
+    expect(await tester.runAsync(record.exists), isFalse);
+  });
+
+  testWidgets('主窗口、放大预览与窄屏同步简转繁；整批取消不影响其他稿', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 610);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(const Manuscript(title: '山行', text: '书院'));
+      await reader.configure(const LayoutOptions(traditional: false));
+      await reader.openDraft(
+        const Manuscript(title: '云桥', author: '孙云', text: '# 诗稿\n云桥。'),
+      );
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await settleReader(tester, reader);
+    }
+
+    await tap(find.text('更多配置'));
+    final toggle = find.descendant(
+      of: find.byWidgetPredicate(
+        (w) => w is Semantics && w.properties.label == '简转繁',
+      ),
+      matching: find.byType(Switch),
+    );
+    expect(tester.widget<Switch>(toggle).value, isFalse);
+    await tap(toggle);
+    expect(reader.visiblePage!.cover!.slip, (title: '雲橋', author: '孫雲'));
+    expect(find.text('雲橋').hitTestable(), findsOneWidget);
+    final notice = find.text('提示 1 项');
+    expect(textColor(tester, notice), noticeColor);
+    await tap(notice);
+    final details = tester.widget<SelectableText>(find.byType(SelectableText));
+    expect(details.data, contains('多义字'));
+    await tap(find.text('好'));
+    await tester.ensureVisible(find.text('统一队列样式…'));
+    await tester.pumpAndSettle();
+    await tap(find.text('统一队列样式…'));
+    expect(find.textContaining('开启简转繁'), findsOneWidget);
+    await tap(find.text('取消'));
+    expect(reader.queue.first.book!.warnings, isEmpty);
+    await tap(find.text('正文'));
+    await tap(find.byTooltip('放大预览'));
+    await tap(find.text('简转繁').last);
+    await tap(find.text('保留原字').last);
+    expect(reader.page!.sourceText, '诗稿\n云桥。');
+    await tap(find.text('完成'));
+    expect(tester.widget<Switch>(toggle).value, isFalse);
+    tester.view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    await tap(find.byTooltip('排版设置'));
+    expect(find.textContaining('多义字'), findsOneWidget);
+    await tap(toggle);
+    expect(tester.widget<Switch>(toggle).value, isTrue);
+    await tap(find.text('完成'));
+    expect(reader.page!.sourceText, '詩稿\n雲橋。');
+    expect(reader.draft!.text, '# 诗稿\n云桥。');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('移除版权页同步放大预览和窄屏；书名回到可见首页，失败稿也能关闭过滤', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 610);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    late Directory folder;
+    late File empty;
+    await tester.runAsync(() async {
+      folder = await Directory.systemTemp.createTemp('moye-filter-ui-');
+      const imprint = '# 版权页\n版权所有。';
+      empty = await File.fromUri(folder.uri.resolve('独页.txt'))
+          .writeAsString(imprint);
+      final book = await File.fromUri(folder.uri.resolve('书院.txt'))
+          .writeAsString('$imprint\n\f原文。');
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openFile(book.path);
+      await reader.configure(
+        const LayoutOptions(omitCopyright: false, traditional: false),
+      );
+    });
+    addTearDown(() => folder.delete(recursive: true));
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await settleReader(tester, reader);
+    }
+
+    await tap(find.text('更多配置'));
+    final toggle = find.descendant(
+      of: find.byWidgetPredicate(
+        (w) => w is Semantics && w.properties.label == '移除版权页',
+      ),
+      matching: find.byType(Switch),
+    );
+    expect(tester.widget<Switch>(toggle).value, isFalse);
+    await tap(find.text('正文'));
+    await tap(find.byTooltip('放大预览'));
+    await tap(find.text('保留版权页'));
+    await tap(find.text('移除版权页').last);
+    expect(reader.page!.sourceText, '原文。');
+    expect(reader.page!.glyphs.first.source.block, 2);
+    await tap(find.text('完成'));
+    expect(tester.widget<Switch>(toggle).value, isTrue);
+    await tap(find.text('目录'));
+    final contents = reader.visiblePage!;
+    final title = contents.links.singleWhere((l) => l.part == BookPart.body);
+    final paper = tester.getRect(find.byType(BookViewport));
+    await tester.tapAt(
+      paper.topLeft +
+          Offset(
+            title.rect.center.dx * paper.width / contents.width,
+            title.rect.center.dy * paper.height / contents.height,
+          ),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await settleReader(tester, reader);
+    expect(reader.part, BookPart.body);
+    await tap(toggle);
+    expect(reader.page!.sourceText, contains('版权所有。'));
+    tester.view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    await tap(find.byTooltip('排版设置'));
+    await tap(toggle);
+    expect(find.textContaining('已跳过 1 个'), findsWidgets);
+    await tap(find.text('完成'));
+    await tester.runAsync(() => reader.openFile(empty.path));
+    await tester.pumpAndSettle();
+    expect(reader.failed, isTrue);
+    expect(find.textContaining('没有可排版的文字'), findsWidgets);
+    await tester.tap(find.byTooltip('排版设置'));
+    await tester.pumpAndSettle();
+    await tap(toggle);
+    expect(reader.page!.sourceText, '版权页\n版权所有。');
+    expect(tester.widget<Switch>(toggle).value, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('主窗口、放大预览与窄屏可换正文字面，保留正文锚点和放大位置', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(930, 665);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(
+        Manuscript(title: '山川', text: '# 卷首\n${'墨葉。' * 320}\n# 卷末\n山川朙'),
+      );
+      await reader.jump(reader.outline.last);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    final before = reader.page!.index;
+    final chapter = reader.currentChapter;
+    final picker = find.byType(PopupMenuButton<BodyFace>);
+    Future<void> choose(BodyFace face) async {
+      if (face == BodyFace.huninn) {
+        await activateByTab(tester, find.text(BodyFace.kai.label));
+      } else {
+        await tester.tap(picker.last);
+      }
+      await tester.pumpAndSettle();
+      final choices = tester.widgetList<CheckedPopupMenuItem<BodyFace>>(
+        find.byType(CheckedPopupMenuItem<BodyFace>),
+      );
+      expect(choices.map((item) => item.value), [
+        BodyFace.kai,
+        BodyFace.ming,
+        BodyFace.genryu,
+        BodyFace.wenkai,
+        BodyFace.zhuque,
+        BodyFace.serif,
+        BodyFace.huninn,
+        BodyFace.hei,
+      ]);
+      final item = find.byWidgetPredicate(
+        (w) => w is CheckedPopupMenuItem<BodyFace> && w.value == face,
+      );
+      await tester.ensureVisible(item);
+      await tester.pumpAndSettle();
+      if (!fonts.available(face)) {
+        expect(
+          tester.widget<CheckedPopupMenuItem<BodyFace>>(item).enabled,
+          isFalse,
+        );
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      } else {
+        await tester.tap(item);
+        await settleReader(tester, reader);
+        expect(reader.page!.face, face);
+      }
+      await tester.pumpAndSettle();
+      expect(reader.part, BookPart.body);
+      expect(reader.currentChapter, chapter);
+      expect(reader.page!.index, before);
+    }
+
+    await choose(BodyFace.huninn);
+    if (fonts.available(BodyFace.huninn)) {
+      expect(find.textContaining(RegExp(r'^提示 \d+ 项$')), findsOneWidget);
+    }
+    await tester.tap(find.byTooltip('放大预览'));
+    await settleReader(tester, reader);
+    await scrollWheel(tester, -95);
+    final viewport = find.byType(BookViewport);
+    final zoomed = tester
+        .widget<BookViewport>(viewport)
+        .transform
+        .value
+        .clone();
+    expect(zoomed.getMaxScaleOnAxis(), greaterThan(1));
+    await choose(BodyFace.ming);
+    expect(tester.widget<BookViewport>(viewport).transform.value, zoomed);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('排版设置'));
+    await tester.pumpAndSettle();
+    await choose(BodyFace.genryu);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('目录'));
+    await settleReader(tester, reader);
+    expect(reader.visiblePage!.face, reader.publication.style.face);
+    await tester.tap(find.text('封面'));
+    await settleReader(tester, reader);
+    expect(reader.visiblePage!.face, BodyFace.kai);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('最小桌面与窄窗使用同一题签：色版、自定白签、隐藏与恢复自动、取消和关封', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 610);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(
+        const Manuscript(title: '《蘭亭集序》', author: '王羲之', text: '# 卷首\n正文'),
+      );
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    Future<void> tap(Finder target) async {
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+      await tester.tap(target);
+      await settleReader(tester, reader);
+    }
+
+    await tap(find.text('更多配置'));
+    for (final choice in CoverScheme.values) {
+      await tap(find.text(choice.label).last);
+      final cover = reader.visiblePage!.cover!;
+      expect(cover.rgb, choice.swatch);
+      expect(cover.paper, choice.slipColor);
+    }
+    final input = find.byType(TextField);
+    final sliders = find.byType(Slider);
+    final preview = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is SheetPainter,
+      ),
+    );
+    SheetPainter proof() =>
+        tester.widget<CustomPaint>(preview).painter! as SheetPainter;
+    final previous = reader.visiblePage;
+    await tap(find.text('自定义'));
+    final sample = proof().page;
+    expect(sample.cover!.slip, previous!.cover!.slip);
+    expect(sample.cover!.paper, 0xffffff);
+    await tester.drag(sliders.first, const Offset(70, 0));
+    await tester.pumpAndSettle();
+    expect(proof().page, same(sample));
+    expect(proof().coverRgb, isNot(previous.cover!.rgb));
+    expect(reader.visiblePage, same(previous));
+    await tap(find.text('取消'));
+    expect(reader.visiblePage, same(previous));
+    expect(reader.publication.style.rgb, isNull);
+    await tap(find.text('自定义'));
+    await tap(find.text('湖蓝'));
+    expect(tester.widget<TextField>(input).controller!.text, '#2F74BA');
+    await tester.enterText(input, 'GG0000');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请输入六位'), findsOneWidget);
+    expect(reader.visiblePage!.cover!.rgb, CoverScheme.cinnabar.swatch);
+    await tester.enterText(input, '#0a3c59');
+    await tap(find.text('应用底色'));
+    expect(reader.visiblePage!.cover!.rgb, 0x0a3c59);
+    expect(reader.visiblePage!.cover!.paper, 0xffffff);
+    await tap(find.text('编辑题签'));
+    await tester.enterText(find.byType(TextFormField).first, ' 校本 ');
+    await tap(find.byTooltip('隐藏署名'));
+    await tap(find.text('应用题签'));
+    expect(reader.visiblePage!.cover!.slip, (title: '校本', author: ''));
+    expect(reader.book!.author, '王羲之');
+    tester.view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    await tap(find.byTooltip('排版设置'));
+    await tap(find.text('自定义').last);
+    expect(proof().page.cover!.slip, (title: '校本', author: ''));
+    for (var i = 0; i < 3; i++) {
+      await tap(sliders.at(i));
+    }
+    expect(tester.widget<TextField>(input).controller!.text, '#408080');
+    expect(proof().coverRgb, 0x408080);
+    await tap(find.text('应用底色'));
+    expect(reader.visiblePage!.cover!.rgb, 0x408080);
+    expect(reader.visiblePage!.cover!.slip, (title: '校本', author: ''));
+    await tap(find.text('编辑题签'));
+    await tap(find.byTooltip('恢复自动标题'));
+    await tap(find.text('取消'));
+    expect(reader.publication.title, '校本');
+    await tap(find.text('编辑题签'));
+    await tap(find.byTooltip('恢复自动标题'));
+    await tap(find.byTooltip('恢复自动署名'));
+    await tap(find.text('应用题签'));
+    expect(reader.visiblePage!.cover!.slip, (title: '蘭亭集序', author: '王羲之'));
+    expect(reader.publication.author, isNull);
+    await tap(find.byType(Switch).last);
+    await tap(find.text('完成'));
+    expect(reader.part, BookPart.contents);
+    expect(find.text('封面'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('旧书按原页热区和书签跳转，放大和窄屏不能校改，换签保留两处分部页码', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(930, 665);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      final root = await Directory.systemTemp.createTemp('moye-bound-');
+      addTearDown(() => root.delete(recursive: true));
+      final file = await writeTestEdition(
+        File.fromUri(root.uri.resolve('成书.pdf')),
+      );
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openFile(file.path);
+      await file.delete();
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    final viewport = find.byType(BookViewport);
+    BookViewport view() => tester.widget<BookViewport>(viewport);
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await settleReader(tester, reader);
+    }
+
+    Future<void> hit(double x, double y) async {
+      final paper = tester.getRect(viewport);
+      await tester.tapAt(
+        paper.topLeft + Offset(x * paper.width / 550, y * paper.height / 778),
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      await settleReader(tester, reader);
+    }
+
+    expect(find.text('墨叶成书 · 仅调整封面'), findsOneWidget);
+    await tap(find.text('更多配置'));
+    expect(find.text('简转繁'), findsNothing);
+    expect(find.text('每页栏数'), findsNothing);
+    expect(find.text('另存时新增封面'), findsOneWidget);
+    await tap(find.text('编辑题签'));
+    await tester.enterText(find.byType(TextField).first, '校本');
+    await tap(find.text('应用题签'));
+    expect(reader.visiblePage!.cover!.slip.title, '校本');
+    expect(reader.book!.title, '《云集》');
+    if (!reader.edition!.canRender) {
+      expect(find.text(Edition.noPreview), findsOneWidget);
+      expect(
+        tester
+            .widget<TextButton>(find.widgetWithText(TextButton, '正文'))
+            .onPressed,
+        isNull,
+      );
+    }
+    await tap(find.byType(PopupMenuButton<BookFormat>));
+    final epub = tester.widget<CheckedPopupMenuItem<BookFormat>>(
+      formatItem(BookFormat.epub),
+    );
+    expect(epub.enabled, reader.edition!.canExportEpub);
+    final html = tester.widget<CheckedPopupMenuItem<BookFormat>>(
+      formatItem(BookFormat.html),
+    );
+    expect(html.enabled, reader.edition!.canRender);
+    expect(
+      find.text(reader.edition!.canRender ? 'HTML 仿真翻页书' : 'HTML 不可用'),
+      findsOneWidget,
+    );
+    if (!reader.edition!.canExportEpub) {
+      expect(find.text(Edition.noEpub), findsOneWidget);
+      expect(find.text('EPUB 不可用'), findsOneWidget);
+    } else {
+      expect(find.text('EPUB 图版'), findsOneWidget);
+    }
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await tap(find.byType(Switch));
+    expect(find.text('封面'), findsNothing);
+    if (!reader.edition!.canRender) {
+      expect(find.text(Edition.noPreview), findsOneWidget);
+      expect(viewport, findsNothing);
+      await tap(find.byType(Switch));
+      expect(reader.visiblePage!.cover!.slip.title, '校本');
+      return;
+    }
+    expect(reader.part, BookPart.contents);
+    expect(find.text('1 / 2'), findsOneWidget);
+    final image = view().painter.originalImage!;
+    expect((image.width, image.height), (1100, 1556));
+    await tap(find.text('下一页'));
+    expect(image.debugDisposed, isTrue);
+    expect(reader.visiblePage!.original!.index, 1);
+    await hit(445, 300);
+    expect(reader.part, BookPart.body);
+    expect(reader.page!.index, 2);
+    expect(reader.page!.original!.index, 4);
+    expect(find.text('选列删除'), findsNothing);
+    expect(find.text('删页'), findsNothing);
+    await tap(find.byTooltip('放大预览'));
+    expect(find.text('正文字体'), findsNothing);
+    expect(find.text('移除版权页'), findsNothing);
+    await scrollWheel(tester, -100);
+    expect(view().transform.value.getMaxScaleOnAxis(), greaterThan(1));
+    await scrollWheel(tester, 200);
+    expect(view().transform.value.getMaxScaleOnAxis(), 1);
+    await hit(298, 379);
+    expect(reader.page!.index, 0);
+    expect(view().painter.page.original!.index, 2);
+    expect(view().partner!.page.original!.index, 3);
+    final otherImage = view().partner!.originalImage!;
+    final spread = tester.getRect(viewport);
+    await tester.tapAt(
+      spread.topLeft +
+          Offset(50 * spread.width / 1100, 500 * spread.height / 778),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await settleReader(tester, reader);
+    expect(reader.part, BookPart.contents);
+    expect(reader.visiblePage!.original!.index, 0);
+    expect(view().partner!.page.original!.index, 1);
+    expect(otherImage.debugDisposed, isTrue);
+    await hit(137.5, 300);
+    expect(reader.visiblePage!.original!.index, 1);
+    await tester.tap(find.text('正文').last);
+    await settleReader(tester, reader);
+    expect(reader.page!.index, 1);
+    await tester.runAsync(() => reader.goTo(0));
+    await settleReader(tester, reader);
+    await tap(find.text('完成'));
+    await tap(find.byType(Switch));
+    expect(reader.visiblePage!.cover!.slip.title, '校本');
+    await tap(find.text('目录'));
+    expect(reader.visiblePage!.index, 1);
+    await tap(find.text('正文'));
+    expect(reader.page!.index, 0);
+    await hit(298, 379);
+    expect(reader.page!.index, 2);
+    await hit(50, 500);
+    expect(reader.part, BookPart.contents);
+    expect(reader.visiblePage!.index, 1);
+    tester.view.physicalSize = const Size(320, 680);
+    await tester.pumpAndSettle();
+    await tap(find.byTooltip('原书书签'));
+    await tap(find.text('卷一'));
+    expect(reader.part, BookPart.body);
+    expect(reader.page!.index, 0);
+    await tap(find.byTooltip('更多操作'));
+    expect(find.textContaining('复制本页'), findsNothing);
+    expect(find.text('选取一栏'), findsNothing);
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    await tap(find.byTooltip('排版设置'));
+    expect(find.text('智能排版'), findsNothing);
+    expect(find.text('编辑题签'), findsOneWidget);
+    await tap(find.text('完成'));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('点真实封面、折面版心和目录页码往返，同页与跨页注号定位到字节并高亮', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1000, 755);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(
+        const Manuscript(
+          title: '《山水》',
+          author: '林某',
+          text: '# 序\n𠀀[1]。\n乙\n丙\n丁\n戊\n# 註釋\n[1]異文。',
+        ),
+      );
+      await reader.configure(const LayoutOptions(halfRail: true, columns: 3));
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    final viewport = find.byType(BookViewport);
+    SheetPainter painter() => tester.widget<BookViewport>(viewport).painter;
+    Future<void> hit(Offset pt) async {
+      final paper = tester.getRect(viewport);
+      final page = painter().page;
+      await tester.tapAt(
+        paper.topLeft +
+            Offset(
+              pt.dx * paper.width / page.width,
+              pt.dy * paper.height / page.height,
+            ),
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+      await settleReader(tester, reader);
+    }
+
+    final cover = painter().page;
+    expect(cover.cover!.slip, (title: '山水', author: '林某'));
+    expect(cover.cover!.rgb, 0x222529);
+    expect(cover.cover!.paper, 0xe7c285);
+    expect(cover.noteLinks, isEmpty);
+    expect(reader.progress.total, isNull);
+    expect(find.text('删页'), findsNothing);
+    await hit(cover.cover!.rect.center);
+    final contents = painter().page;
+    expect(contents.part, BookPart.contents);
+    expect(contents.noteLinks, isEmpty);
+    expect(find.text('选列删除'), findsNothing);
+    final number = contents.decorations.firstWhere((g) => g.vermilion);
+    expect(contents.sourceText, isNot(contains(number.text)));
+    await hit(Offset(number.x, number.y + number.advance / 2));
+    final body = painter().page;
+    expect(body.index, 0);
+    expect(body.verso, isTrue);
+    expect(body.notePairs, 1);
+    final first = body.noteLinks.single;
+    expect(first.source.start, (block: 1, byte: 4));
+    expect(painter().columnBox(1).contains(first.rect.center), isTrue);
+    await hit(first.rect.center);
+    expect(reader.page!.index, greaterThan(0));
+    expect(painter().noteTarget, first.target);
+    final back = reader.page!.noteLinks.single;
+    expect(back.definition, isTrue);
+    expect(back.source.start, first.target);
+    tester.view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    await hit(back.rect.center);
+    expect(reader.page!.index, 0);
+    expect(painter().noteTarget, first.source.start);
+    final rail = painter().page.links.firstWhere(
+      (l) => l.part == BookPart.contents,
+    );
+    expect(rail.rect.right, body.width);
+    await hit(rail.rect.center);
+    expect(reader.part, BookPart.contents);
+    expect(reader.visiblePage!.index, rail.index);
+
+    await tester.runAsync(
+      () => reader.openDraft(
+        const Manuscript(title: '校', text: '𠀀[1]。\n[1]異文。'),
+      ),
+    );
+    await tester.tap(find.text('正文'));
+    await settleReader(tester, reader);
+    final same = reader.page!.noteLinks.first;
+    await hit(same.rect.center);
+    expect(reader.page!.index, 0);
+    expect(painter().noteTarget, same.target);
+    await hit(reader.page!.noteLinks.last.rect.center);
+    expect(painter().noteTarget, same.source.start);
+    await tester.runAsync(
+      () => reader.configure(reader.options.copyWith(smart: false)),
+    );
+    await settleReader(tester, reader);
+    expect(painter().noteTarget, isNull);
+    expect(reader.page!.noteLinks, isEmpty);
+    expect(reader.page!.notePairs, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('放大从右向左对开，跨目录链接与注号逐页命中，按对翻页，窄屏保留定位页', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1440, 980);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(
+        const Manuscript(
+          title: '山水',
+          text: '# 序\n𠀀[1]。\n乙\n丙\n丁\n戊\n# 註釋\n[1]異文。',
+        ),
+      );
+      await reader.configure(const LayoutOptions(columns: 3));
+      await reader.goTo(0);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    final viewport = find.byType(BookViewport);
+    BookViewport view() => tester.widget<BookViewport>(viewport);
+    Future<void> hit(Offset point) async {
+      await tester.tapAt(point);
+      await tester.pump(const Duration(milliseconds: 400));
+      await settleReader(tester, reader);
+    }
+
+    Offset position(Offset point, {required bool left}) {
+      final paper = tester.getRect(viewport);
+      return paper.topLeft +
+          Offset(
+            (point.dx + (left ? 0 : 550)) * paper.width / 1100,
+            point.dy * paper.height / 778,
+          );
+    }
+
+    await settleReader(tester, reader);
+    expect(view().partner, isNull);
+    final original = reader.page;
+    await hit(tester.getCenter(viewport));
+    expect(reader.page, same(original));
+    expect(view().onLeft, isTrue);
+    expect(view().partner!.page.part, BookPart.contents);
+    expect(view().partner!.page.verso, isFalse);
+    expect(view().painter.page.verso, isTrue);
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+    final paper = tester.getRect(viewport);
+    expect(paper.width, greaterThan(800));
+    final sheets = find.descendant(
+      of: viewport,
+      matching: find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is SheetPainter,
+      ),
+    );
+    final right = tester.getRect(sheets.first);
+    final left = tester.getRect(sheets.last);
+    expect(left.topRight, right.topLeft);
+    expect(left.bottomRight, right.bottomLeft);
+    expect(left.width / left.height, closeTo(550 / 778, .00001));
+    final rail = original!.links.firstWhere((l) => l.part == BookPart.contents);
+    await hit(position(rail.rect.center, left: true));
+    expect(reader.part, BookPart.contents);
+    expect(view().onLeft, isFalse);
+    final note = view().partner!.page.noteLinks.single;
+    await hit(position(note.rect.center, left: true));
+    expect(reader.noteTarget, note.target);
+    expect(reader.page!.index, greaterThan(0));
+    final other = view().partner!;
+    final zoomPoint = tester.getCenter(viewport) + const Offset(85, 54);
+    final local = zoomPoint - tester.getTopLeft(viewport);
+    await scrollWheel(tester, -105, at: zoomPoint);
+    final transform = view().transform;
+    expect((transform.toScene(local) - local).distance, lessThan(.01));
+    final zoom = transform.value.clone();
+    await hit(tester.getRect(viewport).centerRight - const Offset(2, 0));
+    expect(transform.value, zoom);
+    expect(view().painter.page.index, 1);
+    expect(view().partner!.page.index, 2);
+    await scrollWheel(tester, 250);
+    expect(reader.visiblePage, same(other.page));
+    await tester.sendKeyEvent(LogicalKeyboardKey.pageUp);
+    await settleReader(tester, reader);
+    expect(reader.page!.index, 0);
+    expect(view().partner!.page.part, BookPart.contents);
+    await hit(tester.getRect(viewport).centerLeft + const Offset(2, 0));
+    expect(reader.page!.index, 1);
+    await hit(tester.getRect(viewport).centerRight - const Offset(2, 0));
+    expect(reader.page!.index, 0);
+    await tester.tap(find.text('下一对'));
+    await settleReader(tester, reader);
+    expect(reader.page!.index, 1);
+    expect(view().partner!.page.index, 2);
+    await tester.tap(find.byTooltip('跳转页码').last);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), '3');
+    await tester.tap(find.text('跳转'));
+    await settleReader(tester, reader);
+    expect(reader.page!.index, 2);
+    expect(view().partner!.page.index, 1);
+    expect(view().onLeft, isTrue);
+    await tester.tap(find.text('选列删除').last);
+    await tester.pumpAndSettle();
+    await hit(position(view().partner!.columnBox(0).center, left: false));
+    expect(reader.page!.index, 1);
+    await hit(position(view().partner!.columnBox(0).center, left: true));
+    final range = view().painter.selection!;
+    expect(range.start, (index: 1, column: 0));
+    expect(range.end, (index: 2, column: 0));
+    expect(view().partner!.selection, same(range));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('删除与撤销').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除本页'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除第 3 页？'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(390, 800);
+    await settleReader(tester, reader);
+    expect(view().partner, isNull);
+    expect(view().painter.page.index, 2);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('右键保存整页，更多操作在窄窗预报长图尺寸并阻止过大范围', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(930, 665);
+    addTearDown(tester.view.reset);
+    late Directory folder;
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      folder = await Directory.systemTemp.createTemp('moye-page-menu-');
+      addTearDown(() => folder.delete(recursive: true));
+      reader = Reader(await startNativeEngine());
+      fonts = await BookFonts.load();
+      await reader.openDraft(
+        const Manuscript(title: '四時', text: '春。\n夏。\n秋。\n冬。\n夜。\n雨。'),
+      );
+      await reader.configure(const LayoutOptions(columns: 1));
+      await reader.goTo(1);
+      await reader.chooseOutput(folder);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    await chooseFormat(tester, BookFormat.html);
+    expect(find.text('生成 HTML'), findsOneWidget);
+    final page = reader.visiblePage;
+    final paper = find.byType(BookViewport);
+    await scrollWheel(tester, -90);
+    final transform = tester.widget<BookViewport>(paper).transform;
+    final zoomed = transform.value.clone();
+    Future<void> tap(Finder finder) async {
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(paper, buttons: 2);
+    await tester.pumpAndSettle();
+    await tap(find.text('保存当前页 PNG…'));
+    expect(find.text('1 页 → 1 张 PNG · 1100 × 1556 像素'), findsOneWidget);
+    await tester.tap(find.text('保存 PNG'));
+    await settleReader(tester, reader);
+    expect(reader.messageKind, MessageKind.saved);
+    expect(transform.value, zoomed);
+    if (Platform.isMacOS) {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      Uint8List? pasted;
+      messenger.setMockMethodCallHandler(macDocuments, (call) async {
+        expectSync(call.method, 'copyPageImage');
+        pasted = call.arguments as Uint8List;
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(macDocuments, null));
+      await tester.tap(paper, buttons: 2);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('复制当前页图片'));
+      await settleReader(tester, reader);
+      expect(reader.message, contains('已复制当前页图片'));
+      await tester.runAsync(() async {
+        final file = (await folder.list().single) as File;
+        expect(pasted, await file.readAsBytes());
+      });
+    }
+    tester.view.physicalSize = const Size(320, 680);
+    await tester.pumpAndSettle();
+    await tap(find.byTooltip('更多操作'));
+    await tap(find.text('选页合成长图…'));
+    final field = find.byType(TextFormField);
+    await tester.enterText(field, '1-6');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请缩小范围'), findsOneWidget);
+    final save = find.widgetWithText(FilledButton, '保存 PNG');
+    expect(tester.widget<FilledButton>(save).onPressed, isNull);
+    await tester.enterText(field, '3,1-2，3');
+    await tester.pumpAndSettle();
+    expect(find.text('3 页 → 1 张 PNG · 1100 × 4668 像素'), findsOneWidget);
+    expect(tester.widget<FilledButton>(save).onPressed, isNotNull);
+    await tap(find.text('取消'));
+    await tester.runAsync(() async => expect(await folder.list().length, 1));
+    expect(reader.visiblePage, same(page));
+    expect(reader.format, BookFormat.html);
+    expect(reader.remaining, 1);
+    tester.view.physicalSize = const Size(1120, 800);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('放大预览'));
+    await settleReader(tester, reader);
+    final right = tester.getRect(paper).centerRight - const Offset(65, 0);
+    expect(tester.widget<BookViewport>(paper).onLeft, isTrue);
+    await tester.tapAt(right, buttons: 2);
+    await tester.pumpAndSettle();
+    expect(reader.page!.index, 0);
+    await tap(find.text('保存当前页 PNG…'));
+    expect(find.text('1 页 → 1 张 PNG · 1100 × 1556 像素'), findsOneWidget);
+    await tester.tap(find.text('保存 PNG'));
+    await settleReader(tester, reader);
+    await tester.runAsync(() async {
+      final files = await folder.list().toList();
+      expect(files, hasLength(2));
+      expect(files.any((f) => f.path.endsWith('正文第 1 页.png')), isTrue);
+    });
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = call.arguments['text'];
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    final left = tester.getRect(paper).centerLeft + const Offset(65, 0);
+    await tester.tapAt(left, buttons: 2);
+    await tester.pumpAndSettle();
+    await tap(find.text('复制本页排印文字'));
+    expect(reader.page!.index, 1);
+    expect(copied, page!.sourceText);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('排版提示只在预览展开，不覆盖已生成、失败和重试状态', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(930, 665);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    late File broken;
+    await tester.runAsync(() async {
+      final folder = await Directory.systemTemp.createTemp('moye-status-');
+      addTearDown(() => folder.delete(recursive: true));
+      final good = await File.fromUri(folder.uri.resolve('山行.txt'))
+          .writeAsString('# 山行\n云桥。🌿');
+      broken = await File.fromUri(folder.uri.resolve('秋夜.txt'))
+          .writeAsBytes([0xff, 0xff]);
+      final other = await File.fromUri(folder.uri.resolve('冬日.txt'))
+          .writeAsString('# 冬日\n雪落。');
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.chooseOutput(folder);
+      await reader.openPaths([good.path, other.path, broken.path]);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    final pending = find.text('待生成');
+    final path = reader.queue.first.path!;
+    expect(pending, findsNWidgets(3));
+    expect(textColor(tester, pending.first), muted);
+    expect(find.byTooltip(path), findsOneWidget);
+    expect(textColor(tester, find.text(reader.message!)), noticeColor);
+
+    await tester.tap(find.text('仅生成选中稿'));
+    await settleReader(tester, reader);
+    final saved = find.text('已生成 PDF');
+    expect(textColor(tester, saved), savedColor);
+    expect(textColor(tester, find.text(reader.message!)), savedColor);
+    expect(find.byTooltip(path), findsOneWidget);
+    final hints = reader.selected!.warnings;
+    expect(hints.join(), contains('U+1F33F'));
+    await tester.tap(find.text('提示 ${hints.length} 项'));
+    await tester.pumpAndSettle();
+    final details = tester.widget<SelectableText>(find.byType(SelectableText));
+    for (final hint in hints) {
+      expect(details.data, contains(hint));
+    }
+    await tester.tap(find.text('好'));
+    await tester.pumpAndSettle();
+
+    await tester.runAsync(
+      () => reader.export(fonts, reader.format, Rect.zero, all: true),
+    );
+    await tester.pumpAndSettle();
+    expect(saved, findsNWidgets(2));
+    expect(textColor(tester, saved.first), savedColor);
+    expect(textColor(tester, find.text('失败')), seal);
+    final summary = find.text(reader.message!);
+    expect(textColor(tester, summary, part: '成功 1 份'), savedColor);
+    expect(textColor(tester, summary, part: '失败 1 份'), seal);
+    final error = reader.queue.last.error!;
+    expect(find.byTooltip('${reader.queue.last.path}\n$error'), findsOneWidget);
+    await tester.runAsync(() => broken.writeAsString('# 秋夜\n灯火。'));
+    await tester.tap(find.text('继续生成 1 份'));
+    await settleReader(tester, reader);
+    expect(saved, findsNWidgets(3));
+    expect(textColor(tester, saved.last), savedColor);
+    expect(textColor(tester, find.text(reader.message!)), savedColor);
+    expect(find.text(error), findsNothing);
+    tester.view.physicalSize = const Size(390, 806);
+    await tester.pumpAndSettle();
+    expect(textColor(tester, find.text(reader.message!)), savedColor);
+    expect(textColor(tester, find.text('提示 ${hints.length} 项')), noticeColor);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('桌面投放、整批和单份快捷键、右键定位与窄窗重生共用队列，Delete 不抢编辑框', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1000, 755);
+    addTearDown(tester.view.reset);
+    late _LocationReader reader;
+    late BookFonts fonts;
+    late File first;
+    late Directory folder;
+    await tester.runAsync(() async {
+      folder = await Directory.systemTemp.createTemp('moye-drop-');
+      addTearDown(() => folder.delete(recursive: true));
+      first = await File.fromUri(folder.uri.resolve('甲.txt'))
+          .writeAsString('# 甲\n春');
+      await File.fromUri(folder.uri.resolve('乙.txt')).writeAsString('# 乙\n秋');
+      fonts = await BookFonts.load();
+      reader = _LocationReader(await startNativeEngine());
+      await reader.resetToExample();
+      await reader.chooseOutput(folder);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    Future<void> drag(String method, List<Object> data) async {
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        'desktop_drop',
+        const StandardMethodCodec().encodeMethodCall(MethodCall(method, data)),
+        (_) {},
+      );
+      await tester.pump();
+    }
+
+    Future<void> shortcut(LogicalKeyboardKey key) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(key);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await settleReader(tester, reader);
+    }
+
+    const drop = MethodChannel('desktop_drop');
+    final access = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(drop, (
+      call,
+    ) async {
+      expectSync(call.arguments['apple-bookmark'], [7]);
+      access.add(call.method);
+      return true;
+    });
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        drop,
+        null,
+      ),
+    );
+    await drag('entered', [100.0, 100.0]);
+    expect(find.textContaining('松开以添加'), findsOneWidget);
+    await drag('performOperation_macos', [
+      {'path': first.path},
+      {
+        'path': folder.path,
+        'isDirectory': true,
+        'apple-bookmark': Uint8List.fromList([7]),
+      },
+    ]);
+    await settleReader(tester, reader);
+    const scope = [
+      'startAccessingSecurityScopedResource',
+      'stopAccessingSecurityScopedResource',
+    ];
+    expect(access, scope);
+    expect(find.textContaining('松开以添加'), findsNothing);
+    expect(reader.queue, hasLength(2));
+    expect(reader.selected!.name, '甲.txt');
+    await tester.sendKeyEvent(LogicalKeyboardKey.f1);
+    await tester.pumpAndSettle();
+    expect(find.text('墨叶使用说明'), findsOneWidget);
+    await shortcut(LogicalKeyboardKey.enter);
+    expect(reader.remaining, 2);
+    await tester.tap(find.text('好'));
+    await tester.pumpAndSettle();
+    if (Platform.isMacOS) {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.slash, character: '?');
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await tester.pumpAndSettle();
+      expect(find.text('墨叶使用说明'), findsOneWidget);
+      await tester.tap(find.text('好'));
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.text('新建文稿'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, '甲乙');
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pumpAndSettle();
+    expect(find.text('确认移除'), findsNothing);
+    await shortcut(LogicalKeyboardKey.numpadEnter);
+    expect(reader.remaining, 2);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await shortcut(LogicalKeyboardKey.keyE);
+    final saved = reader.selected!.outputPath!;
+    expect(reader.remaining, 1);
+    expect(find.text('继续生成 1 份'), findsOneWidget);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+    expect(reader.exporting, isTrue);
+    await tester.pump();
+    expect(textColor(tester, find.text(reader.activity!)), progressColor);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+    expect(reader.stopping, isFalse);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.numpadEnter);
+    expect(reader.stopping, isTrue);
+    await settleReader(tester, reader);
+    expect(reader.message, contains('已停止'));
+    expect(textColor(tester, find.text(reader.message!)), muted);
+    expect(reader.remaining, 1);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.numpadEnter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.numpadEnter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    expect(reader.busy, isFalse);
+    expect(reader.selected!.outputPath, saved);
+    await shortcut(LogicalKeyboardKey.enter);
+    expect(reader.remaining, 0);
+    expect(access, [...scope, ...scope]);
+    expect(reader.selected!.outputPath, saved);
+    final row = find.text('甲.txt');
+    await tester.tap(row);
+    await tester.pump(const Duration(milliseconds: 65));
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(reader.opened, (saved, false));
+    await tester.tap(row, buttons: 2);
+    await tester.pumpAndSettle();
+    expect(find.text('打开 PDF'), findsOneWidget);
+    await tester.tap(find.text('定位成品'));
+    await tester.pumpAndSettle();
+    expect(reader.opened, (saved, true));
+    await chooseFormat(tester, BookFormat.epub);
+    expect(reader.remaining, 2);
+    expect(textColor(tester, find.text('待生成').first), muted);
+    await tester.tap(row, buttons: 2);
+    await tester.pumpAndSettle();
+    expect(find.text('打开上次生成的 PDF'), findsOneWidget);
+    await tester.tap(find.text('定位原件'));
+    await tester.pumpAndSettle();
+    expect(reader.opened, (reader.selected!.path!, true));
+    tester.view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('导出'));
+    await tester.pumpAndSettle();
+    expect(find.text('EPUB 固定版'), findsOneWidget);
+    await chooseFormat(tester, BookFormat.pdf);
+    expect(find.text('批量生成 PDF'), findsOneWidget);
+    await chooseFormat(tester, BookFormat.epub);
+    await tester.tap(find.text('批量生成 EPUB'));
+    await settleReader(tester, reader);
+    expect(reader.queue.map((job) => job.generated), [
+      BookFormat.epub,
+      BookFormat.epub,
+    ]);
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认移除'));
+    await settleReader(tester, reader);
+    expect(reader.queue.single.name, '乙.txt');
+    expect(await tester.runAsync(() => File(saved).exists()), isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('翻页不把起始栏当作本页单删，删除后等待重排的中间帧不能沿用选区', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1050, 755);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    late _DelayedPage engine;
+    await tester.runAsync(() async {
+      final folder = await Directory.systemTemp.createTemp('moye-frame-');
+      addTearDown(() => folder.delete(recursive: true));
+      final file = File.fromUri(folder.uri.resolve('校樣.txt'));
+      await file.writeAsString('# 卷首\n校樣一\n校樣二\n# 卷末\n正文');
+      fonts = await BookFonts.load();
+      engine = _DelayedPage(await startNativeEngine());
+      reader = Reader(engine);
+      await reader.openFile(file.path);
+      await reader.view(BookPart.body);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    Future<void> select() async {
+      final page = reader.page!;
+      final box = tester.getRect(find.byType(BookViewport));
+      final x = page.glyphs.firstWhere((g) => g.text == '一').x;
+      await tester.longPressAt(
+        Offset(box.left + box.width * x / page.width, box.center.dy),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('确认删除…'), findsOneWidget);
+    }
+
+    await select();
+    await tester.tap(find.text('下一页'));
+    await settleReader(tester, reader);
+    expect(reader.page!.index, 1);
+    expect(find.text('确认删除…'), findsNothing);
+    expect(find.textContaining('可翻页选末列'), findsOneWidget);
+    await tester.tap(find.text('上一页'));
+    await settleReader(tester, reader);
+    await select();
+    await tester.tap(find.text('确认删除…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认删除'));
+    for (var i = 0; !engine.waiting && i < 100; i++) {
+      await tester.pump();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 5)),
+      );
+    }
+    expect(engine.waiting, isTrue);
+    tester.view.physicalSize = const Size(1000, 755);
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(tester.takeException(), isNull);
+    expect(reader.page, isNull);
+    expect(find.byType(BookViewport), findsNothing);
+    expect(find.text('确认删除…'), findsNothing);
+    engine.resume.complete();
+    await settleReader(tester, reader);
+    expect(reader.page!.sourceText, '卷首\n校樣二');
+    expect(reader.canUndo, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('反向跨页选列、窄窗核对与取消、多段删页、撤销和全恢复', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(930, 665);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(
+        const Manuscript(
+          title: '校樣',
+          text: '甲\n乙\n丙【雙行注】\n丁\n戊\n己\n庚\n辛\n壬\n癸',
+        ),
+      );
+      await reader.configure(const LayoutOptions(columns: 2, smart: false));
+      await reader.goTo(2);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    Future<void> tap(String label) async {
+      await tester.tap(find.text(label));
+      await settleReader(tester, reader);
+    }
+
+    Future<void> menu(String label) async {
+      await tester.tap(find.byTooltip('更多操作'));
+      await tester.pumpAndSettle();
+      await tap(label);
+    }
+
+    final viewport = find.byType(BookViewport);
+    SheetPainter painter() => tester.widget<BookViewport>(viewport).painter;
+    Future<void> column(int c) async {
+      final page = tester.getRect(viewport);
+      final x = painter().columnBox(c).center.dx;
+      await tester.tapAt(
+        Offset(page.left + page.width * x / reader.page!.width, page.center.dy),
+      );
+      await tester.pumpAndSettle(const Duration(milliseconds: 400));
+    }
+
+    await tap('选列删除');
+    await column(0);
+    await tap('上一页');
+    expect(find.text('确认删除…'), findsNothing);
+    tester.view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    await tester.drag(viewport, const Offset(160, 0));
+    await settleReader(tester, reader);
+    expect(reader.page!.index, 0);
+    await column(1);
+    final range = painter().selection!;
+    expect(range.start, (index: 0, column: 1));
+    expect(range.end, (index: 2, column: 0));
+    expect(find.text('复制'), findsNothing);
+    await tap('删除');
+    expect(find.textContaining('包含首尾两列'), findsOneWidget);
+    await tap('取消');
+    expect(reader.canUndo || reader.canRestore, isFalse);
+    expect(painter().selection, same(range));
+    await tap('删除');
+    await tap('确认删除');
+    expect(painter().selection, isNull);
+    expect(reader.page!.sourceText, '甲\n己');
+    expect(reader.draft!.text, '甲\n己\n庚\n辛\n壬\n癸');
+    final afterColumns = reader.page;
+    await menu('删除指定页…');
+    await tester.enterText(find.byType(TextFormField), '3-1');
+    await tap('下一步');
+    expect(find.textContaining('请输入正序'), findsOneWidget);
+    await tester.enterText(find.byType(TextFormField), '1,3,3');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('请输入正序'), findsNothing);
+    await tap('下一步');
+    expect(find.text('删除正文第 1, 3 页？'), findsOneWidget);
+    await tap('取消');
+    expect(reader.page, same(afterColumns));
+    await menu('删除指定页…');
+    await tester.enterText(find.byType(TextFormField), '1,3');
+    await tap('下一步');
+    await tap('确认删除');
+    expect(reader.page!.sourceText, '庚\n辛');
+    await menu('撤销删除');
+    expect(reader.page!.sourceText, '甲\n己');
+    expect(reader.canUndo, isFalse);
+    await menu('恢复全部正文');
+    await tap('取消');
+    expect(reader.canRestore, isTrue);
+    await menu('恢复全部正文');
+    await tap('确认恢复');
+    expect(reader.page!.sourceText, '甲\n乙');
+    expect(reader.canRestore, isFalse);
+    await menu('选列删除');
+    await column(1);
+    await tester.runAsync(
+      () => reader.configure(const LayoutOptions(columns: 4)),
+    );
+    await settleReader(tester, reader);
+    expect(painter().selection, isNull);
+    await menu('选列删除');
+    await column(1);
+    final first = reader.selected!;
+    await tester.runAsync(
+      () => reader.openDraft(const Manuscript(title: '他卷', text: '甲\n乙')),
+    );
+    await settleReader(tester, reader);
+    await tester.runAsync(() => reader.select(first));
+    await settleReader(tester, reader);
+    expect(painter().selection, isNull);
+    expect(find.byTooltip('退出选栏'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('从桌面切换到平板和手机，键盘、手势与底部设置操作同一会话', (tester) async {
+    final view = tester.view;
+    view.devicePixelRatio = 1;
+    view.physicalSize = const Size(1000, 755);
+    addTearDown(view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.resetToExample();
+    });
+    addTearDown(reader.dispose);
+    Future<void> settle() => settleReader(tester, reader);
+
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settle();
+    final cover = find.byWidgetPredicate(
+      (w) =>
+          w is CustomPaint &&
+          w.painter is SheetPainter &&
+          (w.painter! as SheetPainter).page.part == BookPart.cover,
+    );
+    expect(reader.queue, isEmpty);
+    expect(find.text('排版示例'), findsOneWidget);
+    expect(find.text('添加文档'), findsOneWidget);
+    expect(find.textContaining('示例封面不导出'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '生成 PDF'))
+          .onPressed,
+      isNull,
+    );
+    final paper = tester.getRect(cover);
+    expect(paper.top, closeTo(55, 1));
+    expect(paper.center.dx, closeTo(740, 1));
+    expect(paper.height, closeTo(657, 2));
+    expect(tester.getRect(find.byType(DocumentQueue)).left, 24);
+    view.physicalSize = const Size(930, 665);
+    await tester.pumpAndSettle();
+    expect(cover, findsOneWidget);
+    expect(find.text('点击添加文档'), findsOneWidget);
+    await tester.tap(find.text('正文'));
+    await settle();
+    expect(find.text('1 / …'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
+    await settle();
+    expect(reader.page!.index, 1);
+    await tester.tap(find.text('目录'));
+    await settle();
+    tester.semantics.tap(find.semantics.byLabel('冬日訪友'));
+    await settle();
+    expect(reader.currentChapter, reader.book!.outline.length - 1);
+    expect(find.byType(BookViewport), findsOneWidget);
+    await tester.tap(find.text('更多配置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('原有样式'));
+    await settle();
+    expect(reader.options.vermilion, isFalse);
+    await tester.tap(find.text('朱色句读'));
+    await settle();
+    expect(reader.options.vermilion, isTrue);
+    expect(reader.page!.glyphs.any((g) => g.vermilion), isTrue);
+    final viewport = find.byType(BookViewport);
+    final transform = tester.widget<BookViewport>(viewport).transform;
+    double scale() => transform.value.getMaxScaleOnAxis();
+    final point = tester.getCenter(viewport) + const Offset(55, -96);
+    final local = point - tester.getTopLeft(viewport);
+    await scrollWheel(tester, -90, at: point);
+    expect(scale(), inExclusiveRange(1, 4));
+    expect((transform.toScene(local) - local).distance, lessThan(.01));
+    final zoomed = scale();
+    await scrollWheel(tester, 40, at: point);
+    expect(scale(), inExclusiveRange(1, zoomed));
+    await scrollWheel(tester, 500, at: point);
+    expect(scale(), 1);
+    await scrollWheel(
+      tester,
+      -90,
+      at: tester.getCenter(find.byType(DocumentQueue)),
+    );
+    expect(scale(), 1);
+    await tester.tap(find.byTooltip('放大预览'));
+    await settle();
+    expect(find.text('放大细节'), findsNothing);
+    await scrollWheel(tester, -500);
+    expect(scale(), 4);
+    expect(find.text('适合整页'), findsNothing);
+    await scrollWheel(tester, -120);
+    expect(scale(), 4);
+    await scrollWheel(tester, 500);
+    expect(scale(), 1);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+
+    view.physicalSize = const Size(768, 1024);
+    await tester.pumpAndSettle();
+    expect(find.byType(DocumentQueue), findsNothing);
+    expect(find.byType(BookViewport), findsOneWidget);
+    view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('排版设置'), findsOneWidget);
+    final before = reader.page!.index;
+    await tester.drag(find.byType(BookViewport), const Offset(140, 0));
+    await settle();
+    expect(reader.page!.index, before - 1);
+    await tester.tap(find.byIcon(Icons.tune));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byTooltip('减小每页栏数'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('减小每页栏数'));
+    await settle();
+    expect(reader.options.columns, 10);
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(BookViewport));
+    await tester.pumpAndSettle(const Duration(milliseconds: 400));
+    expect(find.byIcon(Icons.tune), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.tune), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('桌面、放大和窄屏查看同页不同样例，返回封面，正文当前页不列样页', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(930, 665);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(
+        const Manuscript(
+          title: '選詩',
+          text: '# 诗稿\n㓆山[1]。㓆。[1]原书。\n㓆【夹注】\n風起山雲動，石間泉水清。日斜林下靜，溪上晚舟明。',
+        ),
+      );
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    Future<void> settleSamples() async {
+      await settleReader(tester, reader);
+      for (var i = 0; i < 100 && reader.samples == null; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 5)),
+        );
+        await tester.pump();
+      }
+      expect(reader.samples, isNotNull, reason: reader.sampleWarning);
+    }
+
+    await settleSamples();
+    final hits = reader.samples!.samples;
+    expect(hits.map((s) => s.index), [0, 0, 0]);
+    for (final hit in hits) {
+      if (hit.kind == SampleKind.gloss) {
+        await tester.tap(find.byTooltip('放大预览'));
+      } else if (hit.kind == SampleKind.poetry) {
+        await tester.tap(find.text('完成'));
+        tester.view.physicalSize = const Size(320, 680);
+      }
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('查看样页').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(hit.kind.label));
+      await settleSamples();
+      expect(reader.part, BookPart.body);
+      expect(find.byTooltip('查看样页'), findsNothing);
+      final painter = tester
+          .widget<BookViewport>(find.byType(BookViewport))
+          .painter;
+      expect(painter.sampleTarget, hit.source);
+      expect(painter.page.glyphs.map((g) => g.source), contains(hit.source));
+      await tester.tap(find.text('返回原页').last);
+      await settleSamples();
+      expect(reader.part, BookPart.cover);
+      expect(reader.sample, isNull);
+      expect(find.text('返回原页'), findsNothing);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('窄屏校本书签跳转同块非零字节，注评不挤占印刷标题和页码', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 680);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(
+        const Manuscript(
+          title: '校本',
+          text: '# 雜記\n山𠀀[4]。[4]別本作川。\n說明：見舊抄本。\n集評：善。\n# 卷二\n末\n## 春\n風',
+        ),
+      );
+      await reader.configure(const LayoutOptions(columns: 1, halfRail: true));
+      await reader.goTo(1);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    expect(reader.book!.outline[1].source, (block: 1, byte: 13));
+    expect(reader.currentBookmark, 0);
+    expect(reader.outline.map((e) => e.title), ['雜記', '卷二', '春']);
+    expect(find.textContaining('3 项目录'), findsOneWidget);
+    await tester.tap(find.byTooltip('校本书签'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('注釋'));
+    await settleReader(tester, reader);
+    expect(reader.page!.index, 2);
+    expect(reader.page!.sourceText, '[4]別本作川。');
+    expect(reader.currentBookmark, 1);
+    expect(reader.currentChapter, 0);
+    expect(reader.message, contains('右起第 1 列'));
+    await tester.runAsync(() async {
+      await reader.configure(reader.options.copyWith(columns: 6));
+      await reader.loadOutline();
+    });
+    await settleReader(tester, reader);
+    expect(reader.currentBookmark, 1);
+    expect(find.bySemanticsLabel('注釋'), findsNothing);
+    expect(reader.visiblePage!.sourceText, isNot(contains('集評')));
+    await tester.tap(find.bySemanticsLabel('卷二'));
+    await tester.pump(const Duration(milliseconds: 400));
+    await settleReader(tester, reader);
+    expect(reader.currentChapter, 1);
+    expect(reader.currentBookmark, 4);
+    expect(reader.page!.sourceText, contains('卷二'));
+    tester.view.physicalSize = const Size(930, 665);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('放大预览'));
+    await settleReader(tester, reader);
+    await tester.tap(find.byTooltip('校本书签').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('集評'));
+    await settleReader(tester, reader);
+    expect(reader.currentBookmark, 3);
+    expect(reader.message, contains('右起第 5 列'));
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(
+      () => reader.configure(reader.options.copyWith(smart: false)),
+    );
+    await settleReader(tester, reader);
+    expect(find.byTooltip('校本书签'), findsNothing);
+    expect(reader.currentChapter, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('总目上框只开分目，下框待排和朱码定位同名卷；删至 22 项再撤销刷新热区', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 740);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late Engine engine;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      engine = await startNativeEngine();
+      reader = Reader(engine);
+      await reader.openDraft(
+        Manuscript(
+          title: '溪上',
+          text: [
+            for (var i = 1; i <= 21; i++) ...[
+              if (i == 1 || i == 12) '# 同卷',
+              '## 第$i篇',
+              i == 1 ? '微雨[1]。\n[1]舊作晴。' : '溪水清。',
+            ],
+          ].join('\n'),
+        ),
+      );
+      await reader.loadOutline();
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    Future<void> tap(Finder link) async {
+      await tester.tap(link);
+      await tester.pump(const Duration(milliseconds: 400));
+      await settleReader(tester, reader);
+    }
+
+    final session = reader.book!.session;
+    final target = reader.outline[12];
+    expect(reader.book!.outline[13], target);
+    expect(reader.visiblePage!.pendingLinks.single.target, target.source);
+    Finder area(String message) => find.byWidgetPredicate(
+      (w) => w is Tooltip && w.message == message,
+      description: message,
+    );
+    final upper = area('同卷 · 进入分目，目录第 4 页');
+    final pending = area('同卷 · 待排，点按定位正文');
+    expect(
+      tester.getRect(upper).bottom,
+      closeTo(tester.getRect(pending).top, .01),
+    );
+    await tap(upper);
+    expect(reader.part, BookPart.contents);
+    expect(reader.visiblePage!.index, 3);
+    expect(reader.visiblePage!.sourceText, contains('第21篇'));
+    expect(await tester.runAsync(() => engine.progress(session)), (
+      ready: 1,
+      total: null,
+    ));
+    await tap(find.bySemanticsLabel('目录第 1 页').first);
+    await tap(pending);
+    expect(reader.currentChapter, 12);
+    expect(reader.page!.index, 3);
+    await tap(find.bySemanticsLabel('目录第 4 页'));
+    expect(reader.visiblePage!.index, 3);
+    await tap(find.bySemanticsLabel('目录第 1 页').first);
+    expect(pending, findsNothing);
+    await tap(area('同卷 · 正文第 4 页'));
+    expect(reader.currentChapter, 12);
+    expect(reader.currentBookmark, 13);
+    await tester.runAsync(() async {
+      final last = reader.outline.last;
+      await reader.jump(last);
+      final title = reader.page!.glyphs.firstWhere(
+        (g) => g.source == last.source,
+      );
+      await reader.remove(title.column);
+      await reader.loadOutline();
+    });
+    await settleReader(tester, reader);
+    expect(reader.outline, hasLength(22));
+    expect(upper, findsNothing);
+    expect(find.bySemanticsLabel('第1篇'), findsOneWidget);
+    await tester.runAsync(() async {
+      await reader.view(BookPart.body);
+      await reader.undo();
+      await reader.loadOutline();
+    });
+    await settleReader(tester, reader);
+    expect(reader.book!.session, session);
+    expect(reader.outline, hasLength(23));
+    expect(upper, findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('竖排目录按层级右起，独立翻页并从窄屏同名标题跳回对应正文', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1000, 755);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(
+        const Manuscript(
+          title: '題集',
+          text: '# 卷首\n序\n## 同題\n首稿\n### 附錄\n內文\n# 卷二\n題後\n## 同題\n次稿\n# 卷末\n結語',
+        ),
+      );
+      await reader.configure(const LayoutOptions(columns: 5));
+    });
+    addTearDown(reader.dispose);
+    Future<void> settle() => settleReader(tester, reader);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    final body = reader.page;
+    final progress = reader.progress;
+    await tester.tap(find.text('目录'));
+    await settle();
+    final first = reader.outlinePreview!.page;
+    final sheet = tester.widget<CustomPaint>(
+      find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is SheetPainter,
+      ),
+    );
+    expect((sheet.painter! as SheetPainter).page, same(first));
+    Glyph glyph(String text) => first.glyphs.firstWhere((g) => g.text == text);
+    expect(glyph('目').x, greaterThan(glyph('首').x));
+    expect(glyph('首').x, greaterThan(glyph('同').x));
+    expect(glyph('首').y, lessThan(glyph('同').y));
+    expect(glyph('同').y, lessThan(glyph('附').y));
+    expect(find.bySemanticsLabel('同題'), findsOneWidget);
+    expect(find.text('选列删除'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.pageDown);
+    await settle();
+    expect(reader.outlinePreview!.page.index, 1);
+    expect(find.text('2 / 2'), findsOneWidget);
+    await tester.tap(find.byTooltip('跳转目录页码'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), '1');
+    await tester.tap(find.text('跳转'));
+    await settle();
+    expect(reader.outlinePreview!.page.index, 0);
+    tester.view.physicalSize = const Size(360, 740);
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(PageGestures), const Offset(-120, 0));
+    await settle();
+    final last = reader.outlinePreview!.page;
+    expect(last.index, 1);
+    expect(reader.page, same(body));
+    expect(reader.progress, progress);
+    expect(reader.currentChapter, 0);
+    expect(find.bySemanticsLabel('同題'), findsOneWidget);
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('同題')).hint,
+      contains('待排'),
+    );
+    expect(
+      last.pendingLinks.map((l) => l.target),
+      contains(reader.outline[4].source),
+    );
+    final paper = tester.getRect(find.byType(PageGestures));
+    final title = last.glyphs.firstWhere((g) => g.text == '同');
+    await tester.tapAt(
+      paper.topLeft +
+          Offset(
+            paper.width * title.x / last.width,
+            paper.height * (title.y + title.fontSize / 2) / last.height,
+          ),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await settle();
+    expect(find.byType(BookViewport), findsOneWidget);
+    expect(reader.currentChapter, 4);
+    expect(reader.page!.sourceText, contains('次稿'));
+    final target = reader.page!.index;
+    await tester.tap(find.text('目录'));
+    await settle();
+    expect(reader.visiblePage!.index, last.index);
+    expect(
+      tester.getSemantics(find.bySemanticsLabel('同題')).hint,
+      '正文第 ${target + 1} 页',
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('导入后无示例封面，按列确认删除，生成所选格式，撤销并清空', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1050, 755);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    late File file;
+    const source = '# 序\n山色如畫。\n# 卷二\n此欄待刪【舊注】。\n江上月明。';
+    await tester.runAsync(() async {
+      final folder = await Directory.systemTemp.createTemp('moye-workbench-');
+      addTearDown(() => folder.delete(recursive: true));
+      file = File.fromUri(folder.uri.resolve('古文選讀.txt'));
+      await file.writeAsString(source);
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.resetToExample();
+      await reader.chooseOutput(folder);
+    });
+    addTearDown(reader.dispose);
+    Future<void> settle() => settleReader(tester, reader);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await tester.runAsync(() => reader.openFile(file.path));
+    await settle();
+    expect(find.text('封面'), findsOneWidget);
+    expect(reader.visiblePage!.cover!.slip.title, '古文選讀');
+    expect(find.text('版面预览'), findsOneWidget);
+    expect(find.text('古文選讀.txt'), findsOneWidget);
+    await tester.tap(find.text('目录'));
+    await settle();
+    await tester.tap(find.text('更多配置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('完整版心'));
+    await settle();
+    final first = reader.outlinePreview!.page;
+    await tester.tap(find.text('半边版心'));
+    await settle();
+    expect(
+      reader.outlinePreview!.page.glyphs.first.x,
+      lessThan(first.glyphs.first.x),
+    );
+    await tester.tap(find.bySemanticsLabel('卷二'));
+    await tester.pump(const Duration(milliseconds: 400));
+    await settle();
+    expect(reader.currentChapter, 1);
+    expect(reader.page!.index, 1);
+    await tester.tap(find.text('选列删除'));
+    await tester.pumpAndSettle();
+    final page = reader.page!;
+    final glyph = page.glyphs.firstWhere((g) => g.text == '此');
+    final paper = tester.getRect(find.byType(BookViewport));
+    await tester.tapAt(
+      paper.topLeft +
+          Offset(paper.width * glyph.x / page.width, paper.height * .7),
+    );
+    await tester.pumpAndSettle(const Duration(milliseconds: 400));
+    expect(find.textContaining('右起第 ${glyph.column + 1} 列'), findsOneWidget);
+    await tester.tap(find.text('确认删除…'));
+    await tester.pumpAndSettle();
+    expect(reader.page, same(page));
+    await tester.tap(find.text('确认删除'));
+    await settle();
+    expect(reader.canUndo, isTrue);
+    expect(reader.page!.sourceText, isNot(contains('此欄待刪')));
+    await tester.tap(find.text('目录'));
+    await settle();
+    await chooseFormat(tester, BookFormat.epub);
+    await tester.tap(find.text('生成 EPUB'));
+    await settle();
+    expect(find.textContaining('已保存 古文選讀'), findsOneWidget);
+    expect(reader.progress.total, 2);
+    final original = reader.selected!;
+    await tester.runAsync(() async {
+      final output = await file.parent
+          .list()
+          .where((f) => f.path.endsWith('.epub'))
+          .single;
+      expect(original.outputPath, output.path);
+      await reader.openFile(output.path);
+      expect(reader.failed, isFalse, reason: reader.message);
+      expect(reader.page!.sourceText, '序\n山色如畫。');
+      await reader.goTo(1);
+      expect(reader.page!.sourceText, '卷二\n江上月明。');
+      expect(await file.readAsString(), source);
+    });
+    await settle();
+    tester.view.physicalSize = const Size(390, 806);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('转换队列'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('古文選讀.txt'));
+    await settle();
+    expect(reader.selected, same(original));
+    expect(reader.page!.index, 1);
+    expect(reader.canUndo, isTrue);
+    tester.view.physicalSize = const Size(1050, 755);
+    await tester.pumpAndSettle();
+    expect(reader.part, BookPart.contents);
+    await tester.tap(find.text('正文'));
+    await settle();
+    await tester.tap(find.text('删页'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('撤销删除'));
+    await settle();
+    expect(reader.page!.sourceText, page.sourceText);
+    expect(original.outputPath, isNull);
+    await tester.tap(find.text('清空'));
+    await tester.pumpAndSettle();
+    expect(reader.queue, hasLength(2));
+    await tester.tap(find.text('确认清空'));
+    await settle();
+    expect(reader.queue, isEmpty);
+    expect(find.text('封面'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('导入稿展示警告，长按删栏须确认，更多菜单可以删页或撤销', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      final folder = await Directory.systemTemp.createTemp('moye-ui-');
+      addTearDown(() => folder.delete(recursive: true));
+      final file = File.fromUri(folder.uri.resolve('校閱.txt'));
+      await file.writeAsString('甲𠀀【舊注】乙。🌿🌿\n丙丁。');
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.resetToExample();
+      await reader.configure(const LayoutOptions(traditional: false));
+      await reader.openFile(file.path);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    expect(find.textContaining('未识别到章节'), findsOneWidget);
+    await tester.tap(find.text('正文'));
+    await settleReader(tester, reader);
+    final warnings = reader.book!.warnings;
+    await tester.tap(find.text('提示 2 项'));
+    await tester.pumpAndSettle();
+    final details = tester
+        .widget<SelectableText>(find.byType(SelectableText))
+        .data!;
+    expect(details, contains('U+1F33F'));
+    expect(details, contains('本页有 1 种'));
+    await tester.tap(find.text('好'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('目录'));
+    await settleReader(tester, reader);
+    expect(reader.book!.outline, isEmpty);
+    expect(reader.outlinePreview!.page.sourceText, contains('校閱'));
+    await tester.tap(
+      find.byWidgetPredicate(
+        (widget) => widget is Tooltip && widget.message == '校閱',
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 400));
+    await settleReader(tester, reader);
+    expect(find.byType(BookViewport), findsOneWidget);
+    final page = reader.page!;
+    final first = page.glyphs.first;
+    final paper = tester.getRect(
+      find.byWidgetPredicate(
+        (w) => w is CustomPaint && w.painter is SheetPainter,
+      ),
+    );
+    await tester.longPressAt(
+      paper.topLeft +
+          Offset(
+            paper.width * first.x / page.width,
+            paper.height * (first.y + first.fontSize / 2) / page.height,
+          ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('全屏阅读'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('退出选栏'), findsOneWidget);
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(reader.page, same(page));
+    expect(reader.canUndo, isFalse);
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认删除'));
+    await settleReader(tester, reader);
+    expect(reader.page!.sourceText, '丙丁。');
+    expect(reader.draft, isNull);
+    expect(reader.book!.warnings, warnings);
+    await tester.tap(find.byType(BookViewport));
+    await tester.pumpAndSettle(const Duration(milliseconds: 400));
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    expect(find.text('编辑文稿'), findsNothing);
+    await tester.tap(find.text('删除本页'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除第 1 页？'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('撤销删除'));
+    await settleReader(tester, reader);
+    expect(reader.page!.sourceText, page.sourceText);
+    expect(reader.book!.warnings, warnings);
+    expect(reader.canUndo, isFalse);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+}

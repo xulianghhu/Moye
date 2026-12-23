@@ -1,0 +1,3 @@
+// Dart resolves these entry points through DynamicLibrary.process().
+OTHER_LDFLAGS = $(inherited) "$(BUILT_PRODUCTS_DIR)/libmoye_bridge.a" -framework CoreGraphics -framework CoreFoundation -liconv -Wl,-u,_moye_abi_version -Wl,-u,_moye_request -Wl,-u,_moye_free -Wl,-export_dynamic
+STRIP_STYLE = non-global

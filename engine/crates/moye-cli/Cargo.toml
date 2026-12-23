@@ -1,0 +1,18 @@
+[package]
+name = "moye-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+moye-edition.workspace = true
+moye-export.workspace = true
+moye-import.workspace = true
+moye-layout.workspace = true
+moye-model.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+lopdf.workspace = true
+tempfile = "3"

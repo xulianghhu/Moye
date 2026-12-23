@@ -1,0 +1,30 @@
+<header>
+  <div class="title"><span class="seal">墨叶</span><h1 id="title"></h1></div>
+  <button id="contents" aria-controls="toc" aria-haspopup="dialog" title="打开目录">
+    <svg viewBox="0 0 24 24"><path d="M4 5h2m4 0h10M4 12h2m4 0h10M4 19h2m4 0h10"/></svg>目录
+  </button>
+  <div class="tools">
+    <button id="spread" title="双页对开" aria-label="双页对开">
+      <svg viewBox="0 0 24 24"><path d="M2 4h20v16H2zM12 4v16"/></svg>
+    </button>
+    <button id="smaller" title="缩小（−）" aria-label="缩小">−</button>
+    <button id="scale" title="适合窗口（0）" aria-label="适合窗口">100%</button>
+    <button id="larger" title="放大（+）" aria-label="放大">+</button>
+    <button id="full" title="全屏（F）" aria-label="全屏">
+      <svg viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></svg>
+    </button>
+  </div>
+</header>
+<main id="stage" aria-label="书页"><div id="book"></div></main>
+<footer>
+  <button id="next" title="下一页（←）" aria-label="下一页">
+    <svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg><span>下一页</span>
+  </button>
+  <input id="seek" type="range" dir="rtl" min="1" value="1" aria-label="跳至页码">
+  <output id="folio" for="seek"></output>
+  <button id="previous" title="上一页（→）" aria-label="上一页">
+    <span>上一页</span><svg viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></svg>
+  </button>
+</footer>
+<p id="notice" role="alert" hidden></p>
+<noscript>请在允许 JavaScript 的浏览器中打开这本离线翻页书。</noscript>

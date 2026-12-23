@@ -1,107 +1,180 @@
 # 墨叶 Moye
 
-墨叶是一款适用于 macOS 和 Windows 的古籍排版工具。拖入电子书或文稿，即可在本机预览、调整并批量生成从右向左阅读的竖排书。
+墨叶是一款本地古籍竖排工具。它把文稿或电子书排成从右向左阅读的书页，支持诗词分行、双行夹注和目录跳转。你可以先预览、校改正文、编辑封面题签，再批量成书，无需上传文稿。
 
-默认生成可检索的 PDF，也可导出保留原版式的 EPUB 3 图片书。导出前可整页预览、编辑封面题签，或按页、按列删除正文。
+**正式版 1.5.2 下载**　[Mac（Apple Silicon）](https://github.com/xulianghhu/Moye/releases/download/v1.5.2/Moye-1.5.2-Mac.zip) · [Windows x64](https://github.com/xulianghhu/Moye/releases/download/v1.5.2/Moye-1.5.2-Windows-x64.zip) · [全部版本](https://github.com/xulianghhu/Moye/releases)
 
-## [墨叶 1.5.2](https://github.com/xulianghhu/Moye/releases/tag/v1.5.2) · 构建 18 · 免费下载
+**当前源码为 1.6.0（构建 19）开发版，尚未正式发布。** 正式版可生成 PDF 和图片版 EPUB 3；文字版 EPUB、HTML 翻页书及两种 PNG 输出见下方开发版说明。
 
-[查看更新日志](CHANGELOG.md) · [所有正式版本](https://github.com/xulianghhu/Moye/releases)
+[安装](#下载与安装) · [快速使用](#快速使用) · [技术栈](#技术栈与目录) · [开发与测试](#开发与测试) · [打包与发布](#打包与发布) · [反馈与贡献](#反馈与贡献) · [更新日志](CHANGELOG.md)
 
-| 完整安装包 | 系统要求 | 大小（字节） |
-| --- | --- | ---: |
-| [Mac 版](https://github.com/xulianghhu/Moye/releases/download/v1.5.2/Moye-1.5.2-Mac.zip) | Apple Silicon（M 系列），macOS 13 或更高版本；不支持 Intel Mac | 128,759,723 |
-| [Windows 便携版](https://github.com/xulianghhu/Moye/releases/download/v1.5.2/Moye-1.5.2-Windows-x64.zip) | Windows 10 1809 或更高版本、Windows 11，x64 | 175,650,782 |
+## 下载与安装
 
-只需下载对应平台的一个 ZIP，无需安装字体或运行环境。GitHub 自动生成的 `Source code` 是源码，不是应用。旧版 [1.5.1](https://github.com/xulianghhu/Moye/releases/tag/v1.5.1)、[1.5](https://github.com/xulianghhu/Moye/releases/tag/v1.5) 和 [1.4（Mac）](https://github.com/xulianghhu/Moye/releases/tag/v1.4) 仍可下载。
+下载对应平台的完整 ZIP，不要选 GitHub 自动生成的 `Source code`。升级前请保存成品并退出旧版。
 
-## Mac 操作演示 · 构建 17
-
-以《古文選讀》为例，演示如何换封面、修改书名、隐藏或恢复署名，从目录跳转到《兰亭集序》，再选列删除、切换字体和放大查看朱色句读。
-
-![墨叶 Mac 构建 17：编辑题签、从目录跳转、选列删除与放大预览](docs/images/moye-mac-build17-demo.gif)
-
-[单独查看动图](docs/images/moye-mac-build17-demo.gif) · [旧版 1.4 演示](docs/images/moye-mac-1.4.gif)。动图录制于构建 17，未展示构建 18 新增的 EPUB 导出；新版将「玄金」移到了配色列表首位。
-
-## 使用方法 · v1.5.2
-
-### 导入与排版
-
-- **导入文档**：拖入 EPUB、TXT、DOCX、带可提取文字层的 PDF 或无 DRM 的 MOBI、AZW、AZW3，也可直接添加文件夹。
-- **智能竖排**：按篇章、诗联和词阕从右向左竖排，可按需开启简转繁。
-- **字体与句读**：内置十款正文字体，默认全字齊楷。可分别开启朱色句读和半边版心。朱色句读下，夹注隐藏标点和外括号，保留书名旁的波浪线，PDF 文字层仍保留原标点。
-- **目录与注释**：自动生成可点击的目录和书签，夹注排成双行小字，点击配对的注号可在正文与注释间往返。
-- **前置页处理**：可选「移除版权页」，仅跳过明确识别的独立版权页。识别出的 EPUB 书内链接目录不再重复排入正文，不受此开关影响。
-
-Kindle 导入支持 256 MiB 以内的 MOBI7 和 KF8 文字书，混合版只取 KF8。不解密，不支持 KFX、Print Replica、词典或纯图片书。旧书可能缺少多级目录，请在预览中核对。
-
-### 封面与题签
-
-开启「自动封面」后，选中队列中的书，即可直接修改自动识别的标题和作者。未识别到作者时留空。**清空标题会恢复自动书名，清空作者则隐藏署名**；点击作者旁的回转箭头才恢复自动署名。题签逐书保存，不改正文、版心、目录、文件名或书籍元数据。
-
-配色对整批文档生效。依次可选玄金、松墨（默认）、靛青、紫檀、青瓷、宣朱、朱砂和自定义。选「自定义」后，直接点六种纯色之一或自由取色，题签使用白底、深色边框与文字。
-
-### 预览与删改
-
-主窗口和放大预览都按窗口大小居中显示整页。点「放大细节」查看局部，点「适合整页」返回。正文和目录分别记页，点目录题名或页码可跳转。长书先排开篇，翻页时再续排。「…」表示总页数未定，「待排」表示对应的正文页码未定。导出时完整排印，无需先翻到底。
-
-- **选列删除**：在「正文」或「诗词」预览中点「选列删除」，依次点首尾两列。可反向或跨页选择，点同一列两次只选该列。核对高亮后确认，选中栏内的双行夹注一并删除。
-- **整页删除**：点「删页」移除当前页，或输入 `1,3,5-8` 等页码范围。以删除前的正文预览页码为准，不计封面和墨叶生成的目录。
-
-删除按原文内容定位，后文自动接排，换样式不会恢复已删文字。可在「删页」中撤销上次删除或恢复全部。题签和删改只在本次队列中保留，不改原件。已排好的墨叶 PDF 只能调整封面；要删改正文请导入原始文档。
-
-### 批量导出
-
-在「保存到」旁选择格式，再点「生成 PDF」或「生成 EPUB」。切换格式会将队列重置为待生成，保留本次编辑和已保存的文件。重名自动编号，不覆盖原件。
-
-| 格式 | 适用场景 | 阅读限制 |
+| 正式版 1.5.2（构建 18） | 系统要求 | 安装方式 |
 | --- | --- | --- |
-| PDF（默认） | 搜索、复制正文或打印 | 竖排文字的选取顺序取决于阅读器 |
-| EPUB 3 固定版 | 在电子书阅读器保留与 PDF 相同的封面、目录、竖排、夹注和分页 | 每页为 1100 × 1556 像素的 PNG，正文不可重排、搜索、复制或作为文字书重新导入 |
+| Mac | Apple Silicon，macOS 13 及以上 | 解压，将「墨叶.app」拖入「应用程序」。采用临时签名，未经 Apple 公证。 |
+| Windows | x64，Windows 10 1809 及以上或 Windows 11 | 选择「全部解压」，保留整个 `Moye` 文件夹，运行 `Moye.exe`。启动器未签名，尚未在 Windows 实机验证。 |
 
-EPUB 指定从右向左翻页，包含分级导航和可点击的目录、版心与配对注号。请使用支持固定版的阅读器；部分阅读器可能忽略翻页方向或链接。转换期间需留出临时 PDF 和成品的磁盘空间，超大书请分册导出。
+无需另装字体或开发工具。解压前，在下载目录运行 `shasum -a 256 Moye-1.5.2-Mac.zip`（Mac）或 `Get-FileHash .\Moye-1.5.2-Windows-x64.zip -Algorithm SHA256`（PowerShell），与 [1.5.2 发布页](https://github.com/xulianghhu/Moye/releases/tag/v1.5.2)的校验值对照。若不符或系统报告文件有害，请勿运行。
 
-## 安装与首次打开
+## 工作台演示
 
-**Mac**：双击 ZIP 解压，将「墨叶.app」拖到「应用程序」文件夹，再双击打开。本版使用临时签名（ad hoc），未经 Apple 公证。若 macOS 提示无法验证开发者，请先确认下载来源并核对下方校验值。仅在确认可信后，前往「系统设置」→「隐私与安全性」，在「安全性」中找到刚被阻止的「墨叶」，点「仍要打开」并按提示确认。
+下图录自 **Mac 1.6.0（构建 19）开发版**，上方下载的是正式版 1.5.2。拖入《江南小記》TXT，预览玄金和松墨两款封面。打开目录，点击《秋夜》跳转到正文，在同一页对照全字齊楷和一點明體。最后切换到双页对开，在浏览器中体验导出后的离线 HTML 仿真翻页。
 
-**Windows**：右键 ZIP →「全部解压」，进入 `Moye` 文件夹双击 `Moye.exe`，不要单独移动 EXE。启动器未签名；已在 Mac 上验证 Qt 界面和导出逻辑并检查 Windows 包，尚未在 Windows 实机启动。
+![墨叶 Mac 1.6.0 开发版：拖入《江南小記》TXT，切换玄金和松墨封面，从目录点《秋夜》跳到正文，对照全字齊楷和一點明體，双页对开并在浏览器中翻阅离线 HTML](docs/images/moye-mac-1.6.gif)
 
-无需关闭系统安全功能。若文件校验不符，或系统报告文件已损坏、含有恶意软件或会损害电脑，请勿继续打开。[Apple 关于安全打开 Mac 应用的说明](https://support.apple.com/zh-cn/102445)
+[观看旧版 Mac 构建 17 演示](docs/images/moye-mac-1.5.gif)
 
-## 核对下载文件
+## 快速使用
 
-在下载文件夹中核对 ZIP 的 SHA-256（不是解压后的应用）。Mac 用「终端」，Windows 用 PowerShell：
+在 **1.5.2** 中，拖入文稿，在「保存到」旁选择 PDF 或 EPUB，检查预览后生成。详见[正式版使用说明](https://github.com/xulianghhu/Moye/blob/7b211989f1cbde9ef0136975bc1e5784dc5d82c4/README.md)。
+
+以下操作适用于 **1.6.0 开发版**：
+
+1. **添加文稿**。初次使用可点「更多操作 → 用示例新建」，试排[《江南小記》](resources/samples/江南小記.txt)。空队列里的示例只供预览。
+2. **排版与校读**。从八款正文字体中选择字面，在「更多配置」里调整句读、版心和配色。点目录跳正文，点「样页」检查注释、夹注和诗词，滚轮可放大到 4 倍。
+3. **校改与生成**。可改题签、跨页选栏或按正文页码删页。选择保存位置后生成选中稿或整批文稿。校改不改原件，**清空队列或退出前请先导出**。
+
+可导入 TXT、Word（DOCX）、文字 EPUB、可提取文字的 PDF，以及无保护的 MOBI7 / KF8 文字书（`.mobi`、`.azw`、`.azw3`）。不做 OCR，不读取加密、受 DRM 保护或限制复制的文件。Word 和 TXT 仅供导入。
+
+### 五种输出
+
+| 输出 | 入口与用途 |
+| --- | --- |
+| PDF（默认） | 「输出格式」：可检索文字、书签和内部跳转，适合打印。 |
+| 定版 EPUB 3 | 「输出格式」：普通稿保留 SVG 文字，可重新导入正文；保版书为图版。 |
+| HTML 仿真翻页书 | 「输出格式」：单文件离线阅读，用允许 JavaScript 的现代浏览器打开，不作为原稿导入。 |
+| 当前页 PNG | 右键书页或「更多操作」：保存完整封面、目录或正文页，1100 × 1556 像素。macOS 也可复制图片。 |
+| 选页长图 | 同一菜单输入正文页码，如 `1,3-4`，去重后最多 5 页，按页码升序合成一张 PNG。 |
+
+重新打开核验通过的墨叶整书 PDF 可**保版换签**，不重排正文。保版原页预览、原页图片及图版 EPUB / HTML 需要原页渲染器。详见[工作台指南](app/README.md#快速开始)和[格式与版本兼容](docs/development.md#格式与版本兼容)。
+
+## 技术栈与目录
+
+预览和整书导出共用 Rust 排版结果。长书按需取页，调整版式后按原文位置定位，Flutter 不自行分页。
+
+| 位置 | 职责 |
+| --- | --- |
+| [engine/crates](engine/crates/) | Rust 工作区：文稿导入、文档模型、竖排分页、整书写出和旧书保版。[moye-cli](engine/crates/moye-cli/) 直接调用引擎，批处理无需 Flutter。 |
+| [moye-bridge](engine/crates/moye-bridge/) · [Dart 绑定](app/lib/src/engine.dart) | Rust 提供 [C ABI 1](docs/api.md)，Dart 在后台 isolate 通过 FFI 传递 UTF-8 JSON 请求和整页结果。 |
+| [app/lib](app/lib/) · [原生构建工具](app/tool/) | Flutter / Dart 管理队列、预览、校改和书页图片。各端原生工程负责装载引擎、文件授权和平台集成；iOS 静态链接，其他端使用动态库。 |
+| [resources](resources/) · [tools](tools/) | 离线字库、许可、图标、样稿及[重制工具](docs/development.md#维护字体与图标)。日常构建使用现成资源。 |
+| [tests](tests/) · [benchmarks](benchmarks/) | Python 独立验证 ABI、字形与成书，测量长书分页和导出。 |
+
+深入阅读：[架构](docs/architecture.md) · [接口协议](docs/api.md) · [竖排规则](docs/typography.md) · [回归与长书验收](docs/testing.md)
+
+## 开发与测试
+
+以下命令针对含 `app/`、`engine/` 和 `resources/` 的 **1.6.0 源码**。`develop/v2` 是本地集成分支，当前远端 `main` 仍是 1.5.2。每段命令均从仓库根目录开始，示例使用 macOS / Linux shell。
+
+安装 Rust stable（最低 1.85，含 Cargo 和 rustfmt）、Flutter 3.50 及以上（Dart 3.14）和[目标平台工具链](app/README.md#准备与运行)。首次获取依赖需要联网。先运行 `flutter doctor -v` 检查环境。
+
+### 运行工作台
+
+以装有完整 Xcode 的 macOS 为例。准备脚本生成字形索引，并将字库、图标和许可复制到 `app/assets/book/`。构建时由原生工程编译 Rust 桥。
 
 ```sh
-shasum -a 256 Moye-1.5.2-Mac.zip
+cargo fetch --manifest-path engine/Cargo.toml --locked
+cd app
+dart tool/prepare.dart
+flutter pub get --enforce-lockfile
+flutter devices
+flutter run -d macos
 ```
 
-```powershell
-Get-FileHash .\Moye-1.5.2-Windows-x64.zip -Algorithm SHA256
-```
+其他平台把 `macos` 换为对应的设备 ID。Windows、Linux、Android 如需渲染保版原页，请在准备资源和构建前配置 `MOYE_PDFIUM_DIR`，并按[原页渲染指南](app/README.md#旧书原页渲染)备齐动态库和许可。
 
-预期 SHA-256：
+### 独立命令行
 
-```text
-d693c2895d0d2ce5ff7e4bc34d4ca9d9ea6171cbd25c56f95adb1ef0880fe73a  Moye-1.5.2-Mac.zip
-5bedfcf54955f622fa51af2eae2888865d9d87db8cfaa2e65ca4efeeb20af70e  Moye-1.5.2-Windows-x64.zip
-```
-
-使用方法见 Mac 应用菜单「墨叶」→「使用说明」，或在 Windows 版中按 F1。
-
-## 从源码构建
-
-正式版源码见 [v1.5.2 标签](https://github.com/xulianghhu/Moye/tree/v1.5.2)。本地构建生成 `墨叶-1.5.2-Mac.zip` 或 `墨叶-1.5.2-Windows-x64.zip`。上方校验值仅适用于 GitHub 发布的安装包。
-
-两个平台都会构建独立的 KindleReader，随包提供其源码、构建脚本与许可，详见 [KindleReader 说明](Tools/Kindle/NOTICE.txt)。
-
-在 Apple Silicon Mac 上安装 Apple Command Line Tools，进入本仓库根目录运行：
+只需 Rust 和仓库字库。下面用同一份样稿生成 PDF 和 HTML；改用 `--epub` 可生成定版 EPUB。输出目录须已存在，重名自动编号。
 
 ```sh
-./build.sh
+cargo build --manifest-path engine/Cargo.toml --release --locked -p moye-cli
+mkdir -p out
+engine/target/release/moye-cli --export --vermilion --half-rail out resources/samples/江南小記.txt
+engine/target/release/moye-cli --export --html out resources/samples/江南小記.txt
 ```
 
-Mac 应用和 ZIP 输出至 `build/`。详见 [Mac 构建与测试说明](README.txt)、[使用说明](Resources/使用说明.txt)。
+CLI 不读取工作台偏好。另备字库时，`MOYE_FONTS_DIR` 直接指向含 `InkLeaf.ttf` 的目录。完整参数、退出码和便携部署见[开发指南](docs/development.md#桌面命令行)。
 
-Windows 版可使用 Python 3.13、pip 和 ziglang 0.14.1 在 Windows、macOS 或 Linux 上构建。运行 `python Windows/build.py`，便携 ZIP 输出至 `dist/`。详见 [Windows 构建与测试说明](Windows/README.txt)、[使用说明](Windows/使用说明.txt)和[第三方许可](Windows/第三方许可.txt)。两端共用[字体与许可](Resources/字体来源.txt)。
+### 运行测试
+
+先完成工作台资源和依赖准备。Flutter 测试及 Python 3.9+ 基础回归都需要当前源码编译的 release 桥。
+
+```sh
+(cd engine && cargo fmt --all -- --check && cargo test --workspace --locked)
+cargo build --manifest-path engine/Cargo.toml --release --locked -p moye-bridge
+python3 -m unittest discover -s tests -v
+cd app
+dart format --output=none --set-exit-if-changed lib test tool
+flutter analyze --no-pub
+flutter test --no-pub
+```
+
+## 打包与发布
+
+### GitHub Actions 试用包
+
+向 `main` 新建或更新 PR 时，[Build Moye](.github/workflows/build-app.yml) 会检出 PR 的实际头提交，分别构建 macOS、Windows x64、Linux x64、Android 和 iOS；单端失败不会取消其余端。工作流进入默认分支后也可在 Actions 手动选择分支运行。构建使用 Flutter 3.50.4 和原生工程的 Rust 桥，归档前检查桥、字体、索引和许可。
+
+在 **Actions → Build Moye → 对应提交 → Artifacts** 下载成功平台的附件（保留 14 天），解开外层 ZIP 后将成品和 `.sha256` 放入项目根 `dist/`，不要覆盖旧包。进入该目录后用 `shasum -a 256 -c 文件名.sha256` 校验，Windows 可用 `Get-FileHash -Algorithm SHA256 文件名` 对照。macOS 为本地签名、未公证，Windows 无发布签名，Android APK 使用调试密钥，iOS 仅为未签名的 `.app`，不可直接安装。未附带可选 PDFium，构建通过不代表实机验收或正式发布。
+
+**Release 构建不是正式发布。** 仓库没有一键发版脚本。先核对 [Flutter 版本与构建号](app/pubspec.yaml)（当前 `1.6.0+19`）、[Rust 工作区版本](engine/Cargo.toml)（`1.6.0`）、锁文件及[更新日志](CHANGELOG.md)。在干净的检出中用 `git status --short` 和 `git rev-parse HEAD` 确认并记录构建提交，再运行测试、构建和验收。
+
+### 构建目标平台
+
+完成资源准备后，从根目录执行 `cd app`，在对应宿主上选择一条命令。以下是工程入口，不代表五端均已通过实机验证。
+
+| 目标 | 命令 | 工具链与分发边界 |
+| --- | --- | --- |
+| macOS | `flutter build macos --release` | 完整 Xcode、Swift Package Manager、与 `ARCHS` 匹配的 Rust 目标。产物为 `moye.app`。 |
+| Windows | `flutter build windows --release` | Visual Studio 桌面 C++、CMake、Rust MSVC。保留含 `moye.exe`、DLL 和 `data/` 的整个 Release 目录。 |
+| Linux | `flutter build linux --release` | Clang、CMake、Ninja、GTK 3 开发包、Rust GNU。分发完整 `bundle/`，不能只复制 `moye`。 |
+| Android | `flutter build apk --release` | JDK 17、SDK、NDK、`cargo-ndk` 及三个 Rust 目标。[当前配置](app/android/app/build.gradle.kts)仍用调试密钥，正式分发前必须配置发布签名。 |
+| iOS | `flutter build ios --release --no-codesign` | macOS、完整 Xcode、`aarch64-apple-ios`。此命令不签名；分发需配置开发团队、证书和描述文件，再归档导出。 |
+
+### 归档与校验
+
+Flutter 默认写入 `app/build/`，不会自动归档到 `dist/`。**最终分发包统一放到仓库根目录 `dist/`**，不提交到 Git。先检查架构、原生桥、资源和许可。直接分发 Mac 版前应完成 Developer ID 签名、公证并附加公证票据；Windows 版应核对代码签名。
+
+以下示例从根目录归档当前提交构建的 [macOS 应用](app/macos/Runner/Configs/AppInfo.xcconfig)。从成品读取版本，在 `dist/` 下创建独立目录；同名目录已存在时停止，不覆盖旧包。签名校验通过不代表已公证。
+
+```sh
+(
+  set -eu
+  bundle=app/build/macos/Build/Products/Release/moye.app
+  plist="$bundle/Contents/Info.plist"
+  version=$(plutil -extract CFBundleShortVersionString raw "$plist")
+  build=$(plutil -extract CFBundleVersion raw "$plist")
+  exe=$(plutil -extract CFBundleExecutable raw "$plist")
+  archs=$(lipo -archs "$bundle/Contents/MacOS/$exe")
+  revision=$(git rev-parse --short HEAD)
+  name="Moye-$version-$build-macOS-$(echo "$archs" | tr ' ' '-')-$revision"
+  codesign --verify --deep --strict "$bundle"
+  mkdir -p dist
+  mkdir "dist/$name"
+  ditto -c -k --sequesterRsrc --keepParent "$bundle" "dist/$name/$name.zip"
+  cd "dist/$name"
+  shasum -a 256 "$name.zip" > SHA256SUMS
+  shasum -a 256 -c SHA256SUMS
+)
+```
+
+### 发布到 GitHub Releases
+
+1. **复核候选包**。解压最终归档，在目标系统实测安装、启动、导入和导出，核对版本、架构、SHA-256 和构建提交。
+2. **确认后再打标签**。获得发布确认后，在已验收的确切提交上创建 `v主版本.次版本.修订号` 标签并推送该标签，不要让 GitHub 从默认分支自动选取提交，也不要移动已有标签。
+3. **先建草稿**。在 [GitHub Releases](https://github.com/xulianghhu/Moye/releases) 选择已推送的标签，上传各平台归档与校验和。也可先将 `tag`、`archive`、`checksums` 分别设为已核实的标签名和文件路径，再运行 `gh release create "$tag" "$archive" "$checksums" --verify-tag --draft`。
+4. **核对后发布**。按更新日志填写变更、系统要求、签名状态和已知限制，确认附件齐全。试用版标为预发布，正式版发布后再更新首页下载链接。
+
+## 反馈与贡献
+
+请在 [Issues](https://github.com/xulianghhu/Moye/issues) 提供版本与构建号、系统和架构、输入格式、复现步骤及预期与实际结果。排版问题可附能复现的最短脱敏文本或截图，不要上传私人书稿。
+
+参与开发前请阅读[协作约定](AGENTS.md)，先确认目标分支与改动范围。提交变更时说明验证方式、受影响的平台和未实测项，并为行为变化补充回归用例。
+
+## 许可
+
+仓库目前未声明统一的项目源码许可证。字体和第三方组件各有授权，不能据此推断整个项目采用同一许可。分发时请核对并保留[字体来源](resources/licenses/字体来源.txt)、[各字库许可](resources/licenses/)和[引擎第三方声明](engine/licenses/THIRD-PARTY.txt)；另附 PDFium 时还需随包提供对应的完整许可。

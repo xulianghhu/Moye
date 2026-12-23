@@ -1,0 +1,21 @@
+[package]
+name = "moye-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+moye-layout.workspace = true
+moye-model.workspace = true
+moye-import.workspace = true
+moye-export.workspace = true
+moye-edition.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

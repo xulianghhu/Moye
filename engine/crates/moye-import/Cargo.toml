@@ -1,0 +1,25 @@
+[package]
+name = "moye-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+moye-model.workspace = true
+serde.workspace = true
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lopdf.workspace = true
+pdf-base14-metrics = "0.0.2"
+percent-encoding = "2"
+quick-xml = { version = "0.41", features = ["escape-html"] }
+regex-lite = "0.1"
+roxmltree = "0.21"
+thiserror = "2"
+unicode-normalization = "0.1"
+zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+moye-layout.workspace = true
+tempfile = "3"

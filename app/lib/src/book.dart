@@ -1,0 +1,718 @@
+import 'dart:convert';
+import 'dart:isolate';
+import 'dart:typed_data';
+import 'dart:ui' show Rect;
+
+import 'typeface.dart';
+
+export 'typeface.dart';
+
+typedef Json = Map<String, Object?>;
+typedef Source = ({int block, int byte});
+typedef SourceSpan = ({Source start, Source end});
+typedef BodyColumn = ({int index, int column});
+typedef PageRange = ({int start, int end});
+typedef Chapter = ({
+  int block,
+  int byte,
+  int level,
+  String title,
+  bool bookmarkOnly,
+});
+typedef Progress = ({int ready, int? total});
+typedef RetainedLocation = ({int index, Source source, Progress progress});
+typedef BookMetadata = ({String title, String author, List<String> warnings});
+typedef Configuration = ({
+  Progress progress,
+  List<Chapter>? outline,
+  BookMetadata? metadata,
+});
+typedef PageResult = ({BookPage? page, Progress progress});
+typedef SamplePages = ({
+  List<SamplePage> samples,
+  int checkedPages,
+  Progress progress,
+});
+typedef ExportResult = ({
+  String path,
+  int pages,
+  int bodyPages,
+  List<String> warnings,
+});
+
+extension SourceOrder on Source {
+  bool before(Source other) =>
+      block < other.block || block == other.block && byte < other.byte;
+}
+
+extension ChapterPosition on Chapter {
+  Source get source => (block: block, byte: byte);
+}
+
+enum BookPart {
+  cover('封面'),
+  contents('目录'),
+  body('正文');
+
+  const BookPart(this.label);
+  final String label;
+}
+
+enum SampleKind {
+  notes('注释样页'),
+  gloss('夹注样页'),
+  poetry('诗词样页');
+
+  const SampleKind(this.label);
+  final String label;
+}
+
+class SamplePage {
+  SamplePage.fromJson(Json json)
+    : kind = switch (json['kind']) {
+        'notes' => SampleKind.notes,
+        'gloss' => SampleKind.gloss,
+        'poetry' => SampleKind.poetry,
+        _ => throw const FormatException('无法识别的正文样页类别。'),
+      },
+      index = json['index'] as int,
+      source = _source(json['source'] as Json);
+
+  final SampleKind kind;
+  final int index;
+  final Source source;
+}
+
+enum CoverScheme {
+  gold('玄金', 0x222529, 0xe7c285),
+  pine('松墨', 0x13413c, 0xf6f1dc),
+  indigo('靛青', 0x2a446b, 0xf7edd3),
+  sandalwood('紫檀', 0x6c3141, 0xf8e3c5),
+  celadon('青瓷', 0xa9cfc2, 0x14403c),
+  paper('宣朱', 0xf6eddb, 0xb93424),
+  cinnabar('朱砂', 0xc33e2c, 0xfcedca);
+
+  const CoverScheme(this.label, this.swatch, this.slipColor);
+  final String label;
+  final int swatch;
+  final int slipColor;
+}
+
+typedef BookStyle = ({bool cover, CoverScheme scheme, int? rgb, BodyFace face});
+const BookStyle defaultStyle = (
+  cover: true,
+  scheme: CoverScheme.gold,
+  rgb: null,
+  face: BodyFace.kai,
+);
+
+extension BookStyleSettings on BookStyle {
+  BookStyle withCover(bool enabled) =>
+      (cover: enabled, scheme: scheme, rgb: rgb, face: face);
+  BookStyle withColor(CoverScheme next, {int? custom}) =>
+      (cover: cover, scheme: next, rgb: custom, face: face);
+  BookStyle withFace(BodyFace next) =>
+      (cover: cover, scheme: scheme, rgb: rgb, face: next);
+
+  Json toJson() => {
+    'cover': cover,
+    'scheme': scheme.name,
+    'rgb': rgb,
+    'face': face.name,
+  };
+}
+
+class BookOptions {
+  const BookOptions({this.style = defaultStyle, this.title, this.author});
+
+  final BookStyle style;
+  final String? title;
+  final String? author;
+
+  BookOptions withStyle(BookStyle next) =>
+      BookOptions(style: next, title: title, author: author);
+
+  Json toJson() => {...style.toJson(), 'title': title, 'author': author};
+}
+
+typedef Slip = ({String title, String author});
+typedef BookLink = ({Rect rect, BookPart part, int index});
+typedef EditionBookmark = ({int level, String title, int index});
+typedef OriginalPage = ({int index, Uint8List png});
+typedef NoteLink = ({
+  Rect rect,
+  SourceSpan source,
+  Source target,
+  bool definition,
+});
+
+Rect _rect(Json json) => Rect.fromLTWH(
+  (json['x'] as num).toDouble(),
+  (json['y'] as num).toDouble(),
+  (json['width'] as num).toDouble(),
+  (json['height'] as num).toDouble(),
+);
+
+Slip _slip(Json json) =>
+    (title: json['title'] as String, author: json['author'] as String);
+
+Source _source(Json json) =>
+    (block: json['block'] as int, byte: json['byte'] as int);
+
+class PendingLink {
+  PendingLink.fromJson(Json json)
+    : rect = _rect(json),
+      target = _source(json['target'] as Json);
+
+  final Rect rect;
+  final Source target;
+}
+
+class Cover {
+  Cover.fromJson(Json json)
+    : slip = _slip(json),
+      rect = _rect(json),
+      stroke = (json['stroke_width'] as num).toDouble(),
+      rgb = json['rgb'] as int,
+      paper = json['paper'] as int,
+      ink = json['ink'] as int;
+
+  final Slip slip;
+  final Rect rect;
+  final double stroke;
+  final int rgb;
+  final int paper;
+  final int ink;
+}
+
+class Stamp {
+  Stamp.fromJson(Json json)
+    : rect = _rect(json),
+      stroke = (json['stroke_width'] as num).toDouble(),
+      glyphs = [
+        for (final g in (json['glyphs'] as List).cast<Json>())
+          Glyph.fromJson(g),
+      ];
+
+  final Rect rect;
+  final double stroke;
+  final List<Glyph> glyphs;
+}
+
+NoteLink _note(Json json) {
+  final source = json['source'] as Json;
+  final block = source['block'] as int;
+  return (
+    rect: _rect(json),
+    source: (
+      start: (block: block, byte: source['start'] as int),
+      end: (block: block, byte: source['end'] as int),
+    ),
+    target: _source(json['target'] as Json),
+    definition: json['definition'] as bool,
+  );
+}
+
+enum BookFormat {
+  pdf('PDF', 'application/pdf'),
+  epub('EPUB', 'application/epub+zip'),
+  html('HTML', 'text/html');
+
+  const BookFormat(this.label, this.mimeType);
+  final String label;
+  final String mimeType;
+
+  String? unavailableReason(Edition? edition) => switch (this) {
+    epub when edition?.canExportEpub == false => Edition.noEpub,
+    html when edition?.canRender == false => Edition.noHtml,
+    _ => null,
+  };
+}
+
+enum ExportStage {
+  preparing('准备版面'),
+  cover('写封面'),
+  contents('写目录'),
+  body('写正文'),
+  fonts('嵌入字体'),
+  copy('复制原书'),
+  rebind('调整封面'),
+  verify('复核成书'),
+  finishing('收尾'),
+  publishing('保存成品');
+
+  const ExportStage(this.label);
+  final String label;
+}
+
+sealed class ExportUpdate {
+  const ExportUpdate();
+}
+
+final class ExportProgress extends ExportUpdate {
+  const ExportProgress(this.stage, this.pages, this.totalPages, this.stopping);
+
+  final ExportStage stage;
+  final int pages;
+  final int? totalPages;
+  final bool stopping;
+}
+
+final class ExportDone extends ExportUpdate {
+  const ExportDone(this.output);
+
+  final ExportResult output;
+}
+
+class MoyeError implements Exception {
+  const MoyeError(this.code, this.message);
+  final String code;
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+class ColumnRange {
+  ColumnRange(BodyColumn a, BodyColumn b)
+    : start = _before(a, b) ? a : b,
+      end = _before(a, b) ? b : a;
+
+  final BodyColumn start;
+  final BodyColumn end;
+
+  static bool _before(BodyColumn a, BodyColumn b) =>
+      a.index < b.index || a.index == b.index && a.column < b.column;
+
+  bool contains(BodyColumn point) =>
+      !_before(point, start) && !_before(end, point);
+
+  String get label {
+    String position(BodyColumn p) => '第 ${p.index + 1} 页右起第 ${p.column + 1} 列';
+    if (start == end) return position(start);
+    return '${position(start)} 至 ${position(end)}';
+  }
+}
+
+class PageRanges {
+  PageRanges._(this.ranges);
+  final List<PageRange> ranges;
+
+  // Normalize without expanding large intervals into individual page numbers.
+  factory PageRanges.parse(String input, {int? total}) {
+    const invalid = FormatException('请输入正序页码或范围，例如 1,3,5-8');
+    final pattern = RegExp(r'^([0-9]+)(?:\s*-\s*([0-9]+))?$');
+    final parsed = <PageRange>[];
+    for (final field in input.split(RegExp('[,，]'))) {
+      final match = pattern.firstMatch(field.trim());
+      if (match == null) throw invalid;
+      final a = int.tryParse(match[1]!);
+      final b = int.tryParse(match[2] ?? match[1]!);
+      if (a == null || b == null || a <= 0 || b < a) throw invalid;
+      if (b > 1000000) throw const FormatException('正文页码不能超过 1000000');
+      if (total != null && b > total) {
+        throw FormatException('正文共 $total 页，页码超出范围');
+      }
+      parsed.add((start: a - 1, end: b - 1));
+    }
+    parsed.sort((a, b) => a.start.compareTo(b.start));
+    final merged = <PageRange>[];
+    for (final span in parsed) {
+      if (merged.isEmpty || span.start > merged.last.end + 1) {
+        merged.add(span);
+      } else if (span.end > merged.last.end) {
+        merged.last = (start: merged.last.start, end: span.end);
+      }
+    }
+    return PageRanges._(List.unmodifiable(merged));
+  }
+
+  int get count => ranges.fold(0, (n, r) => n + r.end - r.start + 1);
+  String get label => ranges
+      .map(
+        (r) =>
+            r.start == r.end ? '${r.start + 1}' : '${r.start + 1}-${r.end + 1}',
+      )
+      .join(', ');
+}
+
+class LayoutOptions {
+  const LayoutOptions({
+    this.columns = 11,
+    this.fontSize = 29.5,
+    this.vermilion = true,
+    this.halfRail = true,
+    this.smart = true,
+    this.traditional = true,
+    this.omitCopyright = true,
+  });
+
+  final int columns;
+  final double fontSize;
+  final bool vermilion;
+  final bool halfRail;
+  final bool smart;
+  final bool traditional;
+  final bool omitCopyright;
+
+  LayoutOptions copyWith({
+    int? columns,
+    double? fontSize,
+    bool? vermilion,
+    bool? halfRail,
+    bool? smart,
+    bool? traditional,
+    bool? omitCopyright,
+  }) => LayoutOptions(
+    columns: columns ?? this.columns,
+    fontSize: fontSize ?? this.fontSize,
+    vermilion: vermilion ?? this.vermilion,
+    halfRail: halfRail ?? this.halfRail,
+    smart: smart ?? this.smart,
+    traditional: traditional ?? this.traditional,
+    omitCopyright: omitCopyright ?? this.omitCopyright,
+  );
+
+  Json toJson() => {
+    'columns': columns,
+    'font_size': fontSize,
+    'punctuation': vermilion ? 'vermilion' : 'original',
+    'half_rail': halfRail,
+    'smart': smart,
+    'traditional': traditional,
+    'omit_copyright': omitCopyright,
+  };
+}
+
+class Manuscript {
+  const Manuscript({required this.title, this.author = '', required this.text})
+    : _markers = null;
+  Manuscript._edited(this.title, this.author, this.text, this._markers);
+
+  final String title;
+  final String author;
+  final String text;
+  final List<({int prefix, int level})>? _markers;
+
+  Iterable<({int start, int end, int bodyStart, int level, String body})>
+  get _lines sync* {
+    final heading = RegExp(r'^(#{1,6})[ \t]+(\S.*)$');
+    var block = 0;
+    for (final row in RegExp(r'([^\r\n]+)(?:\r\n?|\n)?').allMatches(text)) {
+      final line = row[1]!;
+      if (line.trim().isEmpty) continue;
+      // A cut can expose a literal "# " inside a paragraph. Only reclassify
+      // headings when the user submits new text, not between Rust edits.
+      final marker = _markers?[block++];
+      final match = marker == null ? heading.firstMatch(line) : null;
+      final body = marker == null
+          ? (match?[2] ?? line)
+          : line.substring(marker.prefix);
+      yield (
+        start: row.start,
+        end: row.end,
+        bodyStart: row.start + line.length - body.length,
+        level: marker?.level ?? match?[1]?.length ?? 0,
+        body: body,
+      );
+    }
+  }
+
+  // Imported documents and automatic block classification belong to Rust.
+  Json toJson() => {
+    'title': title,
+    'author': author,
+    'blocks': [
+      for (final line in _lines)
+        {
+          'text': line.body,
+          if (line.level > 0) ...{'kind': 'heading', 'level': line.level},
+        },
+    ],
+  };
+
+  Future<Manuscript> without(List<SourceSpan> spans) =>
+      Isolate.run(() => _without(spans));
+
+  Manuscript _without(List<SourceSpan> spans) {
+    final kept = StringBuffer();
+    final markers = <({int prefix, int level})>[];
+    var from = 0;
+    var i = 0;
+    for (final (block, line) in _lines.indexed) {
+      final marker = (prefix: line.bodyStart - line.start, level: line.level);
+      if (i >= spans.length || spans[i].start.block > block) {
+        markers.add(marker);
+        continue;
+      }
+      final bytes = utf8.encode(line.body);
+      final remaining = <int>[];
+      var cursor = 0;
+      while (i < spans.length && spans[i].start.block <= block) {
+        final (:start, :end) = spans[i];
+        if (start.block == block && cursor < start.byte) {
+          remaining.addAll(bytes.getRange(cursor, start.byte));
+        }
+        if (end.block > block) {
+          cursor = bytes.length;
+          break;
+        }
+        cursor = end.byte;
+        i++;
+      }
+      remaining.addAll(bytes.skip(cursor));
+      final body = utf8.decode(remaining);
+      // Keep untouched blank lines, heading whitespace and line endings verbatim.
+      if (body.trim().isEmpty) {
+        kept.write(text.substring(from, line.start));
+        from = line.end;
+      } else {
+        markers.add(marker);
+        kept.write(text.substring(from, line.bodyStart));
+        kept.write(body);
+        from = line.bodyStart + line.body.length;
+      }
+    }
+    kept.write(text.substring(from));
+    final edited = kept.toString();
+    if (edited.trim().isEmpty) throw const MoyeError('empty', '不能删除全部正文。');
+    return Manuscript._edited(title, author, edited, markers);
+  }
+}
+
+class Edition {
+  static const renderScale = 2;
+  static const noPreview = '本机不能预览原页或生成 HTML 翻页书，仍可调整封面并另存 PDF。';
+  static const noEpub = '本书无法生成图版 EPUB，请选择 PDF。';
+  static const noHtml = '本机无法渲染原页，本书不能生成 HTML 翻页书，请选择 PDF。';
+
+  Edition.fromJson(Json json)
+    : hadCover = json['had_cover'] as bool,
+      canRender = json['can_render'] == true,
+      canExportEpub = json['can_export_epub'] == true,
+      contentsPages = json['contents_pages'] as int,
+      bodyPages = json['body_pages'] as int,
+      automaticSlip = _slip(json['automatic_slip'] as Json),
+      outline = [
+        for (final entry in (json['outline'] as List).cast<Json>())
+          (
+            level: entry['level'] as int,
+            title: entry['title'] as String,
+            index: entry['index'] as int,
+          ),
+      ];
+
+  final bool hadCover;
+  final bool canRender;
+  final bool canExportEpub;
+  final int contentsPages;
+  final int bodyPages;
+  final Slip automaticSlip;
+  final List<EditionBookmark> outline;
+}
+
+class OpenBook {
+  OpenBook({
+    required this.session,
+    required this.title,
+    required this.author,
+    required this.outline,
+    required this.warnings,
+    required this.progress,
+    required this.canUndo,
+    required this.canRestore,
+    this.edition,
+  });
+
+  final int session;
+  final String title;
+  final String author;
+  final List<Chapter> outline;
+  final List<String> warnings;
+  final Progress progress;
+  final bool canUndo;
+  final bool canRestore;
+  final Edition? edition;
+
+  late final List<Chapter> printedOutline = outline.any((e) => e.bookmarkOnly)
+      ? outline.where((e) => !e.bookmarkOnly).toList(growable: false)
+      : outline;
+
+  OpenBook reconfigured(Configuration result, {Progress? progress}) => OpenBook(
+    session: session,
+    title: result.metadata?.title ?? title,
+    author: result.metadata?.author ?? author,
+    outline: result.outline ?? outline,
+    warnings: result.metadata?.warnings ?? warnings,
+    progress: progress ?? result.progress,
+    canUndo: canUndo,
+    canRestore: canRestore,
+  );
+}
+
+class BookPage {
+  BookPage.fromJson(
+    Json json,
+    Json result, {
+    BodyFace face = BodyFace.kai,
+    bool edition = false,
+  }) : original = edition ? _original(json, result) : null,
+       face = edition || result['part'] == BookPart.cover.name
+           ? BodyFace.kai
+           : face,
+       part = BookPart.values.byName(result['part'] as String),
+       index = json['index'] as int,
+       width = (json['width'] as num).toDouble(),
+       height = (json['height'] as num).toDouble(),
+       verso = result['verso'] as bool,
+       automaticSlip = _slip(result['automatic_slip'] as Json),
+       cover = result['cover'] == null
+           ? null
+           : Cover.fromJson(result['cover'] as Json),
+       glyphs = [
+         for (final glyph in json['glyphs'] as List)
+           Glyph.fromJson(glyph as Json),
+       ],
+       decorations = [
+         for (final g in (result['decorations'] as List).cast<Json>())
+           Glyph.fromJson(g),
+       ],
+       stamps = [
+         for (final s in (result['stamps'] as List? ?? const []).cast<Json>())
+           Stamp.fromJson(s),
+       ],
+       links = [
+         for (final l in (result['links'] as List).cast<Json>())
+           (
+             rect: _rect(l),
+             part: BookPart.values.byName(l['part'] as String),
+             index: l['index'] as int,
+           ),
+       ],
+       pendingLinks = [
+         for (final l
+             in (result['pending_links'] as List? ?? const []).cast<Json>())
+           PendingLink.fromJson(l),
+       ],
+       notePairs = edition ? 0 : result['note_pairs'] as int,
+       noteLinks = [
+         if (!edition)
+           for (final l in (result['note_links'] as List).cast<Json>())
+             _note(l),
+       ];
+
+  // An edition's new slip is vector art. Its other leaves have only geometry
+  // and page links, never layout glyphs or source positions.
+  static OriginalPage? _original(Json page, Json result) {
+    if (result['part'] == BookPart.cover.name) {
+      if (result['cover'] == null || result['original_index'] != null) {
+        throw const FormatException('未收到新题签的封面坐标。');
+      }
+      return null;
+    }
+    if (result
+        case {
+          'original_index': final int index,
+          'bitmap': {
+            'width': final int width,
+            'height': final int height,
+            'png_base64': final String png,
+          },
+        }
+        when index >= 0 && png.isNotEmpty) {
+      final bytes = base64Decode(png);
+      final data = ByteData.sublistView(bytes);
+      if (width != (page['width'] as num) * Edition.renderScale ||
+          height != (page['height'] as num) * Edition.renderScale ||
+          bytes.length < 24 ||
+          data.getUint32(0) != 0x89504e47 ||
+          data.getUint32(4) != 0x0d0a1a0a ||
+          data.getUint32(12) != 0x49484452 ||
+          data.getUint32(16) != width ||
+          data.getUint32(20) != height) {
+        throw const FormatException('旧书原页图像损坏或与页面尺寸不符。');
+      }
+      return (index: index, png: bytes);
+    }
+    throw const FormatException('未收到旧书原页图像，请检查排版库版本。');
+  }
+
+  final BookPart part;
+  final OriginalPage? original;
+  final BodyFace face;
+  final int index;
+  final double width;
+  final double height;
+  final bool verso;
+  final Slip automaticSlip;
+  final Cover? cover;
+  final List<Glyph> glyphs;
+  final List<Glyph> decorations;
+  final List<Stamp> stamps;
+  final List<BookLink> links;
+  final List<PendingLink> pendingLinks;
+  final int notePairs;
+  final List<NoteLink> noteLinks;
+
+  bool get isContentsOverview =>
+      original == null &&
+      part == BookPart.contents &&
+      index == 0 &&
+      links.any((l) => l.part == BookPart.contents && l.index > 0);
+
+  Iterable<Glyph> get printedGlyphs =>
+      glyphs.followedBy(decorations).followedBy(stamps.expand((s) => s.glyphs));
+
+  String get sourceText {
+    final text = StringBuffer();
+    int? previous;
+    for (final glyph in glyphs) {
+      if (previous != null && previous != glyph.source.block) text.writeln();
+      text.write(glyph.text);
+      previous = glyph.source.block;
+    }
+    return text.toString();
+  }
+}
+
+class Glyph {
+  Glyph.fromJson(Json json)
+    : text = json['text'] as String,
+      source = (
+        block: (json['source'] as Json)['block'] as int,
+        byte: (json['source'] as Json)['start'] as int,
+      ),
+      endByte = (json['source'] as Json)['end'] as int,
+      column = json['column'] as int,
+      x = (json['x'] as num).toDouble(),
+      y = (json['y'] as num).toDouble(),
+      advance = (json['advance'] as num).toDouble(),
+      fontSize = (json['font_size'] as num).toDouble(),
+      kind = json['kind'] as String,
+      upright = json['upright'] as bool? ?? false,
+      wood =
+          json['wood'] as bool? ??
+          (throw const FormatException('排版库缺少字形 wood 字段，请更新排版库。')),
+      vermilion = json['vermilion'] as bool,
+      hidden = json['hidden'] as bool,
+      wave = json['wave'] as bool {
+    if (json['lane'] is! String) {
+      throw const FormatException('字形行位格式无效。');
+    }
+  }
+
+  final String text;
+  final Source source;
+  final int endByte;
+  final int column;
+  final double x;
+  final double y;
+  final double advance;
+  final double fontSize;
+  final String kind;
+  final bool upright;
+  final bool wood;
+  final bool vermilion;
+  final bool hidden;
+  final bool wave;
+}

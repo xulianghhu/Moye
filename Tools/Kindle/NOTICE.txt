@@ -1,9 +1,0 @@
-KindleReader — 独立的本地文字导入组件，LGPL-3.0-or-later。
-libmobi 0.12 © Bartek Fabiszewski 及贡献者，LGPL 第 3 版或更新版本。
-https://github.com/bfabiszewski/libmobi/tree/v0.12
-libmobi-0.12.zip 内含编译用的未修改源文件及 COPYING，未包含或启用加解密模块。
-其中 miniz.c 1.15 © Rich Geldreich，公有领域声明见该文件末尾。
-本目录随附完整组件源码及 GPL、LGPL 条款。允许修改、重新链接、替换本组件及为调试修改而逆向工程。无担保。
-构建：在本目录执行 python3 build_reader.py KindleReader（Apple Silicon，Apple clang），
-或使用装有 ziglang 0.14.1 的 Python 执行 python build_reader.py KindleReader.exe（Windows x64）。
-只替换相应独立程序；修改本地 Mac 应用后需重新签名。

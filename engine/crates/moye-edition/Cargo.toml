@@ -1,0 +1,27 @@
+[package]
+name = "moye-edition"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+moye-model.workspace = true
+moye-import.workspace = true
+moye-export.workspace = true
+base64 = "0.22"
+lopdf.workspace = true
+png = "0.18"
+serde.workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGPDFDocument", "CGPDFPage", "CGImage", "CGGeometry"] }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+pdfium-render = { version = "0.9.8", default-features = false, features = ["pdfium_8125", "thread_safe"] }
+
+[dev-dependencies]
+roxmltree = "0.21"
+tempfile = "3"
+zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
