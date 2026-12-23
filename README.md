@@ -2,26 +2,26 @@
 
 墨叶是一款本地古籍竖排工具。它把文稿或电子书排成从右向左阅读的书页，支持诗词分行、双行夹注和目录跳转。你可以先预览、校改正文、编辑封面题签，再批量成书，无需上传文稿。
 
-**正式版 1.5.2 下载**　[Mac（Apple Silicon）](https://github.com/xulianghhu/Moye/releases/download/v1.5.2/Moye-1.5.2-Mac.zip) · [Windows x64](https://github.com/xulianghhu/Moye/releases/download/v1.5.2/Moye-1.5.2-Windows-x64.zip) · [全部版本](https://github.com/xulianghhu/Moye/releases)
+**[下载最新正式版](https://github.com/xulianghhu/Moye/releases/latest)** · [全部版本](https://github.com/xulianghhu/Moye/releases)
 
-**当前源码为 1.6.0（构建 19）开发版，尚未正式发布。** 正式版可生成 PDF 和图片版 EPUB 3；文字版 EPUB、HTML 翻页书及两种 PNG 输出见下方开发版说明。
+**当前源码为 1.6.0（构建 19）开发版，尚未正式发布。** 1.5.2 可生成 PDF 和图片版 EPUB 3；文字版 EPUB、HTML 翻页书及两种 PNG 输出见下方开发版说明。[Actions 试用包](#github-actions-试用包)不是正式版。
 
 [安装](#下载与安装) · [快速使用](#快速使用) · [技术栈](#技术栈与目录) · [开发与测试](#开发与测试) · [打包与发布](#打包与发布) · [反馈与贡献](#反馈与贡献) · [更新日志](CHANGELOG.md)
 
 ## 下载与安装
 
-下载对应平台的完整 ZIP，不要选 GitHub 自动生成的 `Source code`。升级前请保存成品并退出旧版。
+在[最新正式版发布页](https://github.com/xulianghhu/Moye/releases/latest)的 **Assets** 中选择对应平台的安装包，不要选 GitHub 自动生成的 `Source code`。升级前请保存成品并退出旧版。支持的平台、系统要求和安装方式以所选版本的发布说明为准。
 
 | 正式版 1.5.2（构建 18） | 系统要求 | 安装方式 |
 | --- | --- | --- |
-| Mac | Apple Silicon，macOS 13 及以上 | 解压，将「墨叶.app」拖入「应用程序」。采用临时签名，未经 Apple 公证。 |
-| Windows | x64，Windows 10 1809 及以上或 Windows 11 | 选择「全部解压」，保留整个 `Moye` 文件夹，运行 `Moye.exe`。启动器未签名，尚未在 Windows 实机验证。 |
+| [Mac 1.5.2](https://github.com/xulianghhu/Moye/releases/download/v1.5.2/Moye-1.5.2-Mac.zip) | Apple Silicon，macOS 13 及以上 | 解压，将「墨叶.app」拖入「应用程序」。采用临时签名，未经 Apple 公证。 |
+| [Windows 1.5.2](https://github.com/xulianghhu/Moye/releases/download/v1.5.2/Moye-1.5.2-Windows-x64.zip) | x64，Windows 10 1809 及以上或 Windows 11 | 选择「全部解压」，保留整个 `Moye` 文件夹，运行 `Moye.exe`。启动器未签名，尚未在 Windows 实机验证。 |
 
-无需另装字体或开发工具。解压前，在下载目录运行 `shasum -a 256 Moye-1.5.2-Mac.zip`（Mac）或 `Get-FileHash .\Moye-1.5.2-Windows-x64.zip -Algorithm SHA256`（PowerShell），与 [1.5.2 发布页](https://github.com/xulianghhu/Moye/releases/tag/v1.5.2)的校验值对照。若不符或系统报告文件有害，请勿运行。
+无需另装字体或开发工具。安装前，在下载目录运行 `shasum -a 256 "文件名"`（Mac）或 `Get-FileHash -Algorithm SHA256 "文件名"`（PowerShell），将「文件名」替换为实际包名，与**同一版本、同一附件**的 SHA-256 对照（例如 [1.5.2 发布页](https://github.com/xulianghhu/Moye/releases/tag/v1.5.2)）。若不符或系统报告文件有害，请勿运行。
 
 ## 工作台演示
 
-下图录自 **Mac 1.6.0（构建 19）开发版**，上方下载的是正式版 1.5.2。拖入《江南小記》TXT，预览玄金和松墨两款封面。打开目录，点击《秋夜》跳转到正文，在同一页对照全字齊楷和一點明體。最后切换到双页对开，在浏览器中体验导出后的离线 HTML 仿真翻页。
+下图录自 **Mac 1.6.0（构建 19）开发版**，界面和功能可能与正式版不同。拖入《江南小記》TXT，预览玄金和松墨两款封面。打开目录，点击《秋夜》跳转到正文，在同一页对照全字齊楷和一點明體。最后切换到双页对开，在浏览器中体验导出后的离线 HTML 仿真翻页。
 
 ![墨叶 Mac 1.6.0 开发版：拖入《江南小記》TXT，切换玄金和松墨封面，从目录点《秋夜》跳到正文，对照全字齊楷和一點明體，双页对开并在浏览器中翻阅离线 HTML](docs/images/moye-mac-1.6.gif)
 
@@ -29,7 +29,7 @@
 
 ## 快速使用
 
-在 **1.5.2** 中，拖入文稿，在「保存到」旁选择 PDF 或 EPUB，检查预览后生成。详见[正式版使用说明](https://github.com/xulianghhu/Moye/blob/7b211989f1cbde9ef0136975bc1e5784dc5d82c4/README.md)。
+在 **1.5.2** 中，拖入文稿，在「保存到」旁选择 PDF 或 EPUB，检查预览后生成。详见[1.5.2 使用说明](https://github.com/xulianghhu/Moye/blob/7b211989f1cbde9ef0136975bc1e5784dc5d82c4/README.md)。
 
 以下操作适用于 **1.6.0 开发版**：
 
@@ -119,7 +119,9 @@ flutter test --no-pub
 
 向 `main` 新建或更新 PR 时，[Build Moye](.github/workflows/build-app.yml) 会检出 PR 的实际头提交，分别构建 macOS、Windows x64、Linux x64、Android 和 iOS；单端失败不会取消其余端。工作流进入默认分支后也可在 Actions 手动选择分支运行。构建使用 Flutter 3.50.4 和原生工程的 Rust 桥，归档前检查桥、字体、索引和许可。
 
-在 **Actions → Build Moye → 对应提交 → Artifacts** 下载成功平台的附件（保留 14 天），解开外层 ZIP 后将成品和 `.sha256` 放入项目根 `dist/`，不要覆盖旧包。进入该目录后用 `shasum -a 256 -c 文件名.sha256` 校验，Windows 可用 `Get-FileHash -Algorithm SHA256 文件名` 对照。macOS 为本地签名、未公证，Windows 无发布签名，Android APK 使用调试密钥，iOS 仅为未签名的 `.app`，不可直接安装。未附带可选 PDFium，构建通过不代表实机验收或正式发布。
+登录 GitHub，在 **Actions → Build Moye → 对应提交 → Artifacts** 下载成功平台的附件（保留 14 天）。**Windows 请直接下载名称以 `.zip` 结尾的程序包，另取同名 `.zip.sha256` 校验文件。** 程序包只需「全部解压」一次，即可在根目录运行 `moye.exe`，请保留同目录的 DLL 和 `data/`。其他平台先解开附件外层 ZIP，取出成品与 `.sha256`。
+
+维护者将成品和校验文件放入项目根 `dist/`，不要覆盖旧包。进入该目录后用 `shasum -a 256 -c 文件名.sha256` 校验，Windows 可用 `Get-FileHash -Algorithm SHA256 文件名` 对照。macOS 为本地签名、未公证，Windows 无发布签名，Android APK 使用调试密钥，iOS 仅为未签名的 `.app`，不可直接安装。未附带可选 PDFium，构建通过不代表实机验收或正式发布。
 
 **Release 构建不是正式发布。** 仓库没有一键发版脚本。先核对 [Flutter 版本与构建号](app/pubspec.yaml)（当前 `1.6.0+19`）、[Rust 工作区版本](engine/Cargo.toml)（`1.6.0`）、锁文件及[更新日志](CHANGELOG.md)。在干净的检出中用 `git status --short` 和 `git rev-parse HEAD` 确认并记录构建提交，再运行测试、构建和验收。
 
@@ -167,7 +169,7 @@ Flutter 默认写入 `app/build/`，不会自动归档到 `dist/`。**最终分�
 1. **复核候选包**。解压最终归档，在目标系统实测安装、启动、导入和导出，核对版本、架构、SHA-256 和构建提交。
 2. **确认后再打标签**。获得发布确认后，在已验收的确切提交上创建 `v主版本.次版本.修订号` 标签并推送该标签，不要让 GitHub 从默认分支自动选取提交，也不要移动已有标签。
 3. **先建草稿**。在 [GitHub Releases](https://github.com/xulianghhu/Moye/releases) 选择已推送的标签，上传各平台归档与校验和。也可先将 `tag`、`archive`、`checksums` 分别设为已核实的标签名和文件路径，再运行 `gh release create "$tag" "$archive" "$checksums" --verify-tag --draft`。
-4. **核对后发布**。按更新日志填写变更、系统要求、签名状态和已知限制，确认附件齐全。试用版标为预发布，正式版发布后再更新首页下载链接。
+4. **核对后发布**。按更新日志填写变更、系统要求、签名状态和已知限制，确认附件齐全。试用版标为预发布；发布正式版后，确认首页「下载最新正式版」跳到预期版本，再更新安装说明和版本示例。
 
 ## 反馈与贡献
 

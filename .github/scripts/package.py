@@ -78,8 +78,12 @@ def main(platform):
             if platform == "macos":
                 require_file(root / "Contents/MacOS/moye")
                 require_file(root / "Contents/Frameworks/libmoye_bridge.dylib")
+                for binary in ("MacOS/moye", "Frameworks/libmoye_bridge.dylib", "Frameworks/App.framework/App"):
+                    subprocess.run(["xcrun", "lipo", root / "Contents" / binary,
+                                    "-verify_arch", "arm64", "x86_64"], check=True)
                 subprocess.run(["codesign", "--verify", "--deep", "--strict", root], check=True)
             else:
+                subprocess.run(["xcrun", "lipo", root / "Runner", "-verify_arch", "arm64"], check=True)
                 symbols = subprocess.check_output(["xcrun", "nm", "-gU", root / "Runner"], text=True)
                 for symbol in ("_moye_abi_version", "_moye_request", "_moye_free"):
                     if symbol not in symbols.split():

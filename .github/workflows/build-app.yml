@@ -22,7 +22,7 @@ jobs:
       matrix:
         include:
           - platform: macos
-            runner: macos-26
+            runner: macos-15-intel
             targets: aarch64-apple-darwin x86_64-apple-darwin
           - platform: windows
             runner: windows-2025
@@ -34,7 +34,7 @@ jobs:
             runner: ubuntu-24.04
             targets: aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
           - platform: ios
-            runner: macos-26
+            runner: macos-15-intel
             targets: aarch64-apple-ios
     env:
       SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -46,6 +46,8 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+      - if: runner.os == 'macOS'
+        run: sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
       - if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
@@ -78,7 +80,25 @@ jobs:
         run: flutter build ${{ matrix.platform == 'android' && 'apk' || matrix.platform }} --release --no-pub ${{ matrix.platform == 'ios' && '--no-codesign' || '' }}
       - name: Check bundled resources and archive
         run: python .github/scripts/package.py ${{ matrix.platform }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload Windows program ZIP without an outer archive
+        if: matrix.platform == 'windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Moye-*-Windows-x64-*.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload Windows checksum
+        if: matrix.platform == 'windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Moye-*-Windows-x64-*.zip.sha256
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload trial package and checksum
+        if: matrix.platform != 'windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Moye-${{ matrix.platform }}-${{ env.SOURCE_SHA }}
           path: dist/Moye-*
