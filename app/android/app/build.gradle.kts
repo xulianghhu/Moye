@@ -37,7 +37,7 @@ android {
     }
 }
 
-val bridgeLibs = layout.buildDirectory.dir("generated/moye/jniLibs")
+val bridgeLibs = layout.buildDirectory.dir("generated/moye/jniLibs").get().asFile
 val ndkHome = androidComponents.sdkComponents.ndkDirectory
 val bridgeAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
 val buildBridge = tasks.register<Exec>("buildMoyeBridge") {
@@ -48,7 +48,7 @@ val buildBridge = tasks.register<Exec>("buildMoyeBridge") {
     commandLine(
         listOf("cargo", "ndk", "--platform", flutter.minSdkVersion.toString()) +
             bridgeAbis.flatMap { listOf("-t", it) } +
-            listOf("-o", bridgeLibs.get().asFile.absolutePath,
+            listOf("-o", bridgeLibs.absolutePath,
                 "build", "--release", "--locked", "-p", "moye-bridge")
     )
 }
@@ -75,7 +75,7 @@ if (!pdfium.isNullOrEmpty()) {
         val library = source.resolve(name)
         require(library.isFile && library.length() > 0) { "Missing PDFium library: $library" }
     }
-    val pdfiumLibs = layout.buildDirectory.dir("generated/moye/pdfium")
+    val pdfiumLibs = layout.buildDirectory.dir("generated/moye/pdfium").get().asFile
     val stagePdfium = tasks.register<Sync>("stageMoyePdfium") {
         from(source) { include(libraries) }
         into(pdfiumLibs)
