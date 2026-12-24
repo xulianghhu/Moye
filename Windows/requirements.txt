@@ -1,8 +1,0 @@
-PySide6-Essentials==6.9.3
-pikepdf==10.18.5
-pypdfium2==5.15.2
-uharfbuzz==0.57.0
-OpenCC==1.4.2
-lxml==6.2.1
-pillow==13.0.0
-packaging==26.4

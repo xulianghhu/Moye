@@ -1,0 +1,22 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "1.6.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+moye-model = { path = "crates/moye-model" }
+moye-layout = { path = "crates/moye-layout" }
+moye-import = { path = "crates/moye-import" }
+moye-export = { path = "crates/moye-export" }
+moye-edition = { path = "crates/moye-edition" }
+# Linear PDF parsing without nom_locate; 0.41 uses let chains unavailable on Rust 1.85.
+lopdf = { git = "https://github.com/J-F-Liu/lopdf.git", rev = "87f4204fc1ee156e3bbedfead335c7e3ba312cac", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-general-category = "1"
+unicode-segmentation = "1.12"

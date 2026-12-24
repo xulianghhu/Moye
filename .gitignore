@@ -1,8 +1,5 @@
-/build/
-/ui-build/
-/ui-output/
 /dist/
 .DS_Store
 __pycache__/
-/Windows/KindleReader
-/Windows/KindleReader.exe
+/app/android/build/reports/problems/
+/engine/target/

@@ -1,0 +1,12 @@
+[package]
+name = "moye-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+moye-model.workspace = true
+unicode-general-category.workspace = true
+unicode-segmentation.workspace = true
+zhhz = "0.8.2"
