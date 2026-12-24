@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from urllib.parse import unquote
@@ -32,6 +33,33 @@ def verify_assets(names, read):
     print(f"Verified {len(fonts)} fonts and {len(expected) - len(fonts)} other assets")
 
 
+def verify_zip(path, platform, root):
+    program = {
+        "macos": "moye.app/Contents/MacOS/moye",
+        "windows": "moye.exe",
+        "linux": "bundle/moye",
+        "android": path.with_suffix(".apk").name,
+        "ios": "Runner.app/Runner",
+    }[platform]
+    with ZipFile(path) as archive:
+        if any(name.lower().endswith((".zip", ".tar.gz")) for name in archive.namelist()):
+            raise SystemExit("Unexpected nested archive")
+        entry = archive.getinfo(program)
+        if not entry.file_size:
+            raise SystemExit(f"Empty program: {program}")
+        if platform == "android":
+            if archive.namelist() != [program] or archive.read(entry) != root.read_bytes():
+                raise SystemExit("Expected a single, unchanged APK")
+        elif platform != "windows":
+            if not entry.external_attr >> 16 & stat.S_IXUSR:
+                raise SystemExit(f"Not executable: {program}")
+            for link in root.rglob("*"):
+                if link.is_symlink():
+                    info = archive.getinfo(link.relative_to(root.parent).as_posix())
+                    if not stat.S_ISLNK(info.external_attr >> 16) or archive.read(info) != os.fsencode(os.readlink(link)):
+                        raise SystemExit(f"Changed symbolic link: {link}")
+
+
 def main(platform):
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if sha != os.environ["SOURCE_SHA"]:
@@ -41,15 +69,15 @@ def main(platform):
     if not version:
         raise SystemExit("Expected version: x.y.z+build in app/pubspec.yaml")
     builds = Path("app/build")
-    bundle, label, ext = {
-        "macos": ("macos/Build/Products/Release/moye.app", "macOS", ".zip"),
-        "windows": ("windows/x64/runner/Release", "Windows-x64", ".zip"),
-        "linux": ("linux/x64/release/bundle", "Linux-x64", ".tar.gz"),
-        "android": ("app/outputs/flutter-apk/app-release.apk", "Android-test", ".apk"),
-        "ios": ("ios/iphoneos/Runner.app", "iOS-arm64-unsigned", ".zip"),
+    bundle, label = {
+        "macos": ("macos/Build/Products/Release/moye.app", "macOS"),
+        "windows": ("windows/x64/runner/Release", "Windows-x64"),
+        "linux": ("linux/x64/release/bundle", "Linux-x64"),
+        "android": ("app/outputs/flutter-apk/app-release.apk", "Android-test"),
+        "ios": ("ios/iphoneos/Runner.app", "iOS-arm64-unsigned"),
     }[platform]
     root = builds / bundle
-    out = Path("dist") / f"Moye-{version[1]}-{version[2]}-Trial-{label}-{sha[:8]}{ext}"
+    out = Path("dist") / f"Moye-{version[1]}-{version[2]}-Trial-{label}-{sha[:8]}.zip"
     out.parent.mkdir(exist_ok=True)
     checksum = out.with_name(out.name + ".sha256")
     if out.exists() or checksum.exists():
@@ -62,14 +90,15 @@ def main(platform):
                     if not apk.getinfo(f"lib/{abi}/{lib}").file_size:
                         raise SystemExit(f"Empty {abi}/{lib}")
             verify_assets(apk.namelist(), apk.read)
-        shutil.copyfile(root, out)
+        with ZipFile(out, "x") as archive:
+            archive.write(root, out.with_suffix(".apk").name)
     else:
         verify_assets((p.as_posix() for p in root.rglob("*") if p.is_file()),
                       lambda name: Path(name).read_bytes())
         if platform == "linux":
             require_file(root / "moye")
             require_file(root / "lib/libmoye_bridge.so")
-            subprocess.run(["tar", "-czf", out, "-C", root.parent, root.name], check=True)
+            subprocess.run(["zip", "-qry", out.resolve(), root.name], cwd=root.parent, check=True)
         elif platform == "windows":
             require_file(root / "moye.exe")
             require_file(root / "moye_bridge.dll")
@@ -91,10 +120,18 @@ def main(platform):
             subprocess.run(["ditto", "-c", "-k", "--norsrc", "--keepParent", root, out], check=True)
 
     require_file(out)
+    verify_zip(out, platform, root)
     with out.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    checksum.write_text(f"{digest}  {out.name}\n", encoding="ascii", newline="\n")
-    print(checksum.read_text(encoding="ascii"))
+    line = f"{digest}  {out.name}"
+    checksum.write_text(line + "\n", encoding="ascii", newline="\n")
+    print(line)
+    if "GITHUB_STEP_SUMMARY" in os.environ:
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write(f"### {platform} · SHA-256\n\n```\n{line}\n```\n")
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"zip={out.as_posix()}\n")
 
 
 if __name__ == "__main__":
