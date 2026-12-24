@@ -2,33 +2,33 @@
 
 墨叶是一款本地古籍竖排工具。它把文稿或电子书排成从右向左阅读的书页，支持诗词分行、双行夹注和目录跳转。你可以先预览、校改正文、编辑封面题签，再批量成书，无需上传文稿。
 
-**[下载最新正式版](https://github.com/xulianghhu/Moye/releases/latest)** · [1.6.0 发布说明与 SHA-256](https://github.com/xulianghhu/Moye/releases/tag/v1.6.0) · [全部版本](https://github.com/xulianghhu/Moye/releases)
+**[下载最新正式版](https://github.com/xulianghhu/Moye/releases/latest)** · [1.6.1 发布说明与 SHA-256](https://github.com/xulianghhu/Moye/releases/tag/v1.6.1) · [全部版本](https://github.com/xulianghhu/Moye/releases)
 
-**1.6.0（构建 19）已发布。** 支持宽屏双页校读，可生成 PDF、定版文字 EPUB、离线 HTML 翻页书、单页 PNG 和选页长图。移动端附件仅供测试或开发，不是商店发行包。
+**1.6.1（构建 20）已发布。** 新增七款书页背景，印刷目录和正文共用纸样，默认无背景。桌面收起「更多配置」后仍可看到封面与纸样组合。[观看 Mac 演示](#工作台演示) · [查看更新日志](CHANGELOG.md)
 
 [安装](#下载与安装) · [快速使用](#快速使用) · [技术栈](#技术栈与目录) · [开发与测试](#开发与测试) · [打包与发布](#打包与发布) · [反馈与贡献](#反馈与贡献) · [更新日志](CHANGELOG.md)
 
 ## 下载与安装
 
-在[最新正式版发布页](https://github.com/xulianghhu/Moye/releases/latest)的 **Assets** 中选择对应平台的程序 ZIP，**完整解压一次**，不要选 GitHub 自动生成的 `Source code`。下表为 1.6.0 的固定下载链接。五端均已通过构建，不代表所有设备都做过安装和实机验收。
+在[最新正式版发布页](https://github.com/xulianghhu/Moye/releases/latest)的 **Assets** 中选择对应平台的程序 ZIP，**完整解压一次**，不要选 GitHub 自动生成的 `Source code`。下表为 1.6.1 的固定下载链接。[五端构建](https://github.com/xulianghhu/Moye/actions/runs/51601453003)均通过，不代表所有设备都做过安装和实机验收。移动端附件仅供测试或开发，不是商店发行包。
 
-| 1.6.0（构建 19） | 平台 | 安装方式与限制 |
+| 1.6.1（构建 20） | 平台 | 安装方式与限制 |
 | --- | --- | --- |
-| [macOS](https://github.com/xulianghhu/Moye/releases/download/v1.6.0/Moye-1.6.0-19-macOS-universal.zip) | Apple Silicon 和 Intel，macOS 12 起 | 将 `moye.app` 拖入「应用程序」。临时签名，未经 Apple 公证。 |
-| [Windows](https://github.com/xulianghhu/Moye/releases/download/v1.6.0/Moye-1.6.0-19-Windows-x64.zip) | x64 | 选择「全部解压」，运行根目录的 `moye.exe`，保留同目录的 DLL 和 `data/`。未签名。 |
-| [Linux](https://github.com/xulianghhu/Moye/releases/download/v1.6.0/Moye-1.6.0-19-Linux-x64.zip) | x64，基于 Ubuntu 24.04 构建 | 保留完整 `bundle/`，在解压目录运行 `./bundle/moye`。需兼容的 GTK 3 运行环境与桌面文件选择服务。 |
-| [Android 测试包](https://github.com/xulianghhu/Moye/releases/download/v1.6.0/Moye-1.6.0-19-Android-test.zip) | Android 7.0 起，arm64-v8a、armeabi-v7a、x86_64 | 解压得到 APK。**仅供测试**，使用调试密钥签名，不保证能覆盖安装其他构建。 |
-| [iOS 开发包](https://github.com/xulianghhu/Moye/releases/download/v1.6.0/Moye-1.6.0-19-iOS-arm64-unsigned.zip) | arm64，iOS 15 起 | 未签名的 `Runner.app`，不是 IPA，**不能直接安装**。上机需自行配置开发团队、证书和描述文件并签名。 |
+| [macOS](https://github.com/xulianghhu/Moye/releases/download/v1.6.1/Moye-1.6.1-20-macOS-universal.zip) | Apple Silicon 和 Intel，macOS 12 起 | 将 `moye.app` 拖入「应用程序」。临时签名，未经 Apple 公证。 |
+| [Windows](https://github.com/xulianghhu/Moye/releases/download/v1.6.1/Moye-1.6.1-20-Windows-x64.zip) | x64 | 选择「全部解压」，运行根目录的 `moye.exe`，保留同目录的 DLL 和 `data/`。无发行签名。 |
+| [Linux](https://github.com/xulianghhu/Moye/releases/download/v1.6.1/Moye-1.6.1-20-Linux-x64.zip) | x64，基于 Ubuntu 24.04 构建 | 保留完整 `bundle/`，在解压目录运行 `./bundle/moye`。需兼容的 GTK 3 运行环境与桌面文件选择服务。 |
+| [Android 测试包](https://github.com/xulianghhu/Moye/releases/download/v1.6.1/Moye-1.6.1-20-Android-test.zip) | Android 7.0 起，arm64-v8a、armeabi-v7a、x86_64 | 解压得到 APK。**仅供测试**，使用调试密钥签名，不保证能覆盖安装其他构建。 |
+| [iOS 开发包](https://github.com/xulianghhu/Moye/releases/download/v1.6.1/Moye-1.6.1-20-iOS-arm64-unsigned.zip) | arm64，iOS 15 起 | 未签名的 `Runner.app`，不是 IPA，**不能直接安装**。上机需自行配置开发团队、证书和描述文件并签名。 |
 
-**校验 ZIP**：将「文件名」替换为下载的 ZIP 名，运行 `shasum -a 256 "文件名"`（macOS）、`sha256sum "文件名"`（Linux）或 `Get-FileHash -Algorithm SHA256 "文件名"`（PowerShell），与[同一版本发布正文](https://github.com/xulianghhu/Moye/releases/tag/v1.6.0)中的同名摘要对照。
+**校验 ZIP**：将「文件名」替换为下载的 ZIP 名，运行 `shasum -a 256 "文件名"`（macOS）、`sha256sum "文件名"`（Linux）或 `Get-FileHash -Algorithm SHA256 "文件名"`（PowerShell），与[同一版本发布正文](https://github.com/xulianghhu/Moye/releases/tag/v1.6.1)中的同名摘要对照。
 
 **macOS 首次打开**：仅当系统提示无法验证开发者，且已核对来源和 SHA-256 时，才可在尝试打开后前往「系统设置 → 隐私与安全性 → 仍要打开」。若校验不符、系统提示恶意软件或应用损坏，请勿强行运行。
 
-**从 1.5.2 升级**：保存成品、保留原稿并退出旧版，再将新版解压到新目录。旧版偏好不会自动迁移。重新校改请打开原稿，已有墨叶整书 PDF 通过核验后可保版换签。Windows、Linux 和 Android 包不含可选 PDFium，无法渲染保版原页；普通稿的五种输出不受影响。
+**升级提示**：先保存成品、备份原稿并退出旧版，再将新版解压到新目录。1.6.0 的排版偏好会沿用，未设置纸样时默认无背景；1.5.2 的偏好不会自动迁入。已有成品不会自动换纸，请从原稿重新导出。通过核验的墨叶整书 PDF 可保版换签。Windows、Linux 和 Android 包不含可选 PDFium，无法渲染保版原页；普通稿的五种输出不受影响。
 
 ## 工作台演示
 
-**1.6.1 工作台演示**（Mac 开发阶段实录）。1.6.0 正式版尚不含纸样功能。
+**1.6.1 工作台演示**（Mac 开发阶段实录）。约第 15 秒开始切换纸样。
 
 拖入《江南小記》TXT，默认显示「玄金｜无背景」。打开「更多配置」把封面换成松墨，点目录中的《秋夜》，在同一页对照全字齊楷和一點明體。书页背景只切换两次：先选旧藏本，再选青山笺。收起配置后，左上角仍显示「松墨｜青山笺」。最后对开查看目录与正文，导出离线 HTML，在浏览器中拖动翻页。
 
@@ -38,7 +38,7 @@
 
 ## 快速使用
 
-以下操作适用于 **1.6.0**。旧版用户请参阅 [1.5.2 使用说明](https://github.com/xulianghhu/Moye/blob/7b211989f1cbde9ef0136975bc1e5784dc5d82c4/README.md)。
+以下操作适用于 **1.6.1**。旧版用户请参阅 [1.6.0 使用说明](https://github.com/xulianghhu/Moye/blob/fd1aec67758a64c1dbfdd0c59aeddd327847150e/README.md)或 [1.5.2 使用说明](https://github.com/xulianghhu/Moye/blob/7b211989f1cbde9ef0136975bc1e5784dc5d82c4/README.md)。
 
 1. **添加文稿**。初次使用可点「更多操作 → 用示例新建」，试排[《江南小記》](resources/samples/江南小記.txt)。空队列里的示例只供预览。
 2. **排版与校读**。选择正文字体，在「更多配置」里调整句读、版心和封面配色。点目录跳正文，点「样页」检查注释、夹注和诗词，滚轮可放大到 4 倍。
@@ -78,7 +78,7 @@
 
 ## 开发与测试
 
-复现发布版请使用 [v1.6.0 标签源码](https://github.com/xulianghhu/Moye/tree/v1.6.0)，后续开发和归档流程以 `main` 为准。每段命令均从仓库根目录开始，示例使用 macOS / Linux shell。
+复现发布版请使用 [v1.6.1 标签源码](https://github.com/xulianghhu/Moye/tree/v1.6.1)，后续开发和归档流程以 `main` 为准。每段命令均从仓库根目录开始，示例使用 macOS / Linux shell。
 
 安装 Rust stable（最低 1.85，含 Cargo 和 rustfmt）、Flutter 3.50 及以上（Dart 3.14）和[目标平台工具链](app/README.md#准备与运行)。首次获取依赖需要联网。先运行 `flutter doctor -v` 检查环境。
 
