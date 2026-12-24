@@ -21,11 +21,9 @@ pub enum BodyFace {
     #[default]
     Kai,
     Ming,
-    Genryu,
     Wenkai,
     Zhuque,
     Serif,
-    Huninn,
     Hei,
 }
 
@@ -34,11 +32,9 @@ impl BodyFace {
         match self {
             Self::Kai => ("InkLeaf", "全字齊楷"),
             Self::Ming => ("InkColumnOne", "一點明體"),
-            Self::Genryu => ("InkRiverTC", "源流明體 TC · 丹版"),
             Self::Wenkai => ("InkCloudTC", "霞鶩文楷 TC"),
             Self::Zhuque => ("InkVermilion", "朱雀仿宋"),
             Self::Serif => ("InkSerifTC", "思源宋體 TC"),
-            Self::Huninn => ("InkPearl", "粉圓"),
             Self::Hei => ("InkHarborSans", "昭源黑體"),
         }
     }

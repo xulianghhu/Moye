@@ -1256,9 +1256,15 @@ class Reader extends ChangeNotifier {
   Future<void> setFace(BodyFace face) =>
       _change(options, publication.withStyle(publication.style.withFace(face)));
 
+  Future<void> setPaper(BodyPaper paper) => _change(
+    options,
+    publication.withStyle(publication.style.withPaper(paper)),
+    focus: part == BookPart.cover ? BookPart.body : null,
+  );
+
   Future<void> resetStyle() => edition == null
       ? _change(const LayoutOptions(), publication.withStyle(defaultStyle))
-      : setStyle(defaultStyle.withFace(publication.style.face));
+      : setStyle(defaultStyle.withBodyOf(publication.style));
 
   Future<void> setSlip({required String? title, required String? author}) {
     final name = title?.trim();
@@ -1302,7 +1308,7 @@ class Reader extends ChangeNotifier {
     if (edition == null) {
       _remember(layout: options, style: publication.style);
     } else {
-      _remember(style: publication.style.withFace(_defaults.style.face));
+      _remember(style: publication.style.withBodyOf(_defaults.style));
     }
   }
 
@@ -1318,7 +1324,7 @@ class Reader extends ChangeNotifier {
           entry,
           coverOnly ? entry._options : layout,
           entry.publication.withStyle(
-            coverOnly ? style.withFace(entry.publication.style.face) : style,
+            coverOnly ? style.withBodyOf(entry.publication.style) : style,
           ),
         );
       } on MoyeError catch (error) {
@@ -1342,7 +1348,9 @@ class Reader extends ChangeNotifier {
   }) async {
     final reflow = !mapEquals(entry._options.toJson(), layout.toJson());
     if (entry.isEdition &&
-        (reflow || book.style.face != entry.publication.style.face)) {
+        (reflow ||
+            book.style.face != entry.publication.style.face ||
+            book.style.paper != entry.publication.style.paper)) {
       throw _readOnly;
     }
     final processingChanged =

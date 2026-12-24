@@ -478,7 +478,8 @@ void main() {
     await reader.setStyle(
       defaultStyle.withColor(CoverScheme.gold, custom: 0x0a3350),
     );
-    await reader.setFace(BodyFace.huninn);
+    await reader.setFace(BodyFace.hei);
+    await reader.setPaper(BodyPaper.bamboo);
     await reader.setSlip(title: '丙校本', author: '新署名');
     await reader.export(fonts, BookFormat.epub, Rect.zero);
     final saved = reader.selected!.outputPath;
@@ -503,7 +504,8 @@ void main() {
     expect(unread.publication.style, reader.publication.style);
     await reader.select(first);
     expect(reader.part, BookPart.body);
-    expect(reader.page!.face, BodyFace.huninn);
+    expect(reader.page!.face, BodyFace.hei);
+    expect(reader.page!.paper, BodyPaper.bamboo);
     expect(reader.page!.glyphs.map((g) => g.source), contains(target));
     expect(reader.options.columns, 3);
     expect(reader.options.traditional, isTrue);
@@ -519,7 +521,9 @@ void main() {
     expect(reader.canUndo, isTrue);
     await reader.setStyle(reader.publication.style.withCover(false));
     expect(reader.part, BookPart.contents);
-    expect(reader.visiblePage!.face, BodyFace.huninn);
+    expect(reader.visiblePage!.face, BodyFace.hei);
+    expect(reader.visiblePage!.paper, BodyPaper.bamboo);
+    expect(reader.visiblePage!.paperImage, same(reader.page!.paperImage));
     expect(reader.publication.title, '甲校本');
     await reader.export(fonts, BookFormat.epub, Rect.zero, all: true);
     expect(reader.remaining, 0);
@@ -546,11 +550,12 @@ void main() {
       unread.lastSaved!.result.bodyPages + 2,
     );
     for (final entry in reader.queue) {
-      if (fonts.available(BodyFace.huninn)) {
-        final epub = await File(entry.outputPath!).readAsBytes();
-        expect(latin1.decode(epub), contains('InkPearl.ttf'));
+      final epub = await File(entry.outputPath!).readAsBytes();
+      expect(latin1.decode(epub), contains('paper.jpg'));
+      if (fonts.available(BodyFace.hei)) {
+        expect(latin1.decode(epub), contains('InkHarborSans.ttf'));
       } else {
-        expect(entry.warnings.join(), contains('未找到粉圓'));
+        expect(entry.warnings.join(), contains('未找到昭源黑體'));
       }
     }
     expect(await old.readAsBytes(), bytes);
@@ -591,14 +596,23 @@ void main() {
       ),
     );
     await reader.setStyle(defaultStyle.withColor(CoverScheme.paper, custom: 0));
-    await reader.setFace(BodyFace.genryu);
+    await reader.setFace(BodyFace.serif);
+    await reader.setPaper(BodyPaper.aged);
     reader.setFormat(BookFormat.epub);
     await reader.shutdown();
     expect(await OutputFolder.location(file).exists(), isFalse);
     final data = jsonDecode(await file.readAsString()) as Json;
     expect(
       data.keys,
-      unorderedEquals(['layout', 'cover', 'scheme', 'rgb', 'face', 'format']),
+      unorderedEquals([
+        'layout',
+        'cover',
+        'scheme',
+        'rgb',
+        'face',
+        'paper',
+        'format',
+      ]),
     );
     final restored = Reader(await startNativeEngine());
     addTearDown(restored.dispose);
@@ -611,12 +625,19 @@ void main() {
     expect(restored.options.traditional, isTrue);
     expect(restored.options.omitCopyright, isTrue);
     expect(restored.visiblePage!.cover!.rgb, 0);
-    expect(restored.page!.face, BodyFace.genryu);
+    expect(restored.page!.face, BodyFace.serif);
+    expect(restored.page!.paper, BodyPaper.aged);
+    expect(restored.visiblePage!.paper, BodyPaper.none);
     expect(restored.visiblePage!.face, BodyFace.kai);
     expect(restored.publication.title, isNull);
     expect(restored.publication.author, isNull);
     expect(restored.queue, isEmpty);
     expect(restored.outputDirectory, isNull);
+    await restored.setPaper(BodyPaper.songhua);
+    await restored.shutdown();
+    final updated = await Preferences.read(file);
+    expect(updated.style.paper, BodyPaper.songhua);
+    expect(updated.style.rgb, 0);
     final layout = data['layout'] as Json;
     layout.remove('traditional');
     layout.remove('omit_copyright');
@@ -635,6 +656,31 @@ void main() {
     await expectLater(Preferences.read(file), throwsFormatException);
   });
 
+  test('旧纸样偏好迁移到新名称，保留同名的青瓷封面配色', () async {
+    final root = await Directory.systemTemp.createTemp('moye-legacy-paper-');
+    addTearDown(() => root.delete(recursive: true));
+    final file = File.fromUri(root.uri.resolve('preferences.json'));
+    for (final (old, next) in [
+      ('celadon', BodyPaper.qingshan),
+      ('hemp', BodyPaper.sajin),
+    ]) {
+      await file.writeAsString(
+        jsonEncode({
+          'layout': const LayoutOptions().toJson(),
+          'scheme': 'celadon',
+          'paper': old,
+        }),
+      );
+      final restored = await Preferences.read(file);
+      expect(restored.style.paper, next);
+      expect(restored.style.scheme, CoverScheme.celadon);
+      await restored.write(file);
+      final saved = jsonDecode(await file.readAsString()) as Json;
+      expect(saved['paper'], next.name);
+      expect(saved['scheme'], 'celadon');
+    }
+  });
+
   test('旧版字面只迁移字体，保留其他偏好并在下次保存时写入新名称', () async {
     final root = await Directory.systemTemp.createTemp('moye-legacy-face-');
     addTearDown(() => root.delete(recursive: true));
@@ -645,14 +691,18 @@ void main() {
       'scheme': 'pine',
       'rgb': 0x123456,
       'format': 'html',
+      'paper': 'qingshan',
     };
     for (final (old, next) in [
       ('iansui', BodyFace.wenkai),
       ('sung', BodyFace.serif),
+      ('genryu', BodyFace.serif),
+      ('huninn', BodyFace.hei),
     ]) {
       await file.writeAsString(jsonEncode({...settings, 'face': old}));
       final restored = await Preferences.read(file);
       expect(restored.style.face, next);
+      expect(restored.style.paper, BodyPaper.qingshan);
       await restored.write(file);
       expect(jsonDecode(await file.readAsString()), {
         ...settings,
@@ -661,6 +711,7 @@ void main() {
     }
     for (final invalid in [
       {...settings, 'face': 'unknown'},
+      {...settings, 'face': 'kai', 'paper': 'unknown'},
       {...settings, 'face': 'sung', 'format': 'unknown'},
     ]) {
       await file.writeAsString(jsonEncode(invalid));
@@ -680,6 +731,7 @@ void main() {
     await reader.initialize(preferencesFile: file);
     expect(reader.part, BookPart.contents);
     expect(reader.publication.style.scheme, CoverScheme.pine);
+    expect(reader.publication.style.paper, BodyPaper.none);
     expect(reader.options.smart, isFalse);
     expect(reader.options.halfRail, isFalse);
     expect(reader.options.vermilion, isFalse);
@@ -863,6 +915,11 @@ void main() {
     final continued = reader.visiblePage!.glyphs.first.source;
     expect(continued.block, 2);
     expect(continued.byte, isPositive);
+    await reader.setPaper(BodyPaper.xuan);
+    expect(reader.part, BookPart.contents);
+    expect(reader.visiblePage!.index, 2);
+    expect(reader.visiblePage!.glyphs.first.source, continued);
+    expect(reader.visiblePage!.paper, BodyPaper.xuan);
     for (final options in [flat, grouped]) {
       await reader.configure(options);
       expect(reader.failed, isFalse, reason: reader.message);
@@ -884,6 +941,11 @@ void main() {
     await reader.loadOutline(0);
     await reader.configure(grouped);
     expect(reader.visiblePage!.index, 0);
+    expect(reader.visiblePage!.paper, BodyPaper.xuan);
+    await reader.setPaper(BodyPaper.none);
+    expect(reader.visiblePage!.isContentsOverview, isTrue);
+    expect(reader.visiblePage!.paper, BodyPaper.none);
+    expect(reader.page!.paper, BodyPaper.none);
     expect(reader.book!.session, session);
     expect(await engine.progress(session), initial);
   });
@@ -1520,7 +1582,8 @@ void main() {
     await reader.configure(
       const LayoutOptions(columns: 3, traditional: true, omitCopyright: true),
     );
-    await reader.setFace(BodyFace.huninn);
+    await reader.setFace(BodyFace.hei);
+    await reader.setPaper(BodyPaper.aged);
     await reader.applyStyleToQueue();
     expect(reader.failed, isFalse, reason: reader.message);
     expect(reader.remaining, 1);
@@ -1530,6 +1593,7 @@ void main() {
     await reader.select(first);
     expect(reader.options.columns, 11);
     expect(reader.publication.style.face, BodyFace.kai);
+    expect(reader.publication.style.paper, BodyPaper.none);
     expect(reader.visiblePage!.cover!.slip.title, '旧书别题');
     await reader.setStyle(defaultStyle.withColor(CoverScheme.cinnabar));
     await reader.applyStyleToQueue();
@@ -1540,7 +1604,8 @@ void main() {
     await reader.select(draft);
     expect(reader.options.columns, 3);
     expect(reader.options.omitCopyright, isTrue);
-    expect(reader.page!.face, BodyFace.huninn);
+    expect(reader.page!.face, BodyFace.hei);
+    expect(reader.page!.paper, BodyPaper.aged);
     expect(reader.page!.sourceText, '雲橋。');
     expect(reader.publication.title, '手稿别题');
     expect(reader.canUndo, isTrue);
@@ -1597,7 +1662,7 @@ void main() {
     }
   });
 
-  test('PNG 封面保留自定底色，目录补齐待排页码，不换预览或覆盖同名图片', () async {
+  test('PNG 封面保留自定底色，目录补齐待排页码并沿用正文纸样', () async {
     final root = await Directory.systemTemp.createTemp('moye-pages-');
     addTearDown(() => root.delete(recursive: true));
     final fonts = await BookFonts.load();
@@ -1615,7 +1680,13 @@ void main() {
     );
     expect(cover.getUint32(0), 0x34902eff);
     await reader.view(BookPart.contents);
+    await reader.setPaper(BodyPaper.bamboo);
     final pending = reader.visiblePage!;
+    expect(pending.part, BookPart.contents);
+    final spread = (await reader.readSpread())!;
+    expect(spread.right, same(pending));
+    expect(spread.left!.part, BookPart.body);
+    expect(spread.right.paperImage, same(spread.left!.paperImage));
     final progress = reader.progress;
     expect(pending.pendingLinks, isNotEmpty);
     await reader.exportImage(fonts, PageImage(pending), Rect.zero);
@@ -1623,12 +1694,27 @@ void main() {
     expect(reader.progress, progress);
     final first = File.fromUri(root.uri.resolve('兩卷 · 目录第 1 页.png'));
     final bytes = await first.readAsBytes();
+    final paper = await imagePixels(first, 1);
+    expect(paper.getUint8(0), greaterThan(paper.getUint8(2) + 30));
     await reader.loadOutline(0);
     expect(reader.visiblePage!.pendingLinks, isEmpty);
+    final resolved = reader.visiblePage!;
     await reader.exportImage(fonts, PageImage(reader.visiblePage!), Rect.zero);
     final second = File.fromUri(root.uri.resolve('兩卷 · 目录第 1 页 (2).png'));
     expect(listEquals(bytes, await second.readAsBytes()), isTrue);
     expect(listEquals(bytes, await first.readAsBytes()), isTrue);
+    await reader.setPaper(BodyPaper.none);
+    final white = reader.visiblePage!;
+    expect(white.part, BookPart.contents);
+    expect(white.paper, BodyPaper.none);
+    expect(white.links, resolved.links);
+    expect(
+      white.decorations.where((g) => g.vermilion).map((g) => g.text),
+      resolved.decorations.where((g) => g.vermilion).map((g) => g.text),
+    );
+    await reader.exportImage(fonts, PageImage(white), Rect.zero);
+    final third = File.fromUri(root.uri.resolve('兩卷 · 目录第 1 页 (3).png'));
+    expect((await imagePixels(third, 1)).getUint32(0), 0xffffffff);
     expect(reader.remaining, 1);
   });
 
@@ -1640,6 +1726,7 @@ void main() {
       const Manuscript(title: '四時', text: '春。\n夏。\n秋。\n冬。'),
     );
     await reader.configure(const LayoutOptions(columns: 1));
+    await reader.setPaper(BodyPaper.bamboo);
     await reader.goTo(1);
     await reader.chooseOutput(root);
     await reader.export(fonts, BookFormat.pdf, Rect.zero);
@@ -1666,6 +1753,8 @@ void main() {
         .where((f) => f.path.endsWith('.png'))
         .toList();
     final composite = await imagePixels(files.single as File, 2);
+    expect(composite.getUint8(0), greaterThan(composite.getUint8(2) + 30));
+    expect(composite.getUint32(0), composite.getUint32(1100 * 1556 * 4));
     expect(reader.visiblePage, same(page));
     expect(reader.progress, progress);
     expect(reader.selected!.lastSaved, saved);

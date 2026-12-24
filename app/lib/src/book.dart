@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:isolate';
 import 'dart:typed_data';
+import 'dart:ui' as ui show Image;
 import 'dart:ui' show Rect;
 
 import 'typeface.dart';
@@ -98,27 +99,65 @@ enum CoverScheme {
   final int slipColor;
 }
 
-typedef BookStyle = ({bool cover, CoverScheme scheme, int? rgb, BodyFace face});
+enum BodyPaper {
+  none('无背景', 0xffffff),
+  xuan('玉版宣', 0xf8f4e7),
+  bamboo('竹纸', 0xf2e4c0),
+  aged('旧藏本', 0xecd4ac),
+  qingshan('青山笺', 0xe1e9ed),
+  sajin('洒金笺', 0xfaf1d7),
+  xuetao('薛涛笺', 0xf8dcd9),
+  songhua('松花笺', 0xe6ebc5);
+
+  const BodyPaper(this.label, this.swatch);
+  final String label;
+  final int swatch;
+}
+
+typedef BookStyle = ({
+  bool cover,
+  CoverScheme scheme,
+  int? rgb,
+  BodyFace face,
+  BodyPaper paper,
+});
 const BookStyle defaultStyle = (
   cover: true,
   scheme: CoverScheme.gold,
   rgb: null,
   face: BodyFace.kai,
+  paper: BodyPaper.none,
 );
 
 extension BookStyleSettings on BookStyle {
+  String get coverLabel => !cover
+      ? '无封面'
+      : rgb == null
+      ? scheme.label
+      : '自定义';
+
   BookStyle withCover(bool enabled) =>
-      (cover: enabled, scheme: scheme, rgb: rgb, face: face);
+      (cover: enabled, scheme: scheme, rgb: rgb, face: face, paper: paper);
   BookStyle withColor(CoverScheme next, {int? custom}) =>
-      (cover: cover, scheme: next, rgb: custom, face: face);
+      (cover: cover, scheme: next, rgb: custom, face: face, paper: paper);
   BookStyle withFace(BodyFace next) =>
-      (cover: cover, scheme: scheme, rgb: rgb, face: next);
+      (cover: cover, scheme: scheme, rgb: rgb, face: next, paper: paper);
+  BookStyle withPaper(BodyPaper next) =>
+      (cover: cover, scheme: scheme, rgb: rgb, face: face, paper: next);
+  BookStyle withBodyOf(BookStyle other) => (
+    cover: cover,
+    scheme: scheme,
+    rgb: rgb,
+    face: other.face,
+    paper: other.paper,
+  );
 
   Json toJson() => {
     'cover': cover,
     'scheme': scheme.name,
     'rgb': rgb,
     'face': face.name,
+    if (paper != BodyPaper.none) 'paper': paper.name,
   };
 }
 
@@ -557,6 +596,9 @@ class BookPage {
     BodyFace face = BodyFace.kai,
     bool edition = false,
   }) : original = edition ? _original(json, result) : null,
+       paper = !edition && result['part'] != BookPart.cover.name
+           ? BodyPaper.values.byName(result['paper'] as String? ?? 'none')
+           : BodyPaper.none,
        face = edition || result['part'] == BookPart.cover.name
            ? BodyFace.kai
            : face,
@@ -639,6 +681,9 @@ class BookPage {
 
   final BookPart part;
   final OriginalPage? original;
+  final BodyPaper paper;
+  // Attached on the UI isolate only for textured pages. Owned by Engine.
+  late final ui.Image paperImage;
   final BodyFace face;
   final int index;
   final double width;

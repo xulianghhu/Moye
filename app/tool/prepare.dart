@@ -123,6 +123,12 @@ void main(List<String> arguments) {
     'InkHarborSerif.ttf',
     'InkHarborSerif.bin',
     'ChironSung-OFL.txt',
+    'InkRiverTC.ttf',
+    'InkRiverTC.bin',
+    'GenRyu-OFL.txt',
+    'InkPearl.ttf',
+    'InkPearl.bin',
+    'Huninn-OFL.txt',
   }) {
     if (!files.contains(name) && output(name).existsSync()) {
       output(name).deleteSync();

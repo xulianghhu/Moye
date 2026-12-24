@@ -59,7 +59,8 @@ class Workspace extends StatefulWidget {
         child: Text(
           [
             '添加本地 $documentTypes。可从“更多操作”新建手编稿，用 # 加空格标记标题。空队列中的示例不参与生成。',
-            '用“正文字体”和“输出格式”下拉菜单选字面和整书格式：PDF、EPUB 固定版或 HTML 仿真翻页书。翻页书是一个 .html 文件，用浏览器打开，不作为原稿导入。点“更多配置”在左栏展开排版和配色；窄屏从底栏的“排版设置”进入。',
+            '用“正文字体”和“输出格式”下拉菜单选字面和整书格式：PDF、EPUB 固定版或 HTML 仿真翻页书。翻页书是一个 .html 文件，用浏览器打开，不作为原稿导入。',
+            '桌面点左栏的“更多配置”，窄屏点底栏的“排版设置”。“书页背景”默认无背景，可从七款纸样中点选预览。普通文稿的印刷目录与正文共用同一纸样，不影响封面、保版原页或导航菜单。关闭“自动封面”仍可选纸。',
             '打开文稿后，右键点预览书页或打开“更多操作”，可保存当前封面、目录或正文页的高清 PNG。图片不含选区或高亮，目录会补齐页码。仅 macOS 可直接复制当前页图片。',
             '点“选页合成长图”输入正文页码（例如 1,3-4），不计封面和目录。按页码顺序去重，最多 ${PageImage.maxPages} 页，只生成一张 PNG。保存图片不改变整书的生成状态或输出格式。',
             '初次使用时开启智能排版、简转繁、移除版权页、自动封面，选用朱色句读、半边版心和玄金封面。以后沿用已保存的设置。“恢复默认排版”不改手填题签、校改或输出格式。',
@@ -77,7 +78,7 @@ class Workspace extends StatefulWidget {
             '重开带有效转换标记的墨叶文字 EPUB 时，沿用成书用字，关闭“简转繁”也不能还原转换前的原稿。已转过的早期无标记文字书，请关闭“简转繁”（保留原字），或从原稿重新生成。',
             '“移除版权页”仅在预览和导出时跳过明确识别的独立版权页或章节，不删混排正文或手编稿，不修改原件。原位置被隐藏时转到下一段，书末回到上一段。若整稿被跳过，在“更多配置”中关闭此项，桌面会重试选中的失败稿；移动端请重新添加。',
             '正文字体只替换正文、目录和版心的汉字，封面题签保持全字齊楷。缺字优先用全字齊楷补排，可点“提示 N 项”查看本页和成书的缺字情况。',
-            '“更多配置”中可关闭自动封面或选择配色。点“自定义”，拖动色相、浓淡和明暗看本书白签效果，也可点选常用色或输入色码。点“应用底色”才会保存。',
+            '桌面悬停小样可看名称，收起“更多配置”后左上角仍显示当前组合。触控面板可点小样或下方名称。开启“自动封面”后，在“封面配色”中点“＋”或“自定义”，拖动色相、浓淡和明暗看本书白签效果，也可点选常用色或输入色码。点“应用底色”才会保存。',
             '“编辑题签”只改本书封面，清空标题恢复自动书名，清空署名可隐藏。默认只保存样式和输出格式偏好，不保存文稿、队列或输入路径。',
             if (!mobile) 'Ctrl / ⌘ + O 多选文档，加 Shift 选择文件夹。也可拖入文件和文件夹，子文件夹会一起扫描。Delete 移除选中的文稿。',
             '点击题签进入印刷目录。智能排版可为分卷长稿生成总目和分目。在总目点卷名进入分目，点下方朱色页码或“待排”直达正文；没有分目的卷和普通篇目点整栏均可进入正文。',
@@ -95,7 +96,7 @@ class Workspace extends StatefulWidget {
               '扫描文档或生成时，关闭窗口会先等待扫描结束或请求停止生成。扫描中的新稿不会加入队列。看到提示后再次关闭即可退出。',
               '选好保存位置后，点“保存到”旁的文件夹图标或名称即可打开文件夹，无需先生成。窄窗口可在“排版设置”或“导出”中分别打开或更改保存位置。',
               '勾选“下次沿用”只记住所选的保存文件夹。取消勾选立即清除记录，本次仍可使用。文件夹不可用或授权失效时，请点“更改…”重新选择。',
-              '“统一队列样式”将选中稿的排版和封面样式应用到整批；题签文字和正文校改仍按书保留。保版成书只接收封面开关与配色，以保版成书为准时也只统一这两项。',
+              '“统一队列样式”将选中稿的排版、书页背景和封面样式应用到整批；题签文字和正文校改仍按书保留。保版成书只接收“自动封面”和“封面配色”，以保版成书为准时也只统一这两项。',
               '双击已生成的行打开成品，右键或点行尾状态定位文件。旧文件不会被覆盖。',
             ] else
               '在底栏切换文稿或打开设置。导出时在系统面板保存或分享选中的一份。',
@@ -305,13 +306,14 @@ class _WorkspaceState extends State<Workspace> {
       _previewWarnings = preview?.warnings ?? const [];
       _loadingPage = preview?.loading;
     }
-    final sameLeafNewFace =
+    final sameLeafNewStyle =
         reader.book == _previousBook &&
         page != null &&
         page.part == _previousPage?.part &&
         page.index == _previousPage?.index &&
-        page.face != _previousPage?.face;
-    if (!sameLeafNewFace) _transform.value = Matrix4.identity();
+        (page.face != _previousPage?.face ||
+            page.paper != _previousPage?.paper);
+    if (!sameLeafNewStyle) _transform.value = Matrix4.identity();
     _previousPage = page;
     _previousBook = reader.book;
   }
@@ -1761,7 +1763,8 @@ class _WorkspaceState extends State<Workspace> {
     child: Column(
       children: [
         enlarged ? _enlargedHeader() : _previewHeader(touch),
-        if (touch && reader.edition == null) LayoutSummary(reader: reader),
+        if (touch && reader.edition == null)
+          LayoutSummary(reader: reader, narrow: true),
         SizedBox(height: enlarged ? 8 : 9),
         if ((touch || enlarged) && reader.busy)
           LinearProgressIndicator(

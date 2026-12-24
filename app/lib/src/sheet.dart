@@ -155,7 +155,16 @@ class SheetPainter extends CustomPainter {
           ..strokeWidth = cover.stroke,
       );
     } else {
-      canvas.drawRect(paper, Paint()..color = const Color(0xffffffff));
+      if (page.paper == BodyPaper.none) {
+        canvas.drawRect(paper, Paint()..color = const Color(0xffffffff));
+      } else {
+        paintImage(
+          canvas: canvas,
+          rect: paper,
+          image: page.paperImage,
+          fit: BoxFit.fill,
+        );
+      }
       _frame(canvas);
     }
     if (sampleTarget != null) {

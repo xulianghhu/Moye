@@ -97,6 +97,9 @@ pub(super) fn write(
         title(publication.session),
         &publication.session.document().author,
     )?;
+    if let Some(jpeg) = publication.paper().jpeg_base64() {
+        writeln!(out, "<style>.leaf svg[data-paper]{{background:url(data:image/jpeg;base64,{jpeg}) center/100% 100% no-repeat}}</style>")?;
+    }
     let pages = publication.pages(|sheet, session| {
         // Each inert data block is independently decodable. Neither the writer
         // nor the viewer needs an expanded tree of the entire book.

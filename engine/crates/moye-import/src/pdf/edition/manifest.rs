@@ -1,5 +1,5 @@
 //! Version 1 checks the immutable part in writer order: compressed page
-//! streams and links, embedded font streams, body bookmarks, then metadata.
+//! streams and links, optional paper, embedded font streams, body bookmarks, then metadata.
 //! The CRC detects mismatched objects, not authorship. The actual page tree,
 //! destinations, reciprocal notes and printed contents must also agree.
 
@@ -101,6 +101,26 @@ impl Manifest {
             if id != self.resources {
                 self.font_set(pdf, id, false)?;
             }
+        }
+        let resources = pdf.get_dictionary(self.resources)?;
+        if resources.has(b"XObject") {
+            let objects = resources.get(b"XObject")?.as_dict()?;
+            let id = objects.get(b"MoyePaper")?.as_reference()?;
+            let image = pdf.get_object(id)?.as_stream()?;
+            if objects.len() != 1
+                || !self.streams.insert(id)
+                || image.content.is_empty()
+                || image.dict.get(b"Subtype")?.as_name()? != b"Image"
+                || image.dict.get(b"Filter")?.as_name()? != b"DCTDecode"
+                || image.dict.get(b"ColorSpace")?.as_name()? != b"DeviceRGB"
+                || image.dict.get(b"BitsPerComponent")?.as_i64()? != 8
+                || image.dict.get(b"Width")?.as_i64()? != 825
+                || image.dict.get(b"Height")?.as_i64()? != 1167
+                || image.dict.get(b"Length")?.as_i64()? != image.content.len() as i64
+            {
+                return Err(INVALID);
+            }
+            self.check.update(&image.content);
         }
         self.font_set(pdf, self.resources, true)
     }

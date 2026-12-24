@@ -25,7 +25,7 @@ use std::process::ExitCode;
 const USAGE: &str = "用法：moye-cli --export [--epub | --html] [--traditional] [--no-cover] \
 [--vermilion | --wood] [--half-rail] [--omit-copyright] [--font=字面 | --font 字面] \
 输出目录 输入文件或文件夹…\n\
-字面：kai（默认）、ming、genryu、wenkai、zhuque、serif、huninn、hei\n\
+字面：kai（默认）、ming、wenkai、zhuque、serif、hei\n\
 默认生成 PDF，--epub 生成定版 EPUB，--html 生成单文件离线翻页书。\n\
 核验通过的墨叶成书 PDF 仅可换签或用 --no-cover 去封面；EPUB 和 HTML 使用原页图版，不重排正文。\n\
 请使用已有输出目录；字库放在程序旁的 resources/fonts/ 或由 MOYE_FONTS_DIR 指定。";

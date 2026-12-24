@@ -1,8 +1,8 @@
-# 墨叶 1.6.0 回归与长书验收
+# 墨叶 1.6.1 回归与长书验收
 
 以下命令从仓库根目录执行。**基础回归、精细排版、旧版差分、文件联调、单次编辑、批量编辑与章篇接排、完整成书分别验收**，不能用其中一份代替其他项。脚本不下载字库、不修改样本；库未找到、ABI 不符、操作不支持或断言失败均非零退出。
 
-1.6.0（构建 19）的工作区各 `moye-*` 包应同为 `1.6.0`，Flutter 为 `1.6.0+19`，动态库仍返回 ABI 1。下文带提交号的实测记录只对应当时的修订，不作为当前版本的性能或实机验收结论。
+1.6.1（构建 20）的工作区各 `moye-*` 包应同为 `1.6.1`，Flutter 为 `1.6.1+20`，动态库仍返回 ABI 1。下文带提交号的实测记录只对应当时的修订，不作为当前版本的性能或实机验收结论。
 
 ## 1. 构建与基础回归
 
@@ -48,7 +48,7 @@ python3 tests/compare_legacy.py -v
 
 ## 3. 文件与编辑联调
 
-先按第 1 节构建同一版本的桥和 CLI。默认从 `resources/samples/` 和 `resources/fonts/` 读取样稿和字库，也可将 `MOYE_FONTS_DIR` 直接指向备齐八款正文字面、扩展字 `InkLeafExt.ttf` 和刻本符号 `InkWood.ttf` 的目录。详见[字体来源](../resources/licenses/字体来源.txt)。[InkStops](../tests/fixtures/InkStops.ttf) 只用于 Rust 字库回退测试，不加入应用资源。
+先按第 1 节构建同一版本的桥和 CLI。默认从 `resources/samples/` 和 `resources/fonts/` 读取样稿和字库，也可将 `MOYE_FONTS_DIR` 直接指向备齐六款正文字面、扩展字 `InkLeafExt.ttf` 和刻本符号 `InkWood.ttf` 的目录。详见[字体来源](../resources/licenses/字体来源.txt)。[InkStops](../tests/fixtures/InkStops.ttf) 只用于 Rust 字库回退测试，不加入应用资源。
 
 建议在独立 Python 环境预装验证依赖。CLI 实书验收仅需 PyMuPDF；EPUB 图像比较另需 Pillow、Playwright 和 Chromium。已有本机 Chrome 可用 `export MOYE_BROWSER_CHANNEL=chrome` 代替浏览器安装命令。基础回归和长书基准不依赖这些工具。
 
@@ -57,9 +57,13 @@ python3 -m pip install 'PyMuPDF==1.26.5' 'Pillow==11.3.0' 'playwright==1.55.0'
 python3 -m playwright install chromium
 ```
 
-[独立 CLI 验收](../tests/accept_cli.py) 调用 `engine/target/release/` 中的 `moye-cli`。在临时目录合成 TXT、DOCX、EPUB、PDF 和无保护的 MOBI7 / KF8（含合订本），检查混合输入、八款字面、80 卷半版与目录回跳、跨章注释、受限和损坏文件拒收、重试不覆盖成品。无需 calibre 或旧应用。
+[独立 CLI 验收](../tests/accept_cli.py) 调用 `engine/target/release/` 中的 `moye-cli`。在临时目录合成 TXT、DOCX、EPUB、PDF 和无保护的 MOBI7 / KF8（含合订本），检查混合输入、六款字面、80 卷半版与目录回跳、跨章注释、受限和损坏文件拒收、重试不覆盖成品。无需 calibre 或旧应用。
 
-升级旧试用版时，在已有缓存和空目录分别运行 [Flutter 资源准备](../app/README.md#准备与运行)，确认八款正文及两个辅助字库、索引和许可相同，已移除字面的缓存不留在包内。核对旧字体偏好迁移后版式、配色及格式不变；显式请求旧字体的 CLI 和桥应拒绝写出。
+升级旧试用版时，在已有缓存和空目录分别运行 [Flutter 资源准备](../app/README.md#准备与运行)，确认六款正文及两个辅助字库、索引和许可相同，已移除字面的缓存不留在包内。核对旧字体偏好迁移后版式、配色及格式不变；显式请求旧字体的 CLI 和桥应拒绝写出。
+
+设置面板验收：桌面“标点”和“版心”同排，“原样／朱点”“完整／半边”悬停及读屏显示全称，窄屏或大字时分行显示全称。检查键盘切换、禁用和独立选中状态，右下角恢复默认值。“封面配色”和“书页背景”各八项按列对齐，桌面左置标题、小样悬停显示名称，触控面板两行各四项、图下名称也可点。核对当前组合在换书、收起配置、自定义和恢复后同步，窄窗不挤掉操作。关闭自动封面仍可选纸，保版成书不显示选纸控件。
+
+书页背景验收：同一稿件依次选无背景、玉版宣、竹纸、旧藏本、青山笺、洒金笺、薛涛笺、松花笺，再恢复无背景。核对总目、分目、续页及目录与正文对开，换纸不跳页。检查青山笺、洒金笺的天头与中缝，对照预览、单页 PNG、正文长图、PDF、EPUB、HTML，确认墨字、朱点、目录热区、注号与朱色页码不变。封面、导航菜单不铺纸纹，保版换签不叠加背景。长稿检查单个 PDF 图像对象、单份 EPUB `paper.jpg` 和单条 HTML 内联纸纹；无背景时三者皆无。
 
 Kindle 用例核对封面署名、两级书签与印刷目录落点、去除重复目录及可选版权页；另将截断文件、非 BOOKMOBI 容器和任一版本带保护标记的书单独成批，检查标准错误和空输出目录。[Rust 导入回归](../engine/crates/moye-import/tests/kindle.rs)另覆盖 PalmDOC、HUFF/CDIC、KF8 分片及导航索引。
 

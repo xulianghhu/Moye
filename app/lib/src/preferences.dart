@@ -38,6 +38,7 @@ class Preferences {
     if (layout is! Json || !layout.keys.any(base.containsKey)) throw invalid;
     final saved = {
       ...defaults._toJson(),
+      'paper': BodyPaper.none.name,
       ...data,
       'layout': {...base, ...layout},
     };
@@ -55,16 +56,24 @@ class Preferences {
       'scheme': final String scheme,
       'rgb': final int? rgb,
       'face': final String faceName,
+      'paper': final String paperName,
       'format': final String format,
     }) {
       final color = CoverScheme.values.asNameMap()[scheme];
+      final paper = switch (paperName) {
+        'celadon' => BodyPaper.qingshan,
+        'hemp' => BodyPaper.sajin,
+        _ => BodyPaper.values.asNameMap()[paperName],
+      };
       final face = switch (faceName) {
         'iansui' => BodyFace.wenkai,
-        'sung' => BodyFace.serif,
+        'sung' || 'genryu' => BodyFace.serif,
+        'huninn' => BodyFace.hei,
         _ => BodyFace.values.asNameMap()[faceName],
       };
       final output = BookFormat.values.asNameMap()[format];
       if (color != null &&
+          paper != null &&
           face != null &&
           output != null &&
           (rgb == null || rgb >= 0 && rgb <= 0xffffff) &&
@@ -84,7 +93,13 @@ class Preferences {
             traditional: traditional,
             omitCopyright: omitCopyright,
           ),
-          style: (cover: cover, scheme: color, rgb: rgb, face: face),
+          style: (
+            cover: cover,
+            scheme: color,
+            rgb: rgb,
+            face: face,
+            paper: paper,
+          ),
           format: output,
         );
       }

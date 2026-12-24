@@ -1,6 +1,6 @@
 # Rust 接口与桥协议 v1
 
-墨叶 `1.6.0`（构建 19）沿用 **ABI 1**。产品版本、桥协议和[成书保版](#成书保版)中的 PDF 格式标记相互独立；旧创建者标识里的 `1.6` 不是本版产品号。
+墨叶 `1.6.1`（构建 20）沿用 **ABI 1**。产品版本、桥协议和[成书保版](#成书保版)中的 PDF 格式标记相互独立；旧创建者标识里的 `1.6` 不是本版产品号。
 
 入口：[共享类型](../engine/crates/moye-model/src/lib.rs) · [会话](../engine/crates/moye-layout/src/lib.rs) · [C 头文件](../engine/crates/moye-bridge/include/moye.h)。从仓库根目录运行 `cargo build --manifest-path engine/Cargo.toml --release --locked -p moye-bridge`。库名 `moye_bridge`，桌面及 Android 使用对应目标的 `.dll`、`.dylib` 或 `.so`；iOS 链接对应架构的静态库并保留三个导出符号。宿主负责平台构建和装载，Rust 不依赖 Flutter。
 
@@ -122,8 +122,10 @@ Rust `LayoutSession::sample_pages()` 返回 `SamplePages`，各类为 `Option<Sa
 
 - `cover:false` 不出封面，仍有印刷目录。`scheme` 可用 `gold`、`pine`、`indigo`、`sandalwood`、`celadon`、`paper`、`cinnabar`；`rgb` 可用整数 0–16777215（`0xRRGGBB`）自定底色，优先于色版，配白签。
 - `title`、`author` 只改封面题签，省略或 `null` 恢复自动值；空标题走自动，空署名隐藏。每项至多 4096 UTF-8 字节，不含控制字符。无效类型、未知字段返回 `invalid_request`；非法颜色范围或题签文本返回 `invalid_options`。
-- `face` 对应 `moye_export::BodyFace`，只切换封面以外的汉字字面（含目录、版心），不改变页号或字素坐标。`book_page` 不传字库文件，宿主按请求所选字面绘制；题签和非汉字仍用默认字库，`wood` 优先。小写取值和 `.ttf` 文件名分别为 `kai` → `InkLeaf`、`ming` → `InkColumnOne`、`genryu` → `InkRiverTC`、`wenkai` → `InkCloudTC`、`zhuque` → `InkVermilion`、`serif` → `InkSerifTC`、`huninn` → `InkPearl`、`hei` → `InkHarborSans`。
-- 仅工作台读取旧偏好时将 `iansui` 迁移为 `wenkai`、`sung` 迁移为 `serif`。显式指定这两个旧值或其他未知字面时，桥返回 `invalid_request`，CLI 返回退出码 `2`。这与有效字面缺字时的补排不同。
+- `face` 对应 `moye_export::BodyFace`，只切换封面以外的汉字字面（含目录、版心），不改变页号或字素坐标。`book_page` 不传字库文件，宿主按请求所选字面绘制；题签和非汉字仍用默认字库，`wood` 优先。小写取值和 `.ttf` 文件名分别为 `kai` → `InkLeaf`、`ming` → `InkColumnOne`、`wenkai` → `InkCloudTC`、`zhuque` → `InkVermilion`、`serif` → `InkSerifTC`、`hei` → `InkHarborSans`。
+- 仅工作台读取旧偏好时将 `iansui` 迁移为 `wenkai`、`sung` 和 `genryu` 迁移为 `serif`、`huninn` 迁移为 `hei`。显式指定这些旧值或其他未知字面时，桥返回 `invalid_request`，CLI 返回退出码 `2`。这与有效字面缺字时的补排不同。
+- 可选 `book.paper` 对应 `moye_export::BodyPaper`：`none`（缺省，无背景）、`xuan`（玉版宣）、`bamboo`（竹纸）、`aged`（旧藏本）、`qingshan`（青山笺）、`sajin`（洒金笺）、`xuetao`（薛涛笺）、`songhua`（松花笺）。旧纸样名 `celadon`、`hemp` 分别按 `qingshan`、`sajin` 读取，输出新名称。封面 `scheme` 独立，`celadon` 仍为青瓷。普通稿的 `contents`（总目、分目及续页）与 `body` 共用此选项，有纸纹时在 `book_page` 结果中返回同名 `paper`；不传位图，不改变字形、分页或链接。封面和原页保版不返回此字段。未知取值报 `invalid_request`。
+- `{"op":"paper_texture","paper":"bamboo"}` 无需会话，返回 `{"jpeg_base64":"…"}`，为该款 825 × 1167 RGB JPEG。`none` 返回 `jpeg_base64:null`。宿主按款缓存，铺满整页后再绘制版框、字迹和装饰。保版原页不叠加纸样。
 - `part` 为 `cover`、`contents`、`body` 之一。每一部的 `index`、`page.index`、`progress` 均在该部内从 0 计页，越界 `page:null`；无封面时该部共 0 页。`progress` 操作始终查正文。点击 `links` 中的 `{x,y,width,height,part,index}` 按目标分部重新取页，矩形为左上角 pt。
 - `automatic_slip:{title,author}` 为未覆盖的自动题签；`cover` 只在封面有值，含实际 `title,author`、不透明 RGB 整数 `rgb,paper,ink`（底、签、墨）及签框 `x,y,width,height,stroke_width`（pt）。新签固定在 `(54,56)`，宽 95、高 472 pt；短题在签纸上部疏排，七字起恢复常规间距，长题在框内缩字、换列。署名靠下，空间不足时先收紧题名的额外间隔。先画底和签框，再按 `page.glyphs` 给出的字位绘制，不重算间距。非封面先画版框，再画 `page.glyphs` 和 `decorations`（目录页码和版心字形）。半版从目录开始计奇偶，`verso:true` 版心在右；直接用已平移坐标，不要二次移位。
 - 正文的 `decorations` 依次含自动书名、篇名、可选的朱色体裁或小节名、叶码。[半版题记](typography.md#成书版心)取正面，`links` 仍按本页返回。朱色层名不是栏内 `stamps`，不另生成书签或样页；不要用装饰字的 `source` 查原文。

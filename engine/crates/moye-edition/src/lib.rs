@@ -97,6 +97,7 @@ pub fn preview(
     Ok(EditionPage {
         preview: BookPreview {
             part,
+            paper: Default::default(),
             page: original_index.map(|_| Page {
                 index,
                 width: 550.,

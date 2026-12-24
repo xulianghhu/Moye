@@ -1,4 +1,4 @@
-墨叶 1.6.0 字体来源和授权
+墨叶 1.6.1 字体来源和授权
 
 源码仓库中，应用字库位于 resources/fonts/，许可及本说明位于 resources/licenses/，制备脚本位于 tools/。
 InkStops 为墨叶自绘的三个竖排句读符号（句号、逗号、顿号），仅用于字体回退测试，见 tests/fixtures/InkStops.ttf 和 tools/stops.py。
@@ -9,8 +9,6 @@ InkWood 为墨叶自绘的刻本句读与结构符号，生成源码见 tools/wo
 采用 SIL Open Font License 1.1 的衍生字体及所附许可：
 • InkLeaf / InkLeafExt：全字齊楷，TW-Kai-Aligned 1.0.3，OFL.txt。
   https://www.npmjs.com/package/@xiao-xue-seng/tw-kai-aligned
-• InkRiverTC：源流明體 2 TC 丹版，GenRyuMin2TC-R.otf，2.100，GenRyu-OFL.txt。
-  https://github.com/ButTaiwan/genryu-font/releases/tag/v2.100
 • InkCloudTC：霞鶩文楷 TC，LXGWWenKaiTC-Regular.ttf，1.530，LXGW-OFL.txt。
   Copyright 2020 The Klee Project Authors (https://github.com/fontworks-fonts/Klee)
   https://github.com/lxgw/LxgwWenKaiTC/releases/tag/v1.530
@@ -20,10 +18,7 @@ InkWood 为墨叶自绘的刻本句读与结构符号，生成源码见 tools/wo
   Copyright 2017–2024 Adobe, with Reserved Font Name 'Source'.
   https://github.com/adobe-fonts/source-han-serif/tree/2.003R/OTF/TraditionalChinese
 
-以下两款同样采用 SIL OFL 1.1。使用 Google Fonts 完整桌面版 Regular（400）制备，不是网页分片或样张子集。重建时请将下载文件保存为对应的原文件名，使用 tools/columns.py 旋转并更名。原始版权声明分别保留在许可文本和衍生字体中。
-• InkPearl：粉圓，Huninn-Regular.ttf，1.003，Huninn-OFL.txt。
-  https://github.com/justfont/Huninn
-  https://fonts.gstatic.com/s/huninn/v9/OpNNnoINg9bQ4xkpjiHQjittXw.ttf
+以下字库同样采用 SIL OFL 1.1。使用 Google Fonts 完整桌面版 Regular（400）制备，不是网页分片或样张子集。重建时请将下载文件保存为对应的原文件名，使用 tools/columns.py 旋转并更名。原始版权声明保留在许可文本和衍生字体中。
 • InkHarborSans：昭源黑體，ChironHeiHK-Regular.ttf，2.530，ChironHei-OFL.txt。
   https://github.com/chiron-fonts/chiron-hei-hk
   https://fonts.gstatic.com/s/chironheihk/v7/wXK-E3MSr44vpVKPvzqVJaxhp3w7QQhPNY163lJtr18MkTEyjPI0.ttf

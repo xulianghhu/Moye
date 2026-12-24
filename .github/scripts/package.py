@@ -19,18 +19,36 @@ def require_file(path):
 
 def verify_assets(names, read):
     # Flutter percent-encodes non-ASCII asset keys on some platforms.
-    assets = {unquote(name.split("/")[-1]): name for name in names
-              if "/flutter_assets/assets/book/" in name}
+    assets = {}
+    papers = {}
+    for name in names:
+        if "/flutter_assets/assets/book/" in name:
+            assets[unquote(name.split("/")[-1])] = name
+        elif "/flutter_assets/assets/papers/" in name and not name.endswith("/"):
+            papers[name.split("/")[-1]] = name
+    thumbnails = {p.with_suffix(".png").name for p in Path("resources/papers").glob("*.jpg")}
+    if not thumbnails or set(papers) != thumbnails:
+        raise SystemExit(f"Missing or unexpected paper thumbnails: {sorted(set(papers) ^ thumbnails)}")
+    for name, path in papers.items():
+        source = Path("app/assets/papers") / name
+        require_file(source)
+        if read(path) != source.read_bytes():
+            raise SystemExit(f"Different paper thumbnail: {name}")
     prepared = Path("app/assets/book")
     fonts = list(Path("resources/fonts").glob("*.ttf"))
     expected = [*fonts, *Path("resources/licenses").glob("*.txt"),
                 Path("engine/licenses/THIRD-PARTY.txt"), Path("resources/icons/InkLeaf.png"),
                 *(prepared / font.with_suffix(".bin").name for font in fonts)]
+    stale = {name for name in assets if name.endswith((".ttf", ".bin", "-OFL.txt"))} - {
+        source.name for source in expected
+    }
+    if stale:
+        raise SystemExit(f"Unexpected cached font assets: {sorted(stale)}")
     for source in expected:
         require_file(source)
         if source.name not in assets or read(assets[source.name]) != source.read_bytes():
             raise SystemExit(f"Missing or different asset: {source.name}")
-    print(f"Verified {len(fonts)} fonts and {len(expected) - len(fonts)} other assets")
+    print(f"Verified {len(fonts)} fonts, {len(papers)} paper thumbnails and {len(expected) - len(fonts)} other assets")
 
 
 def verify_zip(path, platform, root):

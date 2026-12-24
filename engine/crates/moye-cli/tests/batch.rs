@@ -279,6 +279,8 @@ fn malformed_arguments_are_distinct_from_an_empty_batch() {
         &["--font=invalid", ".", "."],
         &["--font=iansui", ".", "."],
         &["--font", "sung", ".", "."],
+        &["--font=genryu", ".", "."],
+        &["--font", "huninn", ".", "."],
         &["--unknown", ".", "."],
         &["--epub", "--html", ".", "."],
         &["--html", "--epub", ".", "."],

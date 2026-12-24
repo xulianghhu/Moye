@@ -10,11 +10,19 @@ import 'sheet.dart';
 String _hex(int rgb) =>
     '#${rgb.toRadixString(16).padLeft(6, '0').toUpperCase()}';
 
-class CoverChip extends StatelessWidget {
-  const CoverChip({super.key, required this.rgb, required this.paper});
+class PaletteChip extends StatelessWidget {
+  const PaletteChip({super.key, required this.rgb, this.slip, this.texture});
+
+  PaletteChip.paper(BodyPaper paper, {super.key})
+    : rgb = paper.swatch,
+      slip = null,
+      texture = paper == BodyPaper.none
+          ? null
+          : AssetImage('assets/papers/${paper.name}.png');
 
   final int rgb;
-  final int paper;
+  final int? slip;
+  final AssetImage? texture;
 
   @override
   Widget build(BuildContext context) => Container(
@@ -23,19 +31,49 @@ class CoverChip extends StatelessWidget {
     alignment: Alignment.topLeft,
     decoration: BoxDecoration(
       color: Color(0xff000000 | rgb),
+      image: texture == null
+          ? null
+          : DecorationImage(image: texture!, fit: BoxFit.cover),
       border: Border.all(color: const Color(0x22000000)),
       borderRadius: BorderRadius.circular(3),
     ),
-    child: Container(
-      width: 5,
-      height: 13,
-      margin: const EdgeInsets.only(top: 2, left: 3),
-      decoration: BoxDecoration(
-        color: Color(0xff000000 | paper),
-        border: Border.all(color: const Color(0x66000000), width: .5),
-      ),
-    ),
+    child: slip == null
+        ? null
+        : Container(
+            width: 5,
+            height: 13,
+            margin: const EdgeInsets.only(top: 2, left: 3),
+            decoration: BoxDecoration(
+              color: Color(0xff000000 | slip!),
+              border: Border.all(color: const Color(0x66000000), width: .5),
+            ),
+          ),
   );
+}
+
+class PaletteGrid extends StatelessWidget {
+  const PaletteGrid({super.key, required this.touch, required this.children});
+
+  final bool touch;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final columns = touch ? 4 : 8;
+    return Column(
+      spacing: 6,
+      children: [
+        for (var i = 0; i < children.length; i += columns)
+          Row(
+            spacing: touch ? 3 : 0,
+            children: [
+              for (final child in children.skip(i).take(columns))
+                Expanded(child: child),
+            ],
+          ),
+      ],
+    );
+  }
 }
 
 class CoverPalette extends StatelessWidget {
@@ -55,68 +93,82 @@ class CoverPalette extends StatelessWidget {
     final style = reader.publication.style;
     final color = style.rgb ?? style.scheme.swatch;
     final enabled = !reader.busy && reader.visiblePage != null;
-    return LayoutBuilder(
-      builder: (context, box) {
-        final count = touch ? 4 : 8;
-        final width = (box.maxWidth - 3 * (count - 1)) / count;
-        return Wrap(
-          spacing: 3,
-          runSpacing: 6,
-          children: [
-            for (final scheme in CoverScheme.values)
-              _Swatch(
-                label: scheme.label,
-                width: width,
-                rgb: scheme.swatch,
-                paper: scheme.slipColor,
-                selected: style.rgb == null && style.scheme == scheme,
-                onTap: enabled
-                    ? () => reader.setStyle(style.withColor(scheme))
-                    : null,
-              ),
-            _Swatch(
-              label: '自定义',
-              width: width,
-              rgb: color,
-              selected: style.rgb != null,
-              onTap: !enabled
-                  ? null
-                  : () async {
-                      final book = reader.book;
-                      final rgb = await showDialog<int>(
-                        context: context,
-                        builder: (_) => _ColorDialog(color, reader, fonts),
-                      );
-                      if (context.mounted &&
-                          rgb != null &&
-                          reader.book == book) {
-                        await reader.setStyle(
-                          style.withColor(style.scheme, custom: rgb),
-                        );
-                      }
-                    },
-            ),
-          ],
-        );
-      },
+    return PaletteGrid(
+      touch: touch,
+      children: [
+        for (final scheme in CoverScheme.values)
+          PaletteSwatch.cover(
+            label: scheme.label,
+            showLabel: touch,
+            rgb: scheme.swatch,
+            paper: scheme.slipColor,
+            selected: style.rgb == null && style.scheme == scheme,
+            onTap: enabled
+                ? () => reader.setStyle(style.withColor(scheme))
+                : null,
+          ),
+        PaletteSwatch.cover(
+          label: '自定义',
+          showLabel: touch,
+          custom: true,
+          rgb: color,
+          selected: style.rgb != null,
+          onTap: !enabled
+              ? null
+              : () async {
+                  final book = reader.book;
+                  final rgb = await showDialog<int>(
+                    context: context,
+                    builder: (_) => _ColorDialog(color, reader, fonts),
+                  );
+                  if (context.mounted && rgb != null && reader.book == book) {
+                    await reader.setStyle(
+                      style.withColor(style.scheme, custom: rgb),
+                    );
+                  }
+                },
+        ),
+      ],
     );
   }
 }
 
-class _Swatch extends StatelessWidget {
-  const _Swatch({
+class PaletteSwatch extends StatelessWidget {
+  PaletteSwatch.cover({
+    super.key,
     required this.label,
-    this.width,
-    required this.rgb,
-    this.paper = 0xffffff,
+    required int rgb,
+    int paper = 0xffffff,
+    this.showLabel = true,
+    bool custom = false,
     required this.selected,
     required this.onTap,
-  });
+  }) : chip = custom && !showLabel
+           ? const SizedBox(
+               width: 30,
+               height: 20,
+               child: CustomPaint(
+                 painter: _CustomColorBorder(),
+                 child: Icon(Icons.add, size: 17),
+               ),
+             )
+           : PaletteChip(rgb: rgb, slip: paper),
+       tooltip = '$label · ${_hex(rgb)}';
+
+  PaletteSwatch.paper({
+    super.key,
+    required BodyPaper paper,
+    required this.showLabel,
+    required this.selected,
+    required this.onTap,
+  }) : label = paper.label,
+       chip = PaletteChip.paper(paper),
+       tooltip = paper.label;
 
   final String label;
-  final double? width;
-  final int rgb;
-  final int paper;
+  final Widget chip;
+  final bool showLabel;
+  final String tooltip;
   final bool selected;
   final VoidCallback? onTap;
 
@@ -124,15 +176,17 @@ class _Swatch extends StatelessWidget {
   Widget build(BuildContext context) {
     final ink = Theme.of(context).colorScheme.primary;
     return Semantics(
+      label: showLabel ? null : label,
       button: true,
+      enabled: onTap != null,
       selected: selected,
       child: Tooltip(
-        message: '$label · ${_hex(rgb)}',
+        message: tooltip,
+        excludeFromSemantics: !showLabel || tooltip == label,
         child: InkWell(
           onTap: onTap,
           borderRadius: BorderRadius.circular(5),
           child: SizedBox(
-            width: width,
             height: 44,
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -146,22 +200,23 @@ class _Swatch extends StatelessWidget {
                       width: 1.5,
                     ),
                   ),
-                  child: CoverChip(rgb: rgb, paper: paper),
+                  child: chip,
                 ),
-                Flexible(
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      label,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: selected
-                            ? FontWeight.w600
-                            : FontWeight.normal,
+                if (showLabel)
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: selected
+                              ? FontWeight.w600
+                              : FontWeight.normal,
+                        ),
                       ),
                     ),
                   ),
-                ),
               ],
             ),
           ),
@@ -169,6 +224,29 @@ class _Swatch extends StatelessWidget {
       ),
     );
   }
+}
+
+class _CustomColorBorder extends CustomPainter {
+  const _CustomColorBorder();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = RRect.fromRectAndRadius(
+      (Offset.zero & size).deflate(.5),
+      const Radius.circular(3),
+    );
+    canvas.drawRRect(rect, Paint()..color = Colors.white);
+    final edge = (Path()..addRRect(rect)).computeMetrics().first;
+    final stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..color = const Color(0xff90aaa1);
+    for (double x = 0; x < edge.length; x += 5) {
+      canvas.drawPath(edge.extractPath(x, x + 3), stroke);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_CustomColorBorder oldDelegate) => false;
 }
 
 class _ColorDialog extends StatefulWidget {
@@ -335,7 +413,7 @@ class _ColorDialogState extends State<_ColorDialog> {
             children: [
               for (final color in _colors.entries)
                 Expanded(
-                  child: _Swatch(
+                  child: PaletteSwatch.cover(
                     label: color.key,
                     rgb: color.value,
                     selected: rgb == color.value,

@@ -2,14 +2,57 @@ use crate::cover::{inscription, letters};
 use crate::{
     automatic_slip, title, BodyFace, Cover, CoverScheme, ExportControl, ExportError, Result,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use moye_layout::LayoutSession;
 use moye_model::{Block, Document, Glyph, LayoutOptions, LayoutProgress, Page, SourcePosition};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyPaper {
+    #[default]
+    None,
+    Xuan,
+    Bamboo,
+    Aged,
+    #[serde(alias = "celadon")]
+    Qingshan,
+    #[serde(alias = "hemp")]
+    Sajin,
+    Xuetao,
+    Songhua,
+}
+
+impl BodyPaper {
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+
+    pub(super) fn jpeg(self) -> Option<&'static [u8]> {
+        Some(match self {
+            Self::None => return None,
+            Self::Xuan => include_bytes!("../../../../resources/papers/xuan.jpg"),
+            Self::Bamboo => include_bytes!("../../../../resources/papers/bamboo.jpg"),
+            Self::Aged => include_bytes!("../../../../resources/papers/aged.jpg"),
+            Self::Qingshan => include_bytes!("../../../../resources/papers/qingshan.jpg"),
+            Self::Sajin => include_bytes!("../../../../resources/papers/sajin.jpg"),
+            Self::Xuetao => include_bytes!("../../../../resources/papers/xuetao.jpg"),
+            Self::Songhua => include_bytes!("../../../../resources/papers/songhua.jpg"),
+        })
+    }
+
+    /// Shared by the offline reader and hosts requesting a texture once per style.
+    pub fn jpeg_base64(self) -> Option<String> {
+        self.jpeg().map(|data| STANDARD.encode(data))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BookOptions {
     pub face: BodyFace,
+    #[serde(skip_serializing_if = "BodyPaper::is_none")]
+    pub paper: BodyPaper,
     pub cover: bool,
     pub scheme: CoverScheme,
     /// Custom 0xRRGGBB background with a white slip, overriding the preset.
@@ -23,6 +66,7 @@ impl Default for BookOptions {
     fn default() -> Self {
         Self {
             face: BodyFace::default(),
+            paper: BodyPaper::None,
             cover: true,
             scheme: CoverScheme::default(),
             rgb: None,
@@ -66,6 +110,8 @@ pub struct PendingBookLink {
 #[derive(Debug, Serialize)]
 pub struct BookPreview {
     pub part: BookPart,
+    #[serde(skip_serializing_if = "BodyPaper::is_none")]
+    pub paper: BodyPaper,
     pub page: Option<Page>,
     pub progress: LayoutProgress,
     pub cover: Option<Cover>,
@@ -81,6 +127,7 @@ impl BookPreview {
     pub(super) fn new(part: BookPart, page: Option<Page>, progress: LayoutProgress) -> Self {
         Self {
             part,
+            paper: BodyPaper::None,
             page,
             progress,
             cover: None,
@@ -132,6 +179,7 @@ struct Overview {
 /// printable outline ordinal, even when repeated on a volume overview.
 pub struct BookPlan {
     layout: LayoutOptions,
+    pub(super) paper: BodyPaper,
     blocks: usize,
     running_title: String,
     cover: Option<Cover>,
@@ -206,6 +254,7 @@ impl BookPlan {
         )?;
         Ok(Self {
             layout,
+            paper: options.paper,
             blocks: document.blocks.len(),
             running_title: slip.title,
             cover,
@@ -314,6 +363,7 @@ impl BookPlan {
         let Some(page) = &mut preview.page else {
             return Ok(preview);
         };
+        preview.paper = self.paper;
         let folded = self.layout.half_rail;
         // A cover is separate. The last recto of the index may be the first
         // leaf of the body. Translate only the column origins, never the text.
@@ -681,10 +731,15 @@ fn folded_volume_index_keeps_wrapped_titles_and_standalone_roots_addressable() {
         ..Default::default()
     };
     let mut session = LayoutSession::new_with_chapter_flow(doc, options, true).unwrap();
-    let mut plan = BookPlan::new(&session, &BookOptions::default()).unwrap();
+    let book = BookOptions {
+        paper: BodyPaper::Xuan,
+        ..Default::default()
+    };
+    let mut plan = BookPlan::new(&session, &book).unwrap();
     let front = plan
         .preview(&mut session, BookPart::Contents, 0, true)
         .unwrap();
+    assert_eq!(front.paper, book.paper);
     let pending = front.pending_links.unwrap();
     assert_eq!(
         front.links.iter().map(|l| l.index).collect::<Vec<_>>(),
@@ -701,6 +756,7 @@ fn folded_volume_index_keeps_wrapped_titles_and_standalone_roots_addressable() {
         let view = plan
             .preview(&mut session, BookPart::Contents, index, true)
             .unwrap();
+        assert_eq!(view.paper, book.paper);
         let page = view.page.unwrap();
         let mut links = view.pending_links.unwrap().into_iter();
         for column in page.glyphs.chunk_by(|a, b| a.column == b.column) {
@@ -722,6 +778,7 @@ fn folded_volume_index_keeps_wrapped_titles_and_standalone_roots_addressable() {
     assert_eq!(wrapped, format!("　　{long}"));
     assert_eq!(session.progress().ready_pages, 0);
     let first = plan.page(&mut session, BookPart::Body, 0).unwrap();
+    assert_eq!(first.paper, book.paper);
     assert!(!first.verso);
     let section: String = first
         .decorations

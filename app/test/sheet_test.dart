@@ -160,7 +160,7 @@ void main() {
     final engine = await startNativeEngine();
     addTearDown(engine.shutdown);
     const options = LayoutOptions(vermilion: true);
-    const face = BodyFace.huninn;
+    const face = BodyFace.zhuque;
     final book = await engine.open(
       const Manuscript(title: '山川', text: '# 墨葉\n山川。A朙朙𠀀'),
       options,
@@ -176,7 +176,7 @@ void main() {
         expect(preview.loading, isNull);
         expect(preview.warnings, isEmpty);
       } else if (!fonts.available(face)) {
-        expect(preview.warnings.join(), contains('未找到粉圓'));
+        expect(preview.warnings.join(), contains('未找到朱雀仿宋'));
       } else if (part == BookPart.contents) {
         expect(preview.loading, isNotNull);
       } else {
@@ -209,11 +209,11 @@ void main() {
     addTearDown(() => folder.delete(recursive: true));
     await fonts.writeTo(folder, faces: [face, face]);
     expect(
-      await File.fromUri(folder.uri.resolve('InkPearl.ttf')).exists(),
+      await File.fromUri(folder.uri.resolve('InkVermilion.ttf')).exists(),
       fonts.available(face),
     );
     expect(
-      await File.fromUri(folder.uri.resolve('InkRiverTC.ttf')).exists(),
+      await File.fromUri(folder.uri.resolve('InkSerifTC.ttf')).exists(),
       isFalse,
     );
   });

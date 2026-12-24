@@ -10,11 +10,9 @@ from fontTools.ttLib import TTFont
 
 faces = {
     "ming": ("I.Ming-8.10.ttf", "I.Ming-Regular", "InkColumnOne", "IMing-IPA.txt"),
-    "genryu": ("GenRyuMin2TC-R.otf", "GenRyuMin2TC-R", "InkRiverTC", "GenRyu-OFL.txt"),
     "wenkai": ("LXGWWenKaiTC-Regular.ttf", "LXGWWenKaiTC-Regular", "InkCloudTC", "LXGW-OFL.txt"),
     "zhuque": ("ZhuqueFangsong-Regular.ttf", "ZhuqueFangsong-Regular", "InkVermilion", "Zhuque-OFL.txt"),
     "serif": ("SourceHanSerifTC-Regular.otf", "SourceHanSerifTC-Regular", "InkSerifTC", "Adobe-OFL.txt"),
-    "huninn": ("Huninn-Regular.ttf", "Huninn-Regular", "InkPearl", "Huninn-OFL.txt"),
     "hei": ("ChironHeiHK-Regular.ttf", "ChironHeiHK-Regular", "InkHarborSans", "ChironHei-OFL.txt"),
 }
 

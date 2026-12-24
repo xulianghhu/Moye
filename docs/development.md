@@ -1,6 +1,6 @@
 # 墨叶开发指南
 
-**1.6.0（构建 19）** · [首页与下载](../README.md) · [工作台与平台构建](../app/README.md) · [桌面命令行](#桌面命令行) · [格式与版本兼容](#格式与版本兼容) · [维护字体与图标](#维护字体与图标)
+**1.6.1（构建 20）** · [首页与下载](../README.md) · [工作台与平台构建](../app/README.md) · [桌面命令行](#桌面命令行) · [格式与版本兼容](#格式与版本兼容) · [维护字体与图标](#维护字体与图标)
 
 以下命令均从**仓库根目录**执行，示例使用 macOS / Linux 的 shell。`develop/v2` 是集成分支名，不是产品版本号。
 
@@ -54,9 +54,8 @@ engine/target/release/moye-cli --export --html out resources/samples/江南小�
 | 字面 | 正文字体 | 字面 | 正文字体 |
 | --- | --- | --- | --- |
 | `kai`（默认） | 全字齊楷 | `ming` | 一點明體 |
-| `genryu` | 源流明體 TC（丹版） | `wenkai` | 霞鶩文楷 TC |
-| `zhuque` | 朱雀仿宋 | `serif` | 思源宋體 TC |
-| `huninn` | 粉圓 | `hei` | 昭源黑體 |
+| `wenkai` | 霞鶩文楷 TC | `zhuque` | 朱雀仿宋 |
+| `serif` | 思源宋體 TC | `hei` | 昭源黑體 |
 
 可以一次传入多份文件和目录。程序先递归扫描、去重，再逐份写出，同名从 `(2)` 起编号，不覆盖原件或已有成品。成功项写到标准输出，错误写到标准错误；单稿失败不中断后续文件。退出码 `0` 表示全部成功，`1` 表示失败、部分失败或没有可导出的文稿，`2` 表示参数错误。
 
@@ -64,13 +63,13 @@ engine/target/release/moye-cli --export --html out resources/samples/江南小�
 
 `MOYE_FONTS_DIR` 优先，直接指向含 `InkLeaf.ttf` 的目录，不是其上级。未设置时，程序先查找可执行文件旁的 `resources/fonts/`，再兼容旧便携版平铺的 `Resources/`。macOS 包内的 `Contents/MacOS/` 可使用同级的 `Contents/Resources/`。从默认 `engine/target/` 运行时会自动找到仓库的 [resources/fonts/](../resources/fonts/)。
 
-独立部署建议带齐八款正文、扩展楷体和刻本符号。各字面的文件名见[成书分部预览](api.md#成书分部预览)。有效字面缺汉字时先用全字齊楷，再用扩展楷体补排；字库损坏或不允许嵌入子集会报错。
+独立部署建议带齐六款正文、扩展楷体和刻本符号。各字面的文件名见[成书分部预览](api.md#成书分部预览)。有效字面缺汉字时先用全字齊楷，再用扩展楷体补排；字库损坏或不允许嵌入子集会报错。
 
 ## 格式与版本兼容
 
 历史资料：[1.5.2 说明](https://github.com/xulianghhu/Moye/tree/v1.5.2) · [Mac 构建 17 演示](images/moye-mac-1.5.gif) · [1.4 演示](images/moye-mac-1.4.gif)
 
-- **工作台偏好**：1.5.2 的首选项不会自动迁入。旧试用版的芫荽（`iansui`）改用霞鶩文楷 TC（`wenkai`），昭源宋體（`sung`）改用思源宋體 TC（`serif`），其他设置不变。CLI 和桥显式指定旧值会报错，请更新脚本。
+- **工作台偏好**：1.5.2 的首选项不会自动迁入。旧偏好的芫荽（`iansui`）改用霞鶩文楷 TC（`wenkai`），昭源宋體（`sung`）和源流明體 TC · 丹版（`genryu`）改用思源宋體 TC（`serif`），粉圓（`huninn`）改用昭源黑體（`hei`），其他设置不变。CLI 和桥显式指定旧值会报错，请更新脚本。
 - **成书 PDF**：带印刷目录的本版整书和兼容的旧书（含 1.5.2）通过[保版核验](api.md#成书保版)后，保留目录、正文文字层、字体和导航，不重新排版、转字或过滤。新签按书目拟出，不沿用上次手填的题签。CLI 默认追加「・題簽版」，`--no-cover` 去封面并追加「・無封面」。确认原签与自动题签一致，或原本无封面且仍不加签时，另存 PDF 逐字节复制原件。
 - **旧书边界**：整书分部标记用于检查内容和页码是否对应，不是数字签名。墨叶纯正文 PDF、缺少标记的早期 Rust 开发稿、受保护、带签名或核验失败的成书不回退到普通重排。可还原栏序的墨叶 1.0 文件仍按原栏还原重排。1.5.2 会把本版 PDF 当普通文字稿，可能将封面、目录和版心混入正文；跨版本校改请使用原稿。
 - **定版 EPUB 3**：普通稿保留 SVG 文字和导航，可在支持的阅读器中检索，墨叶可回读正文。带[有效转换标记](api.md#文字处理)的成书不会重复简转繁，关闭开关也不能将「萬里」等用字还原为原稿。已转换过的早期无标记 EPUB 请关闭简转繁后再打开，或从原稿重新生成。部分阅读器的跨页注号可能跳转失败或无法回到原页。
@@ -79,13 +78,13 @@ engine/target/release/moye-cli --export --html out resources/samples/江南小�
 
 ## 维护字体与图标
 
-正常构建直接使用[离线资源](../resources/)，无需下载或重制字体。`fonts/` 放字库，`licenses/` 放字体许可和来源，`icons/` 放图标，`samples/` 放示例文稿。分发时保留[字体来源](../resources/licenses/字体来源.txt)、各字库的 OFL / IPA 许可和[引擎第三方许可](../engine/licenses/THIRD-PARTY.txt)。
+正常构建直接使用[离线资源](../resources/)，无需下载或重制字体。`fonts/` 放字库，`licenses/` 放字体许可和来源，`icons/` 放图标，`samples/` 放示例文稿。`papers/` 下的七张整页 JPEG 由引擎内嵌，设置面板使用 [同名缩略 PNG](../app/assets/papers/)，两者都随源码提供。分发时保留[字体来源](../resources/licenses/字体来源.txt)、各字库的 OFL / IPA 许可和[引擎第三方许可](../engine/licenses/THIRD-PARTY.txt)。
 
 只有需要重制资源时才运行下列[脚本](../tools/)。先备份对应输出，在独立 Python 3.10+ 环境安装 `fonttools`；处理 WOFF2 还需 `brotli`，重制图标另需 `Pillow` 和 `PyMuPDF`。上游版本和原文件名见字体来源说明。
 
 ```sh
 python3 tools/font.py /path/to/unpacked/package   # 从 TW-Kai-Aligned 制备 InkLeaf、InkLeafExt 和 OFL.txt
-python3 tools/columns.py /path/to/fonts           # 制备其余七款字面，可追加字面名，如 ming wenkai
+python3 tools/columns.py /path/to/fonts           # 制备其余五款字面，可追加字面名，如 ming wenkai
 python3 tools/wood.py                            # 制备 resources/fonts/InkWood.ttf
 python3 tools/stops.py                           # 仅重制测试夹具 tests/fixtures/InkStops.ttf
 python3 tools/icon.py                            # 重制母图和桌面图标

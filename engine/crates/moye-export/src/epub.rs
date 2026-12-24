@@ -107,11 +107,22 @@ pub(super) fn svg_page(
     // Inherit the primary family to avoid repeating a font attribute on
     // millions of Han characters. Fallbacks remain explicit per grapheme.
     let family = fonts.family(sheet.part);
+    let paper = if mode == Svg::Inline && !sheet.paper.is_none() {
+        r#" data-paper="true""#
+    } else {
+        ""
+    };
     write!(
         out,
-        r##"<svg{marker} xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100%" height="100%" viewBox="0 0 {w} {h}" font-family="{family}" fill="#{ink:06x}">
+        r##"<svg{marker}{paper} xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100%" height="100%" viewBox="0 0 {w} {h}" font-family="{family}" fill="#{ink:06x}">
 <title>第 {n} 页</title>"##
     )?;
+    if mode == Svg::Spine && !sheet.paper.is_none() {
+        write!(
+            out,
+            r#"<g class="moye-decoration" aria-hidden="true" pointer-events="none"><image width="{w}" height="{h}" xlink:href="paper.jpg"/></g>"#
+        )?;
+    }
     if let Some(cover) = &sheet.cover {
         write!(
             out,
@@ -289,8 +300,14 @@ fn links(out: &mut impl Write, entries: &[Bookmark]) -> Result<()> {
 }
 
 enum Assets<'a> {
-    Text { fonts: &'a Fonts, s2t: Option<Crc> },
-    Images { cover: bool },
+    Text {
+        fonts: &'a Fonts,
+        s2t: Option<Crc>,
+        paper: bool,
+    },
+    Images {
+        cover: bool,
+    },
 }
 
 fn package(
@@ -349,7 +366,13 @@ fn package(
         r#"</metadata><manifest><item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>
 <item id="style" href="book.css" media-type="text/css"/>"#
     )?;
-    if let Assets::Text { fonts, .. } = assets {
+    if let Assets::Text { fonts, paper, .. } = assets {
+        if paper {
+            write!(
+                out,
+                r#"<item id="paper" href="paper.jpg" media-type="image/jpeg"/>"#
+            )?;
+        }
         for face in fonts.used() {
             write!(
                 out,
@@ -416,11 +439,14 @@ pub(super) fn write(
     let compressed = compressed();
     let body_start = publication.body_start;
     let control = publication.control;
+    let paper = publication.paper().jpeg();
     let mut s2t = publication.session.s2t_applied().then(Crc::new);
     let count = publication.pages(|sheet, session| {
         // Leave room in the classic ZIP directory for metadata and font files.
         let data = svg_page(sheet, session, body_start, fonts, control, Svg::Spine)?;
-        if sheet.index + 1 + 5 + fonts.used().count() >= usize::from(u16::MAX) {
+        if sheet.index + 1 + 5 + usize::from(paper.is_some()) + fonts.used().count()
+            >= usize::from(u16::MAX)
+        {
             return Err(ExportError::TooLarge);
         }
         if let Some(check) = &mut s2t {
@@ -430,6 +456,10 @@ pub(super) fn write(
         zip.write_all(&data)?;
         Ok(())
     })?;
+    if let Some(bytes) = paper {
+        zip.start_file("paper.jpg", stored())?;
+        zip.write_all(bytes)?;
+    }
     control.stage(ExportStage::Fonts)?;
     zip.start_file("book.css", compressed)?;
     zip.write_all(STYLE)?;
@@ -458,7 +488,11 @@ pub(super) fn write(
         zip,
         title(publication.session),
         &publication.session.document().author,
-        Assets::Text { fonts, s2t },
+        Assets::Text {
+            fonts,
+            s2t,
+            paper: paper.is_some(),
+        },
         &publication.bookmarks,
         count,
         control,

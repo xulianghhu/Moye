@@ -4,8 +4,8 @@ mod export;
 
 use moye_edition::EditionSession;
 use moye_export::{
-    automatic_slip, BookOptions, BookPart, BookPlan, BookPreview, CoverSlip, ExportError,
-    ExportProgress,
+    automatic_slip, BodyPaper, BookOptions, BookPart, BookPlan, BookPreview, CoverSlip,
+    ExportError, ExportProgress,
 };
 use moye_import::{ImportError, ImportedFile};
 use moye_layout::{LayoutError, LayoutSession};
@@ -58,6 +58,9 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    PaperTexture {
+        paper: BodyPaper,
+    },
     Open {
         document: Document,
         #[serde(default)]
@@ -184,6 +187,9 @@ struct Sample {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum ResultData {
+    PaperTexture {
+        jpeg_base64: Option<String>,
+    },
     Edition {
         session: u64,
         #[serde(flatten)]
@@ -574,6 +580,9 @@ fn open(layout: LayoutSession, warnings: Option<Vec<String>>) -> Result<ResultDa
 
 fn dispatch(request: Request) -> Result<ResultData, Error> {
     match request {
+        Request::PaperTexture { paper } => Ok(ResultData::PaperTexture {
+            jpeg_base64: paper.jpeg_base64(),
+        }),
         Request::Open {
             document,
             options,
@@ -1482,6 +1491,9 @@ mod tests {
             json!({"scheme":"?"}),
             json!({"face":"iansui"}),
             json!({"face":"sung"}),
+            json!({"face":"genryu"}),
+            json!({"face":"huninn"}),
+            json!({"paper":"unknown"}),
             json!({"defer_targets":true}),
             json!({"cover":false,"rgb":16777216}),
             json!({"title":"甲\n乙"}),

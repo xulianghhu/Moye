@@ -536,6 +536,100 @@ fn html_page(html: &str, n: usize) -> String {
 }
 
 #[test]
+fn contents_and_body_share_paper_without_changing_the_cover_or_navigation() {
+    for name in ["bamboo", "qingshan", "sajin", "xuetao", "songhua"] {
+        check_shared_paper(name);
+    }
+}
+
+#[test]
+fn legacy_paper_names_migrate_without_recoloring_the_cover() {
+    for (old, current) in [("celadon", "qingshan"), ("hemp", "sajin")] {
+        let book: BookOptions = serde_json::from_value(serde_json::json!({
+            "paper": old, "scheme": "celadon"
+        }))
+        .unwrap();
+        let saved = serde_json::to_value(book).unwrap();
+        assert_eq!(saved["paper"], current);
+        assert_eq!(saved["scheme"], "celadon");
+    }
+}
+
+fn check_shared_paper(name: &str) {
+    let dir = tempdir().unwrap();
+    fonts(dir.path());
+    let doc = Document {
+        title: "山中".into(),
+        blocks: vec![
+            Block::heading(1, "秋日"),
+            Block::paragraph(format!("山[1]。{}", "清風滿林。".repeat(100))),
+            Block::paragraph("[1]山名。"),
+        ],
+        ..Default::default()
+    };
+    let mut layout = LayoutSession::new(
+        doc,
+        LayoutOptions {
+            traditional: true,
+            half_rail: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut plain = BookPlan::new(&layout, &BookOptions::default()).unwrap();
+    let book: BookOptions = serde_json::from_value(serde_json::json!({"paper": name})).unwrap();
+    let mut printed = BookPlan::new(&layout, &book).unwrap();
+    for part in [BookPart::Cover, BookPart::Contents, BookPart::Body] {
+        let a = plain.page(&mut layout, part, 0).unwrap();
+        let b = printed.page(&mut layout, part, 0).unwrap();
+        assert_eq!(a.page, b.page);
+        assert_eq!(a.links, b.links);
+        assert_eq!(a.decorations, b.decorations);
+        assert!(a.paper.is_none());
+        assert_eq!(b.paper.is_none(), part == BookPart::Cover);
+    }
+    let papers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../resources/papers");
+    let jpg = fs::read(papers.join(format!("{name}.jpg"))).unwrap();
+    let pdf = dir.path().join("book.pdf");
+    let result = export_book_pdf(&mut layout, &pdf, dir.path(), &book).unwrap();
+    assert!(result.pages > 4);
+    let verified = edition(&pdf);
+    assert_eq!(verified.body_start(), 2);
+    let mut bytes = fs::read(&pdf).unwrap();
+    let offset = bytes.windows(16).position(|b| b == &jpg[..16]).unwrap();
+    assert_eq!(&bytes[offset..offset + jpg.len()], jpg);
+    assert_eq!(bytes.windows(10).filter(|s| *s == b"/DCTDecode").count(), 1);
+    bytes[offset + jpg.len() / 2] ^= 1;
+    fs::write(&pdf, bytes).unwrap();
+    assert!(open_file(&pdf, true).is_err());
+
+    let epub = dir.path().join("book.epub");
+    export_book_epub(&mut layout, &epub, dir.path(), &book).unwrap();
+    let restored = import_file(&epub).unwrap();
+    assert_eq!(restored.document, *layout.document());
+    assert!(restored.s2t_applied);
+    assert!(restored.warnings.is_empty());
+    assert_eq!(epub_part(&epub, "book.opf").matches("paper.jpg").count(), 1);
+    let mut zip = ZipArchive::new(fs::File::open(&epub).unwrap()).unwrap();
+    let mut image = Vec::new();
+    zip.by_name("paper.jpg")
+        .unwrap()
+        .read_to_end(&mut image)
+        .unwrap();
+    assert_eq!(image, jpg);
+    let html = dir.path().join("book.html");
+    export_book_html(&mut layout, &html, dir.path(), &book).unwrap();
+    let html = fs::read_to_string(html).unwrap();
+    assert_eq!(html.matches("data:image/jpeg;base64,").count(), 1);
+    assert!(html.contains(&STANDARD.encode(&jpg)));
+    for n in 1..=result.pages {
+        let xml = epub_part(&epub, &format!("p{n}.xhtml"));
+        assert_eq!(xml.contains("paper.jpg"), n > 1);
+        assert_eq!(html_page(&html, n).contains("data-paper"), n > 1);
+    }
+}
+
+#[test]
 fn html_keeps_fonts_and_svg_local_and_escapes_book_and_navigation_text() {
     let dir = tempdir().unwrap();
     fonts(dir.path());
@@ -1162,7 +1256,7 @@ fn refuses_overwrites_and_does_not_publish_broken_fonts() {
 fn missing_selected_face_warns_but_broken_selected_face_aborts() {
     let dir = tempdir().unwrap();
     fonts(dir.path());
-    fs::write(dir.path().join("InkPearl.ttf"), b"invalid").unwrap();
+    fs::write(dir.path().join("InkHarborSans.ttf"), b"invalid").unwrap();
     let mut session = session();
     let book = serde_json::from_str(r#"{"face":"ming"}"#).unwrap();
     let epub = dir.path().join("fallback.epub");
@@ -1172,11 +1266,11 @@ fn missing_selected_face_warns_but_broken_selected_face_aborts() {
         .iter()
         .any(|s| s.contains("InkColumnOne.ttf")));
     assert_eq!(&import_file(&epub).unwrap().document, session.document());
-    let book = serde_json::from_str(r#"{"face":"huninn"}"#).unwrap();
+    let book = serde_json::from_str(r#"{"face":"hei"}"#).unwrap();
     let pdf = dir.path().join("broken.pdf");
     assert!(matches!(
         export_book_pdf(&mut session, &pdf, dir.path(), &book),
-        Err(ExportError::InvalidFont("InkPearl"))
+        Err(ExportError::InvalidFont("InkHarborSans"))
     ));
     assert!(!pdf.exists());
     assert!(serde_json::from_str::<BookOptions>(r#"{"face":"unknown"}"#).is_err());

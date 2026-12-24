@@ -1,8 +1,8 @@
 use crate::drawing::wave;
 use crate::fonts::{Face, Fonts, TextAdvance};
 use crate::{
-    title, BodyFace, BookPart, Bookmark, Cover, ExportControl, ExportError, ExportStage, Output,
-    Publication, Result, Sheet, INCOMPLETE_NOTES,
+    title, BodyFace, BodyPaper, BookPart, Bookmark, Cover, ExportControl, ExportError, ExportStage,
+    Output, Publication, Result, Sheet, INCOMPLETE_NOTES,
 };
 use flate2::{write::ZlibEncoder, Compression, Crc};
 use moye_model::SourcePosition;
@@ -177,6 +177,12 @@ fn fill_path(c: &mut Content, path: &[PathElement]) {
 fn content(sheet: &Sheet, fonts: &mut Fonts) -> Result<Content> {
     let h = sheet.page.height;
     let mut c = Content::new();
+    if !sheet.paper.is_none() {
+        c.save_state()
+            .transform([sheet.page.width, 0., 0., h, 0., 0.])
+            .x_object(Name(b"MoyePaper"))
+            .restore_state();
+    }
     if let Some(cover) = &sheet.cover {
         let (r, g, b) = rgb(cover.rgb);
         c.set_fill_rgb(r, g, b)
@@ -554,7 +560,27 @@ fn embed(pdf: &mut Pdf<'_>, face: &Face, tag: char) -> Result<Ref> {
     Ok(id)
 }
 
-fn font_resources(pdf: &mut Pdf<'_>, resources: Ref, fonts: &Fonts) -> Result<()> {
+fn page_resources(
+    pdf: &mut Pdf<'_>,
+    resources: Ref,
+    fonts: &Fonts,
+    paper: BodyPaper,
+) -> Result<()> {
+    let texture = if let Some(bytes) = paper.jpeg() {
+        let id = pdf.reserve()?;
+        if let Some(check) = &mut pdf.check {
+            check.update(bytes);
+        }
+        pdf.object(id, |chunk| {
+            let mut image = chunk.image_xobject(id, bytes);
+            image.width(825).height(1167).bits_per_component(8);
+            image.color_space().device_rgb();
+            image.filter(Filter::DctDecode);
+        })?;
+        Some(id)
+    } else {
+        None
+    };
     let mut used = Vec::new();
     for (index, face) in fonts.used().enumerate() {
         let tag = char::from(b'A' + index as u8);
@@ -562,6 +588,11 @@ fn font_resources(pdf: &mut Pdf<'_>, resources: Ref, fonts: &Fonts) -> Result<()
     }
     pdf.object(resources, |chunk| {
         let mut dict = chunk.indirect(resources).dict();
+        if let Some(id) = texture {
+            dict.insert(Name(b"XObject"))
+                .dict()
+                .pair(Name(b"MoyePaper"), id);
+        }
         let mut fonts = dict.insert(Name(b"Font")).dict();
         for (name, id) in used {
             fonts.pair(Name(name.as_bytes()), id);
@@ -583,6 +614,7 @@ pub fn cover_pdf_with_control(
     control.check()?;
     let sheet = Sheet {
         part: BookPart::Cover,
+        paper: BodyPaper::None,
         index: 0,
         page: cover.page(),
         cover: Some(cover.clone()),
@@ -602,7 +634,7 @@ pub fn cover_pdf_with_control(
     let info = pdf.reserve()?;
     let stream = pdf.stream(&content(&sheet, &mut fonts)?.finish(), false)?;
     let cover_check = pdf.cover_check()?;
-    font_resources(&mut pdf, resources, &fonts)?;
+    page_resources(&mut pdf, resources, &fonts, BodyPaper::None)?;
     pdf.object(leaf, |chunk| {
         chunk
             .page(leaf)
@@ -804,7 +836,7 @@ pub(super) fn write(
         chunk.pages(pages_root).kids(groups).count(count as i32);
     })?;
     publication.control.stage(ExportStage::Fonts)?;
-    font_resources(&mut pdf, resources, fonts)?;
+    page_resources(&mut pdf, resources, fonts, publication.paper())?;
     publication.control.stage(ExportStage::Finishing)?;
     let outlines = pdf.reserve()?;
     let (first, last, entries) = outline(&mut pdf, outlines, &publication.bookmarks, &page_ids)?;

@@ -131,9 +131,8 @@ class CliTests(unittest.TestCase):
     def test_body_faces_preserve_slip_text_and_links(self):
         text = "作者：林小山\n# 字例\n明月幾時有[1]，把酒問青天。\n[1]原注。\n万萬东東俞兪清淸閒𠀀\n"
         (self.src / "異體.txt").write_text(text, encoding="utf-8")
-        faces = {"kai": "InkLeaf", "ming": "InkColumnOne", "genryu": "InkRiverTC",
-                 "wenkai": "InkCloudTC", "zhuque": "InkVermilion", "serif": "InkSerifTC",
-                 "huninn": "InkPearl", "hei": "InkHarborSans"}
+        faces = {"kai": "InkLeaf", "ming": "InkColumnOne", "wenkai": "InkCloudTC",
+                 "zhuque": "InkVermilion", "serif": "InkSerifTC", "hei": "InkHarborSans"}
         for key, family in faces.items():
             out, result = self.export(key, "--font=" + key)
             with self.subTest(face=key), pymupdf.open(out / "異體・豎排.pdf") as doc:

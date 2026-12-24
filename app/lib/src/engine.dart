@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:ui' as ui;
 
 import 'package:ffi/ffi.dart';
 import 'package:path/path.dart' as p;
@@ -17,6 +18,8 @@ class Engine {
   final _ready = Completer<SendPort>();
   final _exited = Completer<void>();
   final _pending = Queue<Completer<Object>>();
+  final _papers = <BodyPaper, ui.Image>{};
+  final _loadingPapers = <BodyPaper, Future<ui.Image>>{};
   late final SendPort _commands;
   bool _closing = false;
 
@@ -53,6 +56,10 @@ class Engine {
       }
       _events.close();
       _closing = true;
+      for (final image in _papers.values) {
+        image.dispose();
+      }
+      _papers.clear();
       _exited.complete();
     } else {
       final reply = _pending.removeFirst();
@@ -121,14 +128,52 @@ class Engine {
     BookPart part = BookPart.body,
     BookOptions book = const BookOptions(),
     bool deferTargets = true,
-  }) => _send({
-    'op': 'book_page',
-    'session': session,
-    'part': part.name,
-    if (part == BookPart.contents && deferTargets) 'defer_targets': true,
-    'index': index,
-    'book': book,
-  });
+  }) async {
+    final result = await _send<PageResult>({
+      'op': 'book_page',
+      'session': session,
+      'part': part.name,
+      if (part == BookPart.contents && deferTargets) 'defer_targets': true,
+      'index': index,
+      'book': book,
+    });
+    final page = result.page;
+    if (page != null && page.paper != BodyPaper.none) {
+      page.paperImage =
+          _papers[page.paper] ??
+          await _loadingPapers.putIfAbsent(
+            page.paper,
+            () => _loadPaper(page.paper),
+          );
+    }
+    return result;
+  }
+
+  Future<ui.Image> _loadPaper(BodyPaper paper) async {
+    try {
+      final data = await _send<TransferableTypedData>({
+        'op': 'paper_texture',
+        'paper': paper.name,
+      });
+      final codec = await ui.instantiateImageCodec(
+        data.materialize().asUint8List(),
+      );
+      try {
+        final image = (await codec.getNextFrame()).image;
+        if (_closing) {
+          image.dispose();
+          throw const MoyeError('closed', '排版引擎已关闭');
+        }
+        return _papers[paper] = image;
+      } finally {
+        codec.dispose();
+      }
+    } on Exception catch (error) {
+      throw MoyeError('paper', '无法载入${paper.label}：$error');
+    } finally {
+      _loadingPapers.remove(paper);
+    }
+  }
 
   Future<PageResult> editionPage(
     int session,
@@ -343,6 +388,10 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
   );
 
   switch (op) {
+    case 'paper_texture':
+      return TransferableTypedData.fromList([
+        base64Decode(result['jpeg_base64'] as String),
+      ]);
     case 'open':
     case 'open_file':
     case 'remove':

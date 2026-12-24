@@ -32,8 +32,8 @@
 //! selectable text or additional source blocks.
 //!
 //! `book.face` defaults to `kai` (InkLeaf). The other choices and `.ttf` names
-//! are `ming` (InkColumnOne), `genryu` (InkRiverTC), `wenkai` (InkCloudTC),
-//! `zhuque` (InkVermilion), `serif` (InkSerifTC), `huninn` (InkPearl) and
+//! are `ming` (InkColumnOne), `wenkai` (InkCloudTC),
+//! `zhuque` (InkVermilion), `serif` (InkSerifTC) and
 //! `hei` (InkHarborSans).
 //! Outside the cover the selected face is preferred for Han characters, including
 //! contents and running inscriptions. Absent fonts and missing Han glyphs
@@ -58,7 +58,7 @@ fn upright_origin(g: &Glyph) -> (f32, f32) {
     )
 }
 
-pub use book::{BookLink, BookOptions, BookPart, BookPlan, BookPreview};
+pub use book::{BodyPaper, BookLink, BookOptions, BookPart, BookPlan, BookPreview};
 pub use control::{ExportControl, ExportProgress, ExportStage};
 pub use cover::{automatic_slip, Cover, CoverScheme, CoverSlip};
 use drawing::Frame;
@@ -284,6 +284,7 @@ pub fn write_new_file_with_control<T>(
 struct Sheet {
     index: usize,
     part: BookPart,
+    paper: BodyPaper,
     page: Page,
     frame: Option<Frame>,
     cover: Option<Cover>,
@@ -304,6 +305,10 @@ struct Publication<'a> {
 }
 
 impl<'a> Publication<'a> {
+    fn paper(&self) -> BodyPaper {
+        self.plan.as_ref().map_or(BodyPaper::None, |p| p.paper)
+    }
+
     fn new(
         session: &'a mut LayoutSession,
         options: Option<&BookOptions>,
@@ -399,6 +404,7 @@ impl<'a> Publication<'a> {
                     &Sheet {
                         index: count,
                         part,
+                        paper: view.paper,
                         page,
                         frame,
                         cover: view.cover,
