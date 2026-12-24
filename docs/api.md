@@ -1,6 +1,6 @@
 # Rust 接口与桥协议 v1
 
-墨叶 `1.6.0`（构建 19）开发版沿用 **ABI 1**。产品版本、桥协议和[成书保版](#成书保版)中的 PDF 格式标记相互独立；旧创建者标识里的 `1.6` 不是本版产品号。
+墨叶 `1.6.0`（构建 19）沿用 **ABI 1**。产品版本、桥协议和[成书保版](#成书保版)中的 PDF 格式标记相互独立；旧创建者标识里的 `1.6` 不是本版产品号。
 
 入口：[共享类型](../engine/crates/moye-model/src/lib.rs) · [会话](../engine/crates/moye-layout/src/lib.rs) · [C 头文件](../engine/crates/moye-bridge/include/moye.h)。从仓库根目录运行 `cargo build --manifest-path engine/Cargo.toml --release --locked -p moye-bridge`。库名 `moye_bridge`，桌面及 Android 使用对应目标的 `.dll`、`.dylib` 或 `.so`；iOS 链接对应架构的静态库并保留三个导出符号。宿主负责平台构建和装载，Rust 不依赖 Flutter。
 
