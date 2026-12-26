@@ -63,9 +63,19 @@ const templateSamples = {
 extension ColumnCapacity on LayoutOptions {
   // A type-size shortcut for full-width body cells, not a second line breaker.
   double get _units => (778 - topMargin - bottomMargin) / 1.035;
-  int get fullCells => (_units / fontSize).floor();
+  int get fullCells => gridRows == 0 ? (_units / fontSize).floor() : gridRows;
+
+  LayoutOptions? fitColumns(int count) {
+    if (count < 1 || count > 16) return null;
+    if (count * fontSize <= 451) return copyWith(columns: count);
+    if (gridRows == 0) return null;
+    return copyWith(columns: count, fontSize: (4510 / count).floor() / 10);
+  }
 
   LayoutOptions? fitCells(int count) {
+    if (gridRows != 0) {
+      return count >= 10 && count <= 46 ? copyWith(gridRows: count) : null;
+    }
     final size = (_units * 10 / count).floor() / 10;
     if (size < 12 || size > 36 || size * columns > 451) return null;
     return copyWith(fontSize: size);

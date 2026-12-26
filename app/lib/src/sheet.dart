@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 
 import 'book.dart';
 import 'fonts.dart';
+import 'woodblock.dart';
 
 class PreviewPaper extends StatelessWidget {
   const PreviewPaper({
@@ -144,10 +145,19 @@ class SheetPainter extends CustomPainter {
     Color? coverInk;
     if (page.cover case final cover?) {
       coverInk = Color(0xff000000 | cover.ink);
-      canvas.drawRect(
-        paper,
-        Paint()..color = Color(0xff000000 | (coverRgb ?? cover.rgb)),
-      );
+      if (cover.texture != null && coverRgb == null) {
+        paintImage(
+          canvas: canvas,
+          rect: paper,
+          image: cover.textureImage,
+          fit: BoxFit.fill,
+        );
+      } else {
+        canvas.drawRect(
+          paper,
+          Paint()..color = Color(0xff000000 | (coverRgb ?? cover.rgb)),
+        );
+      }
       canvas.drawRect(
         cover.rect,
         Paint()..color = Color(0xff000000 | cover.paper),
@@ -171,6 +181,14 @@ class SheetPainter extends CustomPainter {
         );
       }
       _frame(canvas);
+      for (final plate in page.plates) {
+        paintImage(
+          canvas: canvas,
+          rect: plate.rect,
+          image: plate.image,
+          fit: BoxFit.fill,
+        );
+      }
     }
     if (sampleTarget != null) {
       for (final glyph in page.glyphs) {
@@ -303,6 +321,28 @@ class SheetPainter extends CustomPainter {
           canvas.restore();
         }
       }
+      for (final m in page.annotations.marks) {
+        final paint = Paint()
+          ..color = m.ink == AnnotationInk.vermilion ? _red : _ink;
+        if (m.shape == MarkShape.sideline) {
+          canvas.drawPath(
+            Path()
+              ..moveTo(m.x, m.y - m.ry)
+              ..lineTo(m.x + m.rx, m.y)
+              ..lineTo(m.x, m.y + m.ry)
+              ..lineTo(m.x - m.rx, m.y)
+              ..close(),
+            paint,
+          );
+        } else {
+          if (m.shape == MarkShape.circle) {
+            paint
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = m.rx * .38;
+          }
+          canvas.drawCircle(Offset(m.x, m.y), m.rx, paint);
+        }
+      }
     } finally {
       for (final paragraph in shapes.values) {
         paragraph.dispose();
@@ -343,16 +383,29 @@ class SheetPainter extends CustomPainter {
       }
       canvas.translate(-_railCenter, 0);
     }
+    final inner = _inner;
+    drawFrameEdges(canvas, inner, options.edges, _ink);
+    if (options.blackMouth) {
+      drawBlackMouth(
+        canvas,
+        Rect.fromLTRB(
+          _railCenter - 7,
+          inner.top,
+          _railCenter + 7,
+          inner.bottom,
+        ),
+        155.5,
+        page.height - 155.5,
+        _ink,
+      );
+    }
     final rules = Paint()
       ..style = PaintingStyle.stroke
-      ..color = _ink;
-    final inner = _inner;
-    if (!options.singleFrame) {
-      canvas.drawRect(inner.inflate(5), rules..strokeWidth = 3);
-    }
-    canvas.drawRect(inner, rules..strokeWidth = 1);
-    rules.strokeWidth = .45;
+      ..color = _ink
+      ..strokeWidth = .45;
     for (var i = 0; i < options.columns; i++) {
+      final boundary = options.halfRail && page.verso ? i : options.columns - i;
+      if (page.plates.any((p) => p.spansRule(boundary))) continue;
       final x = _railEdge + (inner.right - _railEdge) * i / options.columns;
       canvas.drawLine(Offset(x, inner.top), Offset(x, inner.bottom), rules);
     }
@@ -401,6 +454,37 @@ void zoomAt(
     );
 }
 
+typedef PlateTap = void Function(BookPage page, PlateSpec spec);
+
+Iterable<Widget> plateTargets(
+  BookPage page,
+  PlateTap? onTap, {
+  Rect Function(Rect)? transform,
+}) sync* {
+  if (onTap == null || page.part != BookPart.body || page.original != null) {
+    return;
+  }
+  for (final plate in page.plates) {
+    final spec = plate.spec;
+    final rect = transform?.call(plate.rect) ?? plate.rect;
+    if (rect.isEmpty) continue;
+    yield Positioned.fromRect(
+      rect: rect,
+      child: Semantics(
+        label: spec.caption.isEmpty ? '图版设置' : '图版设置：${spec.caption}',
+        button: true,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => onTap(page, spec),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class BookViewport extends StatelessWidget {
   const BookViewport({
     super.key,
@@ -408,6 +492,7 @@ class BookViewport extends StatelessWidget {
     this.partner,
     this.onLeft = false,
     required this.expanded,
+    required this.paired,
     required this.transform,
     required this.onTurn,
     required this.onFocus,
@@ -422,6 +507,7 @@ class BookViewport extends StatelessWidget {
   final SheetPainter? partner;
   final bool onLeft;
   final bool expanded;
+  final bool paired;
   final TransformationController transform;
   final ValueChanged<int> onTurn;
   final VoidCallback onFocus;
@@ -477,15 +563,15 @@ class BookViewport extends StatelessWidget {
           final margin = details.kind == ui.PointerDeviceKind.mouse ? .04 : .22;
           if (selecting) {
             select(details.localPosition);
-          } else if (expanded) {
+          } else if (paired) {
             // Only the outer blank margins turn a spread. The shared
             // rail, text and zoomed pages never act as page edges.
             if (fit && (partner == null || left) && x < .04) {
               onTurn(1);
             } else if (fit && (partner == null || !left) && x > .96) {
               onTurn(-1);
-            } else {
-              activate(page);
+            } else if (activate(page) && !expanded) {
+              onFocus();
             }
           } else if (fit && x < margin) {
             onTurn(-1);

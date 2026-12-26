@@ -2,7 +2,7 @@
 //! of the fold: positive x is the recto and negative x is the verso.
 use super::{draw, outline, page_resources, Pdf};
 use crate::book::number;
-use crate::cover::{inscription, letters};
+use crate::cover::{inscription, letters, rail_titles};
 use crate::{
     automatic_slip, drawing, write_new_file_with_control, BodyPaper, BookOptions, BookPart,
     Bookmark, Cover, ExportControl, ExportError, ExportResult, ExportStage, Fonts, Result, Sheet,
@@ -59,32 +59,40 @@ fn align(page: &mut Page, options: LayoutOptions, back: bool) {
         _ => 527.25,
     };
     let shift = if back { -22.75 } else { 473.75 } - old_right;
-    for glyph in &mut page.glyphs {
-        glyph.x += shift;
-    }
+    page.shift_columns(shift);
 }
 
 fn leaf(session: &LayoutSession, part: BookPart, mut front: Page, back: Option<Page>) -> Sheet {
     let options = session.options();
     align(&mut front, options, false);
-    let mut frame = drawing::frame(
-        &front,
-        LayoutOptions {
-            half_rail: true,
-            ..options
-        },
-        false,
-        part,
-    );
+    let folded = LayoutOptions {
+        half_rail: true,
+        ..options
+    };
+    let mut frame = drawing::frame(&front, folded, false, part);
+    let back_plates = back.as_ref().map_or(&[][..], |page| page.plates.as_slice());
+    let independent_rules = !front.plates.is_empty() || !back_plates.is_empty();
     // Join the two outside frames across the fold. There is only one pair
     // of fish tails and one inscription, even on an unpaired last page.
-    frame.rules.retain(|&((x, _), (u, _), _)| x != u || x > 0.);
+    frame.rules.retain(|&((x, _), (u, _), _)| x != u || x >= 0.);
     for i in 0..frame.rules.len() {
         let ((x, y), (u, v), weight) = frame.rules[i];
-        if x == u {
-            frame.rules.push(((-x, y), (-u, v), weight));
-        } else {
+        if x != u {
             frame.rules[i] = ((-u, y), (u, v), weight);
+        } else if x > 0. && !independent_rules {
+            // The black mouth lies on the fold itself, so draw it only once.
+            frame.rules.push(((-x, y), (-u, v), weight));
+        }
+    }
+    if independent_rules {
+        // The two halves may have different spans, including an empty verso.
+        let verso = drawing::frame_with_plates(&front, folded, true, part, back_plates);
+        for ((x, y), (u, v), weight) in verso.rules {
+            if x == u && x < front.width {
+                frame
+                    .rules
+                    .push(((x - front.width, y), (u - front.width, v), weight));
+            }
         }
     }
     let body = part == BookPart::Body;
@@ -95,6 +103,7 @@ fn leaf(session: &LayoutSession, part: BookPart, mut front: Page, back: Option<P
         frame: Some(frame),
         cover: None,
         stamps: if body { session.stamps(&front) } else { vec![] },
+        annotations: crate::annotation::layer(session, part, &front),
         page: front,
         decorations: vec![],
         links: vec![],
@@ -105,11 +114,16 @@ fn leaf(session: &LayoutSession, part: BookPart, mut front: Page, back: Option<P
         align(&mut back, options, true);
         if body {
             sheet.stamps.extend(session.stamps(&back));
+            let ink = crate::annotation::layer(session, part, &back);
+            sheet.annotations.marks.extend(ink.marks);
+            sheet.annotations.glyphs.extend(ink.glyphs);
         }
         sheet.page.glyphs.extend(back.glyphs);
+        sheet.page.plates.extend(back.plates);
     }
     if body {
         sheet.notes = session.note_links(&sheet.page);
+        sheet.decorations.extend(crate::plate_captions(&sheet.page));
     }
     sheet
 }
@@ -125,10 +139,16 @@ fn pair(session: &mut LayoutSession, first: usize, end: usize, part: BookPart) -
     Ok(leaf(session, part, front, back))
 }
 
-fn rail(sheet: &mut Sheet, title: &str, booklet: &str, section: &str, folio: usize) {
+fn rail(
+    sheet: &mut Sheet,
+    layout: LayoutOptions,
+    title: &str,
+    booklet: &str,
+    section: &str,
+    folio: usize,
+) {
     let glyphs = &mut sheet.decorations;
-    inscription(glyphs, title, 0, 0., 198., 21.5, 135.);
-    inscription(glyphs, section, 1, 0., 350., 14., 105.);
+    rail_titles(glyphs, layout, title, section, 0.);
     inscription(glyphs, booklet, 2, 0., 464., 13., 52.);
     inscription(glyphs, &number(folio), 3, 0., 530., 14., 74.);
 }
@@ -206,6 +226,7 @@ fn title_leaf(
         links: vec![],
         notes: vec![],
         stamps: vec![],
+        annotations: Default::default(),
         landmarks: vec![],
     }
 }
@@ -226,6 +247,7 @@ pub fn export_thread_bound(
         let slip = automatic_slip(session.document());
         let mut cover = Cover::new(&slip, book)?;
         // Printed on the user's stock; no background texture or solid ink flood.
+        cover.texture = None;
         cover.rgb = 0xffffff;
         cover.paper = 0xffffff;
         cover.ink = 0x231f20;
@@ -255,7 +277,14 @@ pub fn export_thread_bound(
                 .push(Bookmark::front("目錄", press.pages.len()));
             for i in (0..booklet.index_pages).step_by(2) {
                 let mut sheet = booklet.contents(i)?;
-                rail(&mut sheet, &slip.title, &name, "目錄", i / 2 + 1);
+                rail(
+                    &mut sheet,
+                    session.options(),
+                    &slip.title,
+                    &name,
+                    "目錄",
+                    i / 2 + 1,
+                );
                 press.print(&sheet, &mut fonts)?;
             }
             mark.children
@@ -263,7 +292,14 @@ pub fn export_thread_bound(
             for i in booklet.body.clone() {
                 let mut sheet = pair(session, plan.starts[i], plan.starts[i + 1], BookPart::Body)?;
                 let (section, _) = session.rail(&sheet.page);
-                rail(&mut sheet, &slip.title, &name, &section, i - start + 1);
+                rail(
+                    &mut sheet,
+                    session.options(),
+                    &slip.title,
+                    &name,
+                    &section,
+                    i - start + 1,
+                );
                 endpoints += sheet.notes.len();
                 press.print(&sheet, &mut fonts)?;
             }
@@ -283,7 +319,7 @@ pub fn export_thread_bound(
             return Err(INCOMPLETE_NOTES);
         }
         let count = press.bookmarks.len();
-        let pages = press.finish(&fonts, crate::title(session), &session.document().author)?;
+        let pages = press.finish(&fonts, session)?;
         out.flush()?;
         Ok((
             ExportResult {
@@ -353,7 +389,9 @@ impl<'a> Press<'a> {
         self.pdf.control.written(self.pages.len(), None)
     }
 
-    fn finish(mut self, fonts: &Fonts, title: &str, author: &str) -> Result<usize> {
+    fn finish(mut self, fonts: &Fonts, session: &LayoutSession) -> Result<usize> {
+        let title = crate::title(session);
+        let author = &session.document().author;
         let count = self.pages.len();
         for (&group, kids) in self.groups.iter().zip(self.pages.chunks(Self::GROUP)) {
             self.pdf.object(group, |chunk| {
@@ -368,7 +406,14 @@ impl<'a> Press<'a> {
             chunk.pages(self.root).kids(self.groups).count(count as i32);
         })?;
         self.pdf.control.stage(ExportStage::Fonts)?;
-        page_resources(&mut self.pdf, self.resources, fonts, BodyPaper::None)?;
+        page_resources(
+            &mut self.pdf,
+            self.resources,
+            fonts,
+            BodyPaper::None,
+            Some(session),
+            None,
+        )?;
         self.pdf.control.stage(ExportStage::Finishing)?;
         let outlines = self.pdf.reserve()?;
         let (first, last, entries) =

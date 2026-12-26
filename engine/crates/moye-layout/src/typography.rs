@@ -1,7 +1,8 @@
+use crate::grid::BodyGrid;
 use crate::markup::{Imprint, Markup};
 use crate::study::Layer;
 use crate::LayoutSession;
-use moye_model::{Block, BlockKind, LayoutOptions, Punctuation};
+use moye_model::{Block, BlockKind, LayoutOptions, Punctuation, ReadingLayer};
 use unicode_general_category::{get_general_category, GeneralCategory::*};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -29,6 +30,13 @@ pub(super) fn plain_stop(text: &str, at: usize, c: char) -> bool {
         && !(matches!(c, '.' | ',' | ':' | '-' | '_' | '/' | '\'' | '’')
             && text[..at].ends_with(|p: char| p.is_ascii_alphanumeric())
             && text[at + c.len_utf8()..].starts_with(|p: char| p.is_ascii_alphanumeric()))
+}
+
+// Hidden quotes and paired delimiters can encode title or gloss structure.
+pub(super) fn proof_stop(text: &str, at: usize, c: char) -> bool {
+    matches!(get_general_category(c), OtherPunctuation | DashPunctuation)
+        && !matches!(c, '"' | '\'' | '＂' | '＇')
+        && plain_stop(text, at, c)
 }
 
 fn red_width(c: char) -> Option<u16> {
@@ -163,6 +171,7 @@ impl Imprint {
 
 #[derive(Clone, Copy)]
 pub(super) struct Style {
+    pub grid: Option<BodyGrid>,
     pub kind: BlockKind,
     pub paired: bool,
     pub size: f32,
@@ -206,6 +215,7 @@ impl Style {
             _ => BlockKind::Note,
         };
         Self {
+            grid: None,
             kind,
             paired: false,
             size,
@@ -229,12 +239,33 @@ impl Style {
                 _ => (96.0, 28.0 * options.font_size / BODY),
             };
             return Self {
+                grid: None,
                 kind: block.kind,
                 paired: false,
                 size: size.min(451.0 / f32::from(options.columns)),
                 first: top,
                 top,
                 limit: 595.0,
+            };
+        }
+        if context.reading != ReadingLayer::Auto {
+            let mut top = f32::from(options.top_margin);
+            let grid = layout.grid_pitch().map(|pitch| BodyGrid { top, pitch });
+            if context.reading == ReadingLayer::Commentary {
+                top += 2.0 * layout.body_pitch();
+            }
+            return Self {
+                grid,
+                kind: if context.reading == ReadingLayer::Gloss {
+                    BlockKind::Note
+                } else {
+                    BlockKind::Paragraph
+                },
+                paired: false,
+                size: grid.map_or(options.font_size, |g| g.type_size(options.font_size)),
+                first: top,
+                top,
+                limit: 778.0 - f32::from(options.bottom_margin),
             };
         }
         if layer.label().is_some() || matches!(layer, Layer::Cited | Layer::Byline | Layer::Source)
@@ -263,6 +294,20 @@ impl Style {
         let mut top = f32::from(options.top_margin);
         let mut first = top;
         let mut limit = 778.0 - f32::from(options.bottom_margin);
+        if kind == BlockKind::Paragraph {
+            if let Some(pitch) = layout.grid_pitch() {
+                let grid = BodyGrid { top, pitch };
+                return Self {
+                    grid: Some(grid),
+                    kind,
+                    paired,
+                    size: grid.type_size(options.font_size),
+                    first,
+                    top,
+                    limit,
+                };
+            }
+        }
         let mut size = match kind {
             BlockKind::Heading if layer == Layer::Category => 23.0 * factor,
             BlockKind::Heading => {
@@ -346,6 +391,7 @@ impl Style {
         };
         size = size.min(451.0 / f32::from(options.columns));
         Self {
+            grid: None,
             kind,
             paired,
             size,

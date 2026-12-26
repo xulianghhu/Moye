@@ -13,6 +13,7 @@ import 'files.dart';
 import 'fonts.dart';
 import 'page_image.dart';
 import 'preferences.dart';
+import 'scan_draft.dart';
 import 'templates.dart';
 
 typedef _Undo = ({Manuscript draft, int page});
@@ -86,8 +87,15 @@ class QueueEntry {
       _progress = (ready: 0, total: null);
 
   OpenBook? _book;
-  final Manuscript? _original;
+  Manuscript? _original;
   Manuscript? _draft;
+  bool _savedOpening = true;
+  bool _savedCanonOnly = false;
+  bool _savedAnnotationsHidden = false;
+  bool _unsavedText = false;
+  bool _unsavedStyle = false;
+  LayoutOptions? _savedLayout;
+  BookOptions? _savedPublication;
   _Undo? _undo;
   final String? path;
   final Uint8List? _bookmark;
@@ -101,6 +109,7 @@ class QueueEntry {
   Source? _noteTarget;
   Source? _proofTarget;
   List<SourceSpan>? _suspectColumns;
+  final _scanBookmarks = <String, Uint8List>{};
   String? _collationNotes;
   SamplePage? _sample;
   _SampleOrigin? _sampleOrigin;
@@ -130,6 +139,33 @@ class QueueEntry {
     ...?_output?.result.warnings,
   }.toList();
   bool get canRestore => book?.canRestore == true;
+  int? get bodyPages => _progress.total;
+  bool get unsaved =>
+      book != null &&
+      !isEdition &&
+      (_unsavedText ||
+          _unsavedStyle ||
+          _savedAnnotationsHidden != (_page?.annotationsVisible == false) ||
+          _savedCanonOnly != (book?.reading?.canonOnly ?? false));
+  bool get _pendingManuscript =>
+      book == null && path != null && isManuscript(path!);
+
+  void _markSaved() {
+    _savedOpening = !canRestore;
+    _savedCanonOnly = book?.reading?.canonOnly ?? false;
+    _savedAnnotationsHidden = _page?.annotationsVisible == false;
+    _unsavedText = _unsavedStyle = false;
+    _savedLayout = _options;
+    _savedPublication = _publication;
+  }
+
+  void _adopt(SavedManuscript saved) {
+    _original = _draft = saved.draft;
+    _suspectColumns = saved.suspectColumns;
+    _collationNotes = saved.collationNotes;
+    _options = saved.options;
+    _publication = saved.publication;
+  }
 
   Future<OpenBook> _openFile(Engine engine) =>
       withFileAccess([?_bookmark], () => engine.openFile(path!, _options));
@@ -151,7 +187,7 @@ class QueueEntry {
     _progress = result.progress;
     _page = next;
     _part = BookPart.body;
-    _anchor = source ?? next.glyphs.firstOrNull?.source;
+    _anchor = source ?? next.glyphs.firstOrNull?.source ?? next.reservedSource;
     _noteTarget = null;
     _proofTarget = null;
     _sample = null;
@@ -159,7 +195,10 @@ class QueueEntry {
 }
 
 class Reader extends ChangeNotifier {
-  Reader(this._engine);
+  Reader(this._engine) : _preview = false;
+  Reader._preview(this._engine) : _preview = true;
+
+  final bool _preview;
 
   static const _readOnly = MoyeError(
     'read_only_edition',
@@ -168,6 +207,7 @@ class Reader extends ChangeNotifier {
 
   final Engine _engine;
   Future<bool> Function()? saveScan;
+  Future<bool> Function()? confirmCollation;
   final _queue = <QueueEntry>[];
   QueueEntry? _active;
   OutputFolder? _output;
@@ -196,6 +236,7 @@ class Reader extends ChangeNotifier {
   String? _sampleWarning;
 
   List<QueueEntry> get queue => UnmodifiableListView(_queue);
+  int get unsavedCount => _queue.where((entry) => entry.unsaved).length;
   bool get showingExample => _queue.isEmpty;
   QueueEntry? get selected => showingExample ? null : _active;
   Directory? get outputDirectory => _output?.directory;
@@ -235,6 +276,7 @@ class Reader extends ChangeNotifier {
   Edition? get edition => book?.edition;
   Manuscript? get draft => _active?.draft;
   BookPage? get page => _active?._page;
+  BookPage? get coverPage => _active?._cover;
   BookOptions get publication =>
       _active?.publication ?? BookOptions(style: _defaults.style);
   BookPart get part => _active?._part ?? BookPart.cover;
@@ -245,6 +287,8 @@ class Reader extends ChangeNotifier {
   };
   Source? get noteTarget => _active?._noteTarget;
   Source? get proofTarget => _active?._proofTarget;
+  bool get hasPlatesOrOrigins => book?.hasIllustrations == true;
+  int? get originBlock => _active?._anchor?.block;
   List<SourceSpan>? get suspectColumns => _active?._suspectColumns;
   String? get collationNotes => _active?._collationNotes;
   SamplePage? get sample => part == BookPart.body ? _active?._sample : null;
@@ -267,9 +311,17 @@ class Reader extends ChangeNotifier {
   bool get canUndo => book?.canUndo == true;
   String get undoLabel => switch (book?.undoCorrection) {
     null => '撤销删除',
-    (original: null, range: _) => '撤销专名线',
-    _ => '撤销改字',
+    final patch when patch.flow => '撤销行款与分层',
+    final patch when patch.annotation => '撤销评点',
+    _ when book?.undoIllustration == 'plate' => '撤销图版',
+    _ when book?.undoIllustration == 'folio' => '撤销原叶标记',
+    final patch => patch.original == null ? '撤销专名线' : '撤销改字',
   };
+  Uint8List? scanBookmark(String digest) => _active?._scanBookmarks[digest];
+  void rememberScan(String digest, Uint8List bookmark) {
+    _active?._scanBookmarks[digest] = bookmark;
+  }
+
   bool get canRestore => _active?.canRestore == true;
   String? get copyrightNotice {
     final current = book;
@@ -291,6 +343,7 @@ class Reader extends ChangeNotifier {
     // title-only contents page has its own Rust link to the first body page.
     if (current.printedOutline.isEmpty &&
         selected?.path != null &&
+        current.reading?.canonOnly != true &&
         !options.omitCopyright) {
       return [
         (
@@ -401,7 +454,10 @@ class Reader extends ChangeNotifier {
   bool _current(int revision) => !_closed && revision == _revision;
 
   String _errorText(String label, Exception error) => switch (error) {
-    MoyeError(code: 'hidden_source') => '${error.message}，请关闭“移除版权页”后再跳转。',
+    MoyeError(code: 'hidden_source') =>
+      book?.reading?.canonOnly == true
+          ? '${error.message}，请先从“更多操作”切回“经注疏合读”。'
+          : '${error.message}，请关闭“移除版权页”后再跳转。',
     MoyeError(code: 'invalid_source') => '原文位置无效或已过期，请重新定位。${error.message}',
     MoyeError() => error.message,
     PlatformException() => '系统操作失败：${error.message ?? error.code}',
@@ -478,17 +534,28 @@ class Reader extends ChangeNotifier {
     );
   }
 
-  Future<void> _loadFile(int revision, QueueEntry entry) async {
+  Future<void> _loadFile(
+    int revision,
+    QueueEntry entry, {
+    bool activate = true,
+  }) async {
     try {
       final next = await entry._openFile(_engine);
       try {
         if (!_current(revision)) return;
-        await _refresh(revision, entry, next, entry.publication);
+        await _refresh(
+          revision,
+          entry,
+          next,
+          next.manuscript?.publication ?? entry.publication,
+        );
         if (!_current(revision)) return;
+        if (next.manuscript case final saved?) entry._adopt(saved);
         entry
           .._book = next
+          .._markSaved()
           .._error = null;
-        _activate(entry);
+        if (activate) _activate(entry);
       } finally {
         if (!_closed && entry.book == null) await _engine.close(next.session);
       }
@@ -545,7 +612,7 @@ class Reader extends ChangeNotifier {
       revision,
       _engine.open(manuscript, layout),
       manuscript,
-      replace: replace,
+      replace: replace && !hasPlatesOrOrigins,
       layout: layout,
       style: scanSettings?.style,
       suspectColumns: suspectColumns,
@@ -561,6 +628,38 @@ class Reader extends ChangeNotifier {
         _open(revision, _engine.openFile(file, options), null, path: file);
     return path == null ? pickMobileDocument(open) : open(path);
   }, exclusive: true);
+
+  Future<void> saveManuscript(Rect origin, {Directory? directory}) =>
+      _run('保存书稿', (revision) async {
+        final entry = selected;
+        final opened = entry?.book;
+        if (entry == null || opened == null) {
+          throw const MoyeError('queue', '请先打开文稿。');
+        }
+        if (entry.isEdition) throw _readOnly;
+        final receipt = await saveManuscriptFile(
+          title: opened.title,
+          directory: directory,
+          shareOrigin: origin,
+          write: (path) => _engine.saveManuscript(
+            opened.session,
+            path,
+            entry.publication,
+            draft: entry.draft,
+            suspectColumns: entry._suspectColumns,
+            collationNotes: entry._collationNotes,
+          ),
+        );
+        if (!_current(revision)) return;
+        if (receipt == null) {
+          _report('已取消，未保存书稿。', MessageKind.neutral);
+        } else if (receipt.viaShare) {
+          _report('${receipt.status}。无法确认保存，仍保留未保存提示。');
+        } else {
+          entry._markSaved();
+          _report(receipt.status, MessageKind.saved);
+        }
+      }, exclusive: true);
 
   Future<void> openFolder() => _run('添加文件夹', (revision) async {
     await _enqueue(revision, await pickFolder());
@@ -678,13 +777,69 @@ class Reader extends ChangeNotifier {
   Future<BookPage> previewCover(BookStyle style) =>
       _cover(book!, publication.withStyle(style));
 
-  Future<BookPage> previewTemplate(BodyTemplate template) async {
+  Future<Reader> previewLayout() async {
+    final entry = _active!;
+    final opened = await _engine.openPreview(entry.book!.session);
+    final trial = Reader._preview(_engine);
+    final copy = QueueEntry._(
+      opened,
+      null,
+      null,
+      entry._options,
+      entry.publication,
+    );
+    trial._queue.add(copy);
+    trial._activate(copy);
+    var ready = false;
+    try {
+      final at = entry._anchor;
+      final index = at == null
+          ? 0
+          : (await _engine.locateRetained(
+              opened.session,
+              at,
+              plate: entry._page?.standalonePlate == true,
+            )).index;
+      await trial._refresh(
+        0,
+        copy,
+        opened,
+        entry.publication,
+        part: BookPart.body,
+        index: index,
+        at: at,
+      );
+      ready = true;
+      return trial;
+    } finally {
+      if (!ready) trial.dispose();
+    }
+  }
+
+  Future<void> applyLayout(
+    LayoutOptions layout,
+    BookOptions book, {
+    Source? at,
+  }) => _change(
+    layout,
+    book,
+    at: at,
+    focus: part == BookPart.cover && !book.style.cover ? BookPart.body : null,
+  );
+
+  Future<BookPage> previewTemplate(
+    BodyTemplate template, {
+    bool fullGrid = false,
+  }) async {
     // Never reconfigure the reader's session, even when it shows the example.
     final book = BookOptions(
       style: defaultStyle.withFace(template.face).withPaper(template.paper),
       supplement: publication.supplement,
     );
-    final sample = await _engine.open(example, template.applyTo(options));
+    final sample = await _engine.open(
+      fullGrid ? gridExample : example,
+      template.applyTo(options),
+    );
     try {
       final result = await _engine.page(sample.session, 0, book: book);
       return result.page ?? (throw const MoyeError('page', '未能载入示例正文。'));
@@ -936,10 +1091,22 @@ class Reader extends ChangeNotifier {
               ),
       );
       entry._suspectColumns = suspectColumns;
+      if (manuscript case ScanManuscript(
+        digest: final digest?,
+        bookmark: final bookmark?,
+      )) {
+        entry._scanBookmarks[digest] = bookmark;
+      }
       entry._collationNotes =
           collationNotes ?? (replace ? this.collationNotes : null);
+      if (next.manuscript case final saved?) entry._adopt(saved);
       await _refresh(revision, entry, next, entry.publication);
       if (!_current(revision)) return;
+      entry._markSaved();
+      if (manuscript != null && !asExample) {
+        entry._savedOpening = false;
+        entry._unsavedText = true;
+      }
       final retired = <QueueEntry>[];
       if (showingExample && _active != null) retired.add(_active!);
       if (asExample) {
@@ -969,6 +1136,8 @@ class Reader extends ChangeNotifier {
     int? returnTo,
     Source? at,
     bool inkOnly = false,
+    bool readingOnly = false,
+    bool focusPlate = false,
   }) async {
     final next = await editing;
     if (!_current(revision)) return;
@@ -980,6 +1149,9 @@ class Reader extends ChangeNotifier {
           previous != null && next.canUndo && next.undoCorrection == null
           ? (draft: previous, page: index)
           : null;
+    }
+    if (!readingOnly) {
+      _active!._unsavedText = next.canRestore || !_active!._savedOpening;
     }
     _active!
       .._draft = updated
@@ -1000,7 +1172,11 @@ class Reader extends ChangeNotifier {
     // Publish the invalidation before the next page read can yield a frame.
     notifyListeners();
     if (at != null) {
-      final target = await _engine.locateRetained(next.session, at);
+      final target = await _engine.locateRetained(
+        next.session,
+        at,
+        plate: focusPlate,
+      );
       if (!_current(revision)) return;
       index = target.index;
       at = target.source;
@@ -1045,6 +1221,7 @@ class Reader extends ChangeNotifier {
       end: (block: last.source.block, byte: last.endByte),
     );
 
+    final preserve = book!.reading?.hiddenBlocks ?? const <int>{};
     if (columns != null) {
       Future<Iterable<Glyph>> glyphs(BodyColumn point) async {
         final page = await leaf(point.index);
@@ -1057,16 +1234,30 @@ class Reader extends ChangeNotifier {
 
       final first = (await glyphs(columns.start)).first;
       final last = (await glyphs(columns.end)).last;
-      return manuscript.without([span(first, last)]);
+      return manuscript.without([span(first, last)], preserve: preserve);
     }
     final spans = <SourceSpan>[];
     for (final range
         in pages?.ranges ?? [(start: visible.index, end: visible.index)]) {
-      final first = (await leaf(range.start)).glyphs.first;
-      final last = (await leaf(range.end)).glyphs.last;
+      var start = range.start, end = range.end;
+      if ((await leaf(start)).standalonePlate ||
+          (await leaf(end)).standalonePlate) {
+        throw const MoyeError('invalid_page', '请以文字页为起止页；整叶图版请在图版设置中移除。');
+      }
+      while (start <= end && (await leaf(start)).glyphs.isEmpty) {
+        start++;
+      }
+      if (start > end) {
+        throw const MoyeError('invalid_page', '空面没有可删除的正文，请调整下一面的行款。');
+      }
+      final first = (await leaf(start)).glyphs.first;
+      while (end > start && (await leaf(end)).glyphs.isEmpty) {
+        end--;
+      }
+      final last = (await leaf(end)).glyphs.last;
       spans.add(span(first, last));
     }
-    return manuscript.without(spans);
+    return manuscript.without(spans, preserve: preserve);
   }
 
   Future<void> remove(int? column) => _remove(column: column);
@@ -1112,6 +1303,7 @@ class Reader extends ChangeNotifier {
     if (!canUndo) throw const MoyeError('undo', '没有可撤销的操作。');
     if (book!.undoCorrection case final patch?) {
       final text = patch.original;
+      final plate = book!.undoIllustration == 'plate';
       final updated = text == null
           ? draft
           : await draft?.replace(patch.range, text);
@@ -1120,7 +1312,10 @@ class Reader extends ChangeNotifier {
         revision,
         _engine.undo(book!.session),
         updated: updated,
-        at: patch.range.start,
+        at: plate
+            ? (block: patch.range.start.block, byte: 0)
+            : patch.range.start,
+        focusPlate: plate,
         inkOnly: text == null,
       );
     }
@@ -1316,6 +1511,19 @@ class Reader extends ChangeNotifier {
     return _engine.proofPage(opened.session, index, publication);
   }
 
+  Future<List<OpeningParagraph>> openingText(BookPage leaf) async {
+    if (edition != null) throw _readOnly;
+    if (leaf != visiblePage || leaf.part != BookPart.body) {
+      throw const MoyeError('stale', '当前书页已变更，请重新对照。');
+    }
+    final anchors = SplayTreeMap<int, Source>();
+    for (final glyph in leaf.glyphs) {
+      anchors.putIfAbsent(glyph.source.block, () => glyph.source);
+    }
+    if (anchors.isEmpty) return const [];
+    return _engine.openingText(book!.session, anchors.values.toList());
+  }
+
   Future<Witness> witness(QueueEntry entry) async {
     if (!_queue.contains(entry)) throw const MoyeError('queue', '文稿已移除。');
     return _readWitness(entry);
@@ -1392,35 +1600,198 @@ class Reader extends ChangeNotifier {
   Future<void> setName(SourceSpan range, bool enabled, {BookPage? leaf}) =>
       _correct(leaf ?? page, range, mark: enabled);
 
+  Future<List<BookAnnotation>> annotationsAt(
+    BookPage leaf,
+    SourceSpan range,
+  ) async {
+    if (edition != null) throw _readOnly;
+    if (leaf != page || part != BookPart.body) {
+      throw const MoyeError('stale_selection', '书页已变，请重新选字。');
+    }
+    return _engine.annotationsAt(
+      book!.session,
+      range,
+      leaf.originalText(range),
+    );
+  }
+
+  Future<void> annotate(
+    BookPage leaf,
+    BookAnnotation item, {
+    bool remove = false,
+  }) => _run(remove ? '移除评点' : '写入评点', (revision) {
+    if (edition != null) throw _readOnly;
+    if (leaf != page || part != BookPart.body) {
+      throw const MoyeError('stale_selection', '书页已变，请重新选字。');
+    }
+    return _edit(
+      revision,
+      _engine.annotate(
+        book!.session,
+        item,
+        leaf.originalText(item.range),
+        remove: remove,
+      ),
+      at: item.range.start,
+      updated: draft,
+      inkOnly: true,
+    );
+  }, exclusive: true);
+
+  Future<void> showAnnotations(bool visible) =>
+      _run(visible ? '显示评点' : '隐藏评点', (revision) async {
+        if (edition != null) throw _readOnly;
+        final leaf = page;
+        if (part != BookPart.body ||
+            leaf == null ||
+            leaf.annotationsVisible == null) {
+          throw const MoyeError('page', '请先打开有评点的文稿正文。');
+        }
+        final id = book!.session;
+        final entry = _active!;
+        await _engine.showAnnotations(id, visible);
+        if (!_current(revision)) return;
+        try {
+          final fresh = await _engine.page(id, leaf.index, book: publication);
+          if (!_current(revision)) return;
+          entry._page =
+              fresh.page ?? (throw const MoyeError('page', '无法重新读取当前页。'));
+          entry._progress = fresh.progress;
+          entry._invalidateOutput();
+        } on MoyeError {
+          if (_current(revision)) {
+            await _engine.showAnnotations(id, leaf.annotationsVisible!);
+          }
+          rethrow;
+        }
+      }, exclusive: true);
+
   Future<void> replace(BookPage leaf, SourceSpan range, String text) =>
       _correct(leaf, range, replacement: text);
+
+  Future<void> setPlate(
+    BookPage leaf,
+    SourceSpan range, {
+    int? columns,
+    String caption = '',
+    Uint8List? image,
+  }) => _illustrate(
+    leaf,
+    range,
+    plate: true,
+    columns: columns,
+    caption: caption,
+    image: image,
+  );
+
+  Future<void> setFolio(BookPage leaf, SourceSpan range, Json? folio) =>
+      _illustrate(leaf, range, plate: false, folio: folio);
+
+  Future<void> _illustrate(
+    BookPage leaf,
+    SourceSpan range, {
+    required bool plate,
+    Json? folio,
+    int? columns,
+    String caption = '',
+    Uint8List? image,
+  }) => _run(plate ? '调整图版' : '标记原叶', (revision) async {
+    if (edition != null) throw _readOnly;
+    if (leaf != page || part != BookPart.body) {
+      throw const MoyeError('stale_selection', '书页已变，请重新选字。');
+    }
+    final block = range.start.block;
+    // A plate is placed at the paragraph head. Its selected word can be on
+    // a later page even when the image itself only spans a few columns.
+    final anchor = leaf.plateSpecs[block]?.anchor;
+    final source = anchor == range
+        ? leaf.plateSources['$block'] as String?
+        : null;
+    final expected = source ?? leaf.originalText(range);
+    final id = book!.session;
+    final focus = plate && columns != null || !plate && leaf.standalonePlate;
+    await _edit(
+      revision,
+      plate
+          ? _engine.setPlate(
+              id,
+              range,
+              expected,
+              columns: columns,
+              caption: caption,
+              image: image,
+            )
+          : _engine.setFolio(id, range, expected, folio),
+      updated: draft,
+      at: focus ? (block: block, byte: 0) : range.start,
+      focusPlate: focus,
+      inkOnly: true,
+    );
+  }, exclusive: true);
+
+  Future<FlowSelection> flowChoice(BookPage leaf, SourceSpan range) async {
+    if (edition != null) throw _readOnly;
+    if (leaf != page || part != BookPart.body) {
+      throw const MoyeError('stale_selection', '书页已变，请重新选字。');
+    }
+    return _engine.flowChoice(book!.session, range, leaf.originalText(range));
+  }
+
+  Future<void> setFlow(BookPage leaf, SourceSpan range, FlowChoice choice) =>
+      _correct(leaf, range, flow: choice);
+
+  Future<void> setCanonOnly(bool enabled) => _run('切换经注疏', (revision) async {
+    if (edition != null) throw _readOnly;
+    await _edit(
+      revision,
+      _engine.setCanonOnly(book!.session, enabled),
+      updated: draft,
+      at: _active!._anchor ?? (block: 0, byte: 0),
+      inkOnly: true,
+      readingOnly: true,
+    );
+    if (_current(revision)) {
+      _report(enabled ? '只看经文：预览和导出均隐藏手动标记的注疏。' : '已切回经注疏合读。');
+    }
+  }, exclusive: true);
 
   Future<void> _correct(
     BookPage? leaf,
     SourceSpan range, {
     String? replacement,
     bool? mark,
-  }) => _run(mark == null ? '校改文字' : '标记专名', (revision) async {
-    if (edition != null) throw _readOnly;
-    if (leaf == null || leaf != page || part != BookPart.body) {
-      throw const MoyeError('stale_selection', '书页已变，请重新选字。');
-    }
-    final expected = leaf.originalText(range);
-    final updated = replacement == null
-        ? draft
-        : await draft?.replace(range, replacement);
-    if (!_current(revision)) return;
-    final id = book!.session;
-    await _edit(
-      revision,
-      mark == null
-          ? _engine.replace(id, range, expected, replacement!)
-          : _engine.markName(id, range, expected, mark),
-      at: range.start,
-      updated: updated,
-      inkOnly: mark != null,
-    );
-  }, exclusive: true);
+    FlowChoice? flow,
+  }) => _run(
+    flow != null
+        ? '调整行款与分层'
+        : mark == null
+        ? '校改文字'
+        : '标记专名',
+    (revision) async {
+      if (edition != null) throw _readOnly;
+      if (leaf == null || leaf != page || part != BookPart.body) {
+        throw const MoyeError('stale_selection', '书页已变，请重新选字。');
+      }
+      final expected = leaf.originalText(range);
+      final updated = replacement == null
+          ? draft
+          : await draft?.replace(range, replacement);
+      if (!_current(revision)) return;
+      final id = book!.session;
+      await _edit(
+        revision,
+        flow != null
+            ? _engine.setFlow(id, range, expected, flow)
+            : mark == null
+            ? _engine.replace(id, range, expected, replacement!)
+            : _engine.markName(id, range, expected, mark),
+        at: range.start,
+        updated: updated,
+        inkOnly: replacement == null,
+      );
+    },
+    exclusive: true,
+  );
 
   Future<void> applyTemplate(BodyTemplate template, {Source? at}) => _change(
     template.applyTo(options),
@@ -1513,8 +1884,13 @@ class Reader extends ChangeNotifier {
     final style = publication.style;
     for (final entry in _queue) {
       if (entry == selected) continue;
-      final coverOnly = edition != null || entry.isEdition;
       try {
+        // A saved manuscript has its own slip and layout, unlike a raw import.
+        if (entry._pendingManuscript) {
+          await _loadFile(revision, entry, activate: false);
+          if (!_current(revision)) return;
+        }
+        final coverOnly = edition != null || entry.isEdition;
         await _apply(
           revision,
           entry,
@@ -1571,7 +1947,11 @@ class Reader extends ChangeNotifier {
         }
         if (result != null) {
           if (anchor != null) {
-            retained = await _engine.locateRetained(id, anchor);
+            retained = await _engine.locateRetained(
+              id,
+              anchor,
+              plate: at == null && entry._page?.standalonePlate == true,
+            );
             if (!_current(revision)) return;
           }
           updated = opened.reconfigured(result, progress: retained?.progress);
@@ -1620,7 +2000,10 @@ class Reader extends ChangeNotifier {
       entry
         .._invalidateOutput()
         .._options = layout
-        .._publication = book;
+        .._publication = book
+        .._unsavedStyle =
+            !mapEquals(entry._savedLayout?.toJson(), layout.toJson()) ||
+            !mapEquals(entry._savedPublication?.toJson(), book.toJson());
     }
   }
 
@@ -1702,12 +2085,12 @@ class Reader extends ChangeNotifier {
   bool deferClose() {
     if (mobile || _closed) return false;
     if (_closeRequested) return true;
-    if (!exporting && !scanning) return false;
+    if (!busy) return false;
     _closeRequested = true;
     if (scanning) {
       activity = '正在等待扫描结束…';
       notifyListeners();
-    } else {
+    } else if (exporting) {
       stop();
     }
     return true;
@@ -1796,6 +2179,9 @@ class Reader extends ChangeNotifier {
     // book before opening the next, even if the exporter rejected it.
     final temporary = entry.book == null;
     final source = entry.book ?? await entry._openFile(_engine);
+    final publication = temporary
+        ? source.manuscript?.publication ?? entry.publication
+        : entry.publication;
     try {
       if (!_current(revision) || _stop) return null;
       if (temporary) {
@@ -1820,7 +2206,7 @@ class Reader extends ChangeNotifier {
           format,
           path,
           work.path,
-          book: entry.publication,
+          book: publication,
         );
       } else {
         final job = await _engine.startExport(
@@ -1828,7 +2214,7 @@ class Reader extends ChangeNotifier {
           format,
           path,
           work.path,
-          book: entry.publication,
+          book: publication,
         );
         result = await _collectExport(session, job);
       }
@@ -2081,7 +2467,7 @@ class Reader extends ChangeNotifier {
       work = await Directory.systemTemp.createTemp('moye-');
       await fonts.writeTo(
         work,
-        faces: jobs.any((e) => e.publication.supplement)
+        faces: jobs.any((e) => e.publication.supplement || e._pendingManuscript)
             ? BodyFace.values
             : jobs
                   .where((e) => !e.isEdition)
@@ -2162,6 +2548,12 @@ class Reader extends ChangeNotifier {
   }
 
   Future<void> shutdown() async {
+    if (_preview) {
+      if (_closed) return;
+      _closed = true;
+      if (book case final opened?) await _engine.close(opened.session);
+      return;
+    }
     _closed = true;
     if (!mobile && exporting) {
       stop();

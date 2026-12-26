@@ -1,4 +1,4 @@
-# 墨叶 1.6.2 架构
+# 墨叶 1.7.0 开发版架构
 
 新版只在 [Rust 工作区](../engine/Cargo.toml) 实现排版，可独立构建和测试。Windows、macOS、Linux、Android、iOS 共用 [Flutter 交互层](../app/README.md) 和同一引擎，各端原生装载、文件访问与发布仍须分别验证。
 
@@ -39,7 +39,7 @@ EPUB 独立链接目录逐行核对书内路径、标题和 NCX 或 EPUB 3 导�
 
 ## 书页背景
 
-[纸样](../resources/papers/)是七张原创的无文字 JPEG，山水和碎金装饰集中在天头和页边。由 `moye-export` 直接内嵌，Flutter 不重复打包整页图，按款首次使用才通过 [paper_texture](api.md#成书分部预览) 取得并解码，引擎退出时释放。设置面板只载入从实页裁制的 [90×60 缩略图](../app/assets/papers/)，不预取整页纹理。纸样不进入排版会话。普通稿的印刷目录和正文共享同一张底图，封面与导航 UI 不铺纸。每本 PDF 只嵌一个共享图像对象，图像流计入固定部分校验；定版 EPUB 引用同一 `paper.jpg`；离线 HTML 只写一条带数据的样式。无背景沿用原页面，不嵌图。换签不改原页已有的纸样。
+开发版由 `moye-export` 内嵌 11 张[纸样](../resources/papers/)和 4 张[纹理书衣](../resources/covers/)的无文字 JPEG。Flutter 不重复打包整页图，按款首次使用才通过 [paper_texture 或 cover_texture](api.md#成书分部预览) 取得并解码，引擎退出时释放。设置面板只载入从实页裁制的 90×60 [纸样](../app/assets/papers/)和[书衣](../app/assets/covers/)小图，不预取整页纹理。纸样不进入排版会话。普通稿的印刷目录和正文共享同一张底图，封面与导航 UI 不铺纸。PDF 的共享纸样计入固定部分校验，纹理书衣只归封面，换签不改原页纸样。定版 EPUB 引用同一 `paper.jpg`；离线 HTML 只写一条带纸样数据的样式。无背景不嵌纸样图。
 
 ## 成书保版
 
@@ -93,7 +93,13 @@ EPUB 独立链接目录逐行核对书内路径、标题和 NCX 或 EPUB 3 导�
 
 半版正文先求目录页数以确定折面，封面不计奇偶。`LayoutSession::rail` 首次取用时从标题与注号索引记录可换题的块号，按正面页首取篇名，按实际落栏取[朱色层名](typography.md#成书版心)，不为题记追排正文。`BookPlan` 只平移用于拼版的副本，`page`、`locate`、编辑及正文进度不含前置页。导出独立使用相同参数和同一正文会话，不把预览选项写回文稿或覆盖原书名、作者。
 
-移除文稿会随正文会话释放其成书计划；清空队列或退出时释放所有队列会话。删改和撤销记录只在内存中保留，释放后不可恢复，不影响原件或已生成的文件。
+移除文稿会随正文会话释放其成书计划；清空队列或退出时释放所有队列会话。1.6.2 的删改和撤销记录只在内存中保留，释放后不可恢复，不影响原件或已生成的文件。
+
+## 本地书稿（开发版）
+
+[书稿桥](../engine/crates/moye-bridge/src/manuscript.rs)在正文会话锁内保存 `source_document()` 和当前定位，不保存转字后的排印稿、撤销补丁、页界或原件路径。`source_s2t` 只指导入时已完成转换，不等于当前的 `s2t_applied()`。从删改后的版权单元编号重建块范围，保留相邻独立单元和已失去另一端的注号。手编稿额外校验全文编辑框，防止显示稿和再次编辑的文字失配。重开按[书稿协议](api.md#可编辑书稿开发版)校验后，先建新正文会话并恢复专名，再注册句柄；不经保版会话或再次导入。
+
+保存使用同目录临时文件，同步落盘后不覆盖发布。工作台只在取得保存回执后更新本稿保存状态，和成品回执、全局偏好分开。导出未预览书稿也使用稿内参数与题签，关闭后不保留会话。手机只向系统交付临时副本，分享不能证明已保存。
 
 ## 编辑与定位
 
@@ -107,7 +113,7 @@ EPUB 独立链接目录逐行核对书内路径、标题和 NCX 或 EPUB 3 导�
 
 转换依赖 [zhhz 0.8.2](https://crates.io/crates/zhhz/0.8.2)（ljh-sh，声明 Rust 1.74）内嵌的 [OpenCC 数据](https://github.com/BYVoid/OpenCC/tree/cf0e4b6c0e0ec4c9f55a3a5884ba8c292dbe5489/data)，使用标准 `s2t` 的词组、派生词组和单字表，不做区域用语替换。代码及字典均为 [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)，分发时须随包保留许可和来源。首次启用才加载词典，无运行时下载、外置数据目录或系统转换库依赖。
 
-打包时将[离线许可](../engine/licenses/THIRD-PARTY.txt)原样复制为 Flutter 的 `assets/book/THIRD-PARTY.txt`。该 UTF-8 文本包含 lopdf、两项度量依赖、Adobe Core 14 AFM 声明、zhhz、OpenCC 词典、anyhow、原页渲染绑定和横排注号字形处理等组件的版本来源与许可，不替代各字库和 PDFium 动态库自带的许可。更新锁定版本或词典时一并核对。
+打包时将[离线许可](../engine/licenses/THIRD-PARTY.txt)原样复制为 Flutter 的 `assets/book/THIRD-PARTY.txt`。该 UTF-8 文本包含 lopdf、两项度量依赖、Adobe Core 14 AFM 声明、zhhz、OpenCC 词典、anyhow、原页渲染绑定、横排注号字形处理、书稿保存与插图处理等组件的版本来源与许可，不替代各字库和 PDFium 动态库自带的许可。更新锁定版本或词典时一并核对。
 
 导入稿在原正文会话中编辑。`remove` 与 `remove_columns`、`remove_pages` 共用[删除事务](../engine/crates/moye-layout/src/edit.rs)。跨页选栏只需取首尾页的字素，首尾之间按原文顺序包含隐藏字和夹注两行。批量删页直接使用同一版面的精确页首位置，将重叠范围合并成 UTF-8 原文区间，不为中间页生成字形。所有端点及剩余内容检查通过后才统一删改，删空的段落一并移除，不能删空整本书。
 
@@ -119,7 +125,7 @@ EPUB 独立链接目录逐行核对书内路径、标题和 NCX 或 EPUB 3 导�
 
 ## 边界与状态
 
-产品及 Rust 工作区各包版本为 `1.6.2`，[Flutter 构建号](../app/pubspec.yaml)为 `21`，`develop/v2` 是集成分支名，桥协议仍为 [ABI 1](api.md)。右起分页、禁则、双行夹注、章节与诗词规则见[排版规范](typography.md)，动态库与旧版差分、文件及长书验证见[验收说明](testing.md)。[注号索引](../engine/crates/moye-layout/src/notes.rs) 只保存成对的原文位置，翻页时从正文页提取热区，不提前排到远端尾注。智能开关与正文改动会重建索引。PDF、EPUB 和 HTML 从拼版后的同一页取注号热区，写入双向链接。成书可选汉字字面，字库选择不参与布局。新增的桥能力与 Flutter 工作台实际启用的功能须分别验收。
+本分支为未发布的 `1.7.0` 开发版，[Flutter 构建号](../app/pubspec.yaml)为 `22`，[Rust 工作区](../engine/Cargo.toml)各包同为 `1.7.0`。`develop/v2` 是集成分支名，桥协议仍为 [ABI 1](api.md)。右起分页、禁则、双行夹注、章节与诗词规则见[排版规范](typography.md)，动态库与旧版差分、文件及长书验证见[验收说明](testing.md)。[注号索引](../engine/crates/moye-layout/src/notes.rs) 只保存成对的原文位置，翻页时从正文页提取热区，不提前排到远端尾注。智能开关与正文改动会重建索引。PDF、EPUB 和 HTML 从拼版后的同一页取注号热区，写入双向链接。成书可选汉字字面，字库选择不参与布局。新增的桥能力与 Flutter 工作台实际启用的功能须分别验收。
 
 建立基线时本机缺少 Flutter、Dart 和 `flutter_rust_bridge_codegen`，无法同步生成和验证两端绑定。首版使用稳定 C ABI + Dart FFI，导出三个符号，以 UTF-8 JSON 一次传入本地路径或手编文档，按需取整页；无需在核心引入 Flutter SDK。代价是编解码及内存复制，须以实测决定是否升级批量编码。以后引入生成桥也不改变排版算法或文档模型。
 

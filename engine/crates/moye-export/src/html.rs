@@ -58,11 +58,17 @@ fn finish(
     out: &mut Output<'_>,
     nonce: u128,
     cover: bool,
+    annotations: bool,
     pages: usize,
     bookmarks: &[Bookmark],
     control: &ExportControl,
 ) -> Result<usize> {
     control.stage(ExportStage::Finishing)?;
+    let toggle = if annotations {
+        r#"<button id="annotations" aria-pressed="true" title="隐藏评点">评点</button>"#
+    } else {
+        ""
+    };
     writeln!(
         out,
         r#"</head><body data-pages="{pages}" data-cover="{}">
@@ -71,7 +77,7 @@ fn finish(
 <div><h2 id="toc-title">目录</h2><button id="close" aria-label="关闭目录">×</button></div>
 <nav aria-label="书签">"#,
         usize::from(cover),
-        include_str!("html/reader.html")
+        include_str!("html/reader.html").replace("<!--annotations-->", toggle)
     )?;
     navigation(out, bookmarks, control)?;
     writeln!(
@@ -100,7 +106,24 @@ pub(super) fn write(
     if let Some(jpeg) = publication.paper().jpeg_base64() {
         writeln!(out, "<style>.leaf svg[data-paper]{{background:url(data:image/jpeg;base64,{jpeg}) center/100% 100% no-repeat}}</style>")?;
     }
+    if let Some(jpeg) = publication.cover_texture() {
+        writeln!(out, "<style>.leaf svg.moye-cover{{background:url(data:image/jpeg;base64,{}) center/100% 100% no-repeat}}</style>", Base64Display::new(jpeg, &STANDARD))?;
+    }
+    let mut annotations = false;
+    for id in publication.session.printed_assets() {
+        control.check()?;
+        let data = publication
+            .session
+            .plate_asset(id)
+            .ok_or(crate::ExportError::Invalid("缺少图版资源"))?;
+        writeln!(
+            out,
+            r#"<script id="plate-{id}" type="image/jpeg">{}</script>"#,
+            Base64Display::new(data, &STANDARD)
+        )?;
+    }
     let pages = publication.pages(|sheet, session| {
+        annotations |= !sheet.annotations.is_empty();
         // Each inert data block is independently decodable. Neither the writer
         // nor the viewer needs an expanded tree of the entire book.
         let data = svg_page(sheet, session, body, fonts, control, Svg::Inline)?;
@@ -131,6 +154,7 @@ pub(super) fn write(
         out,
         nonce,
         publication.contents_start != 0,
+        annotations,
         pages,
         &publication.bookmarks,
         control,
@@ -164,6 +188,7 @@ impl ImageBook<'_> {
             &mut out,
             nonce,
             self.cover,
+            false,
             self.count()?,
             &bookmarks,
             control,

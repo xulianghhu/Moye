@@ -1,5 +1,6 @@
 use super::{names::Names, proof::Correction, LayoutError, LayoutSession};
-use moye_model::{Block, NoteAnchor, Page, SourcePosition, SourceRange};
+use moye_model::{Annotation, Block, FlowSettings, NoteAnchor, Page, SourcePosition, SourceRange};
+use std::borrow::Cow;
 use std::ops::{Range, RangeInclusive};
 
 #[derive(Default)]
@@ -12,7 +13,10 @@ pub(super) struct Edits {
 struct Deletion {
     preceding: Vec<Correction>,
     names: Names,
+    flow: FlowSettings,
+    annotations: Vec<Annotation>,
     anchors: Vec<NoteAnchor>,
+    illustrations: crate::illustrations::Removed,
     blocks: Vec<(usize, Block)>,
     units: Vec<(usize, usize)>,
     // Pre-edit block number, byte offset in the surviving text.
@@ -68,6 +72,13 @@ impl LayoutSession {
                 }
                 let start = layout.starts[*range.start()];
                 let end = layout.starts[*range.end() + 1];
+                if layout.standalone_plate(*range.start()) || layout.standalone_plate(*range.end())
+                {
+                    return Err(LayoutError::InvalidPageRange);
+                }
+                if start == end {
+                    return Err(LayoutError::EmptyFace);
+                }
                 if let Some(prev) = spans.last_mut().filter(|s| s.end >= start) {
                     prev.end = prev.end.max(end);
                 } else {
@@ -116,6 +127,10 @@ impl LayoutSession {
         let mut deletion = Deletion::apply(blocks, units, visible, &cuts)?;
         deletion.preceding = std::mem::take(&mut self.edits.corrections);
         deletion.names = self.names.cut(&deletion.blocks, &cuts);
+        deletion.flow = self.flow.clone();
+        crate::rules::cut(&mut self.flow, &deletion.blocks, &cuts);
+        deletion.annotations = self.annotations.cut(&deletion.blocks, &cuts);
+        deletion.illustrations = self.illustrations.cut(&deletion.blocks, &cuts);
         if !self.note_anchors.is_empty() {
             let mut shift = after_cut(&deletion.blocks, &cuts);
             self.note_anchors.retain_mut(|anchor| {
@@ -127,6 +142,18 @@ impl LayoutSession {
                     false
                 }
             });
+        }
+        // A partial cut can join two fragments into a new note marker or
+        // grapheme. Reject rather than leaving a start inside a single cell.
+        if !self.flow.starts.is_empty() {
+            for group in deletion.fragments.chunk_by(|a, b| a.0.block == b.0.block) {
+                let old = group[0].0.block;
+                let block = old - deletion.blocks.partition_point(|(i, _)| *i < old);
+                if let Err(error) = self.validate_block_starts(block) {
+                    deletion.revert(self);
+                    return Err(error);
+                }
+            }
         }
         if let Some(previous) = self.edits.undo.replace(deletion) {
             self.edits.earlier.push(previous);
@@ -213,6 +240,78 @@ pub(super) fn after_restore<'a>(
 }
 
 impl LayoutSession {
+    /// Resolve a surviving manuscript anchor against this session's opening
+    /// text, without restoring the book, moving pagination or cloning a draft.
+    pub fn opening_paragraph(
+        &self,
+        mut at: SourcePosition,
+    ) -> Result<(SourcePosition, Cow<'_, str>), LayoutError> {
+        self.printed_position(at, false)?;
+        let current = &self
+            .source_document()
+            .blocks
+            .get(at.block)
+            .ok_or(LayoutError::InvalidSource)?
+            .text;
+        if at.byte >= current.len() || !current.is_char_boundary(at.byte) {
+            return Err(LayoutError::InvalidSource);
+        }
+        let mut text = Cow::Borrowed(current.as_str());
+        let mut corrections = &self.edits.corrections;
+        let mut deletions = self
+            .edits
+            .undo
+            .iter()
+            .chain(self.edits.earlier.iter().rev());
+        loop {
+            for change in corrections.iter().rev() {
+                if let Correction::Proof {
+                    range,
+                    original: Some(old),
+                    ..
+                } = change
+                {
+                    if range.block != at.block {
+                        continue;
+                    }
+                    if at.byte >= range.end {
+                        at.byte = at.byte - range.end + range.start + old.len();
+                    } else if at.byte >= range.start {
+                        // A replacement may have no one-to-one character mapping.
+                        at.byte = range.start;
+                    }
+                    text.to_mut().replace_range(range.start..range.end, old);
+                }
+            }
+            let Some(cut) = deletions.next() else {
+                return Ok((at, text));
+            };
+            // Entry i was removed just before surviving index (old_index - i).
+            let (mut lo, mut hi) = (0, cut.blocks.len());
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if cut.blocks[mid].0 - mid <= at.block {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            at.block += lo;
+            let start = cut.fragments.partition_point(|(p, _)| p.block < at.block);
+            let end = cut.fragments.partition_point(|(p, _)| p.block <= at.block);
+            if start < end {
+                let group = &cut.fragments[start..end];
+                at.byte += group
+                    .iter()
+                    .take_while(|(p, _)| p.byte <= at.byte)
+                    .map(|(_, s)| s.len())
+                    .sum::<usize>();
+                restore_fragments(text.to_mut(), group);
+            }
+            corrections = &cut.preceding;
+        }
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.edits.corrections.is_empty() || self.edits.undo.is_some()
     }
@@ -361,7 +460,10 @@ impl Deletion {
         Ok(Self {
             preceding: Vec::new(),
             names: Names::default(),
+            flow: FlowSettings::default(),
+            annotations: Vec::new(),
             anchors: Vec::new(),
+            illustrations: Default::default(),
             blocks: extract(blocks, &whole),
             units: extract(units, &whole),
             fragments,
@@ -370,6 +472,16 @@ impl Deletion {
 
     fn revert(self, layout: &mut LayoutSession) {
         layout.edits.corrections = self.preceding;
+        layout.flow = FlowSettings {
+            canon_only: layout.flow.canon_only,
+            ..self.flow
+        };
+        layout
+            .annotations
+            .restore(self.annotations, &self.blocks, &self.fragments);
+        layout
+            .illustrations
+            .restore(self.illustrations, &self.blocks, &self.fragments);
         layout
             .names
             .restore(self.names, &self.blocks, &self.fragments);
@@ -393,16 +505,81 @@ impl Deletion {
         reinsert(blocks, self.blocks);
         reinsert(units, self.units);
         for group in self.fragments.chunk_by(|a, b| a.0.block == b.0.block) {
-            let first = group[0].0;
-            let text = &mut blocks[first.block].text;
-            let mut from = first.byte;
-            let mut restored = String::new();
-            for (pos, fragment) in group {
-                restored.push_str(&text[from..pos.byte]);
-                restored.push_str(fragment);
-                from = pos.byte;
-            }
-            text.replace_range(first.byte..from, &restored);
+            restore_fragments(&mut blocks[group[0].0.block].text, group);
         }
+    }
+}
+
+fn restore_fragments(text: &mut String, group: &[(SourcePosition, String)]) {
+    let start = group[0].0.byte;
+    let mut from = start;
+    let mut restored = String::new();
+    for (pos, fragment) in group {
+        restored.push_str(&text[from..pos.byte]);
+        restored.push_str(fragment);
+        from = pos.byte;
+    }
+    text.replace_range(start..from, &restored);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moye_model::{Document, LayoutOptions};
+
+    #[test]
+    fn opening_text_reverses_interleaved_corrections_and_whole_and_partial_cuts() {
+        let opening = format!("原，{}尾。", "溪".repeat(80));
+        let mut layout = LayoutSession::new(
+            Document {
+                blocks: vec![
+                    Block::paragraph("序"),
+                    Block::paragraph("序"),
+                    Block::paragraph(&opening),
+                ],
+                ..Default::default()
+            },
+            LayoutOptions {
+                columns: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let first = |block| SourceRange {
+            block,
+            start: 0,
+            end: 3,
+        };
+        layout.replace(first(2), "原", "新𠀀文").unwrap();
+        layout.remove_pages(std::iter::once(0..=1)).unwrap();
+        layout.replace(first(0), "新", "校訂").unwrap();
+        layout.remove(0, Some(0)).unwrap();
+        let check = |layout: &LayoutSession, block: usize| {
+            let current = &layout.source_document().blocks[block].text;
+            let (at, text) = layout
+                .opening_paragraph(SourcePosition {
+                    block,
+                    byte: current.find('尾').unwrap(),
+                })
+                .unwrap();
+            assert_eq!(
+                at,
+                SourcePosition {
+                    block: 2,
+                    byte: opening.find('尾').unwrap()
+                }
+            );
+            assert_eq!(text, opening);
+        };
+        let progress = layout.progress();
+        check(&layout, 0);
+        assert_eq!(layout.progress(), progress);
+        layout.undo().unwrap();
+        check(&layout, 0);
+        layout.undo().unwrap();
+        check(&layout, 0);
+        layout.restore().unwrap();
+        check(&layout, 2);
+        assert!(!layout.can_restore());
     }
 }

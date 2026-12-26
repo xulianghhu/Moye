@@ -14,8 +14,20 @@ import 'book.dart';
 
 bool get mobile => Platform.isAndroid || Platform.isIOS;
 const macDocuments = MethodChannel('moye/documents');
-const _extensions = ['txt', 'epub', 'docx', 'pdf', 'mobi', 'azw', 'azw3'];
-const documentTypes = 'TXT、EPUB、DOCX、文字 PDF、墨叶成书 PDF 或无 DRM 的 MOBI、AZW、AZW3';
+const _extensions = [
+  'txt',
+  'epub',
+  'docx',
+  'pdf',
+  'mobi',
+  'azw',
+  'azw3',
+  'moye',
+];
+const documentTypes =
+    '墨叶书稿（.moye）、TXT、EPUB、DOCX、文字 PDF、墨叶成书 PDF 或无 DRM 的 MOBI、AZW、AZW3';
+
+bool isManuscript(String path) => p.extension(path).toLowerCase() == '.moye';
 
 bool _supported(String path) =>
     _extensions.contains(p.extension(path).toLowerCase().replaceFirst('.', ''));
@@ -236,6 +248,37 @@ typedef ExportReceipt = ({
 });
 
 typedef FileReceipt = ({String status, bool viaShare});
+
+Future<FileReceipt?> saveManuscriptFile({
+  required String title,
+  required Rect shareOrigin,
+  required Future<void> Function(String path) write,
+  Directory? directory,
+}) async {
+  if (!mobile && directory == null) {
+    final folder = await FilePicker.pickDirectory(
+      dialogTitle: '保存墨叶书稿（.moye，同名自动编号）',
+    );
+    if (folder == null) return null;
+    directory = Directory.fromUri(folder);
+  }
+  final work = mobile
+      ? await Directory.systemTemp.createTemp('moye-draft-')
+      : null;
+  try {
+    final path = await _newPath(work ?? directory!, title, '书稿', 'moye');
+    await write(path);
+    if (!mobile) return (status: '已保存书稿：$path', viaShare: false);
+    return await _finishFile(
+      File(path),
+      'application/octet-stream',
+      shareOrigin,
+      false,
+    );
+  } finally {
+    if (work != null) await work.delete(recursive: true);
+  }
+}
 
 Future<FileReceipt?> savePageImage({
   required Uint8List png,

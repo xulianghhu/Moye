@@ -1,5 +1,5 @@
-墨叶 1.6.2 · PDF 处理、离线简转繁与原页渲染
-Third-party notices for PDF processing, Chinese conversion and page rendering
+墨叶 1.7.0 · PDF 处理、离线简转繁、原页渲染与书稿插图
+Third-party notices for PDF processing, Chinese conversion, page rendering, manuscripts and illustrations
 
 下列组件的许可及来源随引擎提供。字体文件的许可另随相应字库分发。
 
@@ -466,3 +466,18 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+7. 书稿保存、校验与插图处理
+
+以下未修改的 Rust 组件采用 Apache-2.0，许可全文见第 2 节。
+
+crc32fast 1.5.6 — https://github.com/srijs/rust-crc32fast
+tempfile 3.27.0 — https://github.com/Stebalien/tempfile
+sha2 0.10.9 — https://github.com/RustCrypto/hashes
+image 0.25.9 — https://github.com/image-rs/image
+moxcms 0.7.11 — https://github.com/awxkee/moxcms
+pxfm 0.1.30 — https://github.com/awxkee/pxfm
+zune-core 0.5.6、zune-jpeg 0.5.19 — https://github.com/etemesi254/zune-image
+
+byteorder-lite 0.1.0 — MIT（许可全文见第 4 节）— https://github.com/image-rs/byteorder-lite
+Copyright (c) 2015 Andrew Gallant

@@ -9,7 +9,7 @@ Future<void> openCollation(BuildContext context, Reader reader) =>
     showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _CollationDialog(reader, reader.selected!),
+      builder: (_) => CollationPanel(reader, reader.selected!),
     );
 
 Iterable<String> _chunks(String text) sync* {
@@ -63,24 +63,44 @@ Future<void> showNotes(BuildContext context, String notes) {
   );
 }
 
-class _CollationDialog extends StatefulWidget {
-  const _CollationDialog(this.reader, this.base);
+class CollationPanel extends StatefulWidget {
+  const CollationPanel(this.reader, this.base, {super.key, this.onClose});
   final Reader reader;
   final QueueEntry base;
+  final VoidCallback? onClose;
 
   @override
-  State<_CollationDialog> createState() => _CollationDialogState();
+  State<CollationPanel> createState() => CollationPanelState();
 }
 
-class _CollationDialogState extends State<_CollationDialog> {
+class CollationPanelState extends State<CollationPanel> {
   Collation? result;
   int index = 0;
   bool append = false;
   bool changed = false;
   String? activity;
   String? error;
+  int _request = 0;
+  bool _finishing = false;
+  bool get _embedded => widget.onClose != null;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.reader.confirmCollation = confirmLeave;
+  }
+
+  @override
+  void dispose() {
+    if (widget.reader.confirmCollation == confirmLeave) {
+      widget.reader.confirmCollation = null;
+    }
+    super.dispose();
+  }
 
   Future<void> _compare([QueueEntry? other]) async {
+    final request = ++_request;
+    bool active() => mounted && request == _request;
     setState(() {
       activity = '读取底本…';
       error = null;
@@ -90,19 +110,21 @@ class _CollationDialogState extends State<_CollationDialog> {
       final b = other == null
           ? await reader.pickWitness()
           : await reader.witness(other);
-      if (!mounted || b == null) return;
+      if (!active() || b == null) return;
       final a = await reader.witness(widget.base);
-      if (!mounted) return;
+      if (!active()) return;
       setState(() => activity = '正在本机对勘…');
-      result = await Collation.compare(a, b);
+      final compared = await Collation.compare(a, b);
+      if (active()) result = compared;
     } on Exception catch (e) {
-      error = '无法对勘：$e';
+      if (active()) error = '无法对勘：$e';
     } finally {
-      if (mounted) setState(() => activity = null);
+      if (active()) setState(() => activity = null);
     }
   }
 
   Future<void> _finish() async {
+    _finishing = true;
     setState(() {
       activity = '排印校订副本…';
       error = null;
@@ -111,6 +133,10 @@ class _CollationDialogState extends State<_CollationDialog> {
       final revision = await result!.revise(appendNotes: append);
       if (!mounted) return;
       final reader = widget.reader;
+      if (reader.selected != widget.base || reader.busy) {
+        error = '甲本已切换或正在处理，请回到原稿后重试。';
+        return;
+      }
       await reader.openDraft(
         revision.draft,
         preserveCharacters: true,
@@ -121,15 +147,17 @@ class _CollationDialogState extends State<_CollationDialog> {
         error = reader.message ?? '未能加入排印队列，请重试。';
         return;
       }
-      Navigator.pop(context);
+      _exit();
     } on Exception catch (e) {
       error = '无法排印校订副本：$e';
     } finally {
+      _finishing = false;
       if (mounted) setState(() => activity = null);
     }
   }
 
-  Future<void> _close() async {
+  Future<bool> confirmLeave() async {
+    if (_finishing) return false;
     if (changed) {
       final discard = await showDialog<bool>(
         context: context,
@@ -148,9 +176,31 @@ class _CollationDialogState extends State<_CollationDialog> {
           ],
         ),
       );
-      if (!mounted || discard != true) return;
+      if (!mounted || discard != true) return false;
     }
-    if (mounted) Navigator.pop(context);
+    return true;
+  }
+
+  void _exit() {
+    if (_embedded) {
+      widget.onClose!();
+    } else {
+      Navigator.pop(context);
+    }
+  }
+
+  Future<void> close() async {
+    if (await confirmLeave() && mounted) _exit();
+  }
+
+  Future<void> _changeWitness() async {
+    if (!await confirmLeave() || !mounted) return;
+    setState(() {
+      result = null;
+      error = null;
+      changed = append = false;
+      index = 0;
+    });
   }
 
   Widget _choose() {
@@ -283,10 +333,7 @@ class _CollationDialogState extends State<_CollationDialog> {
         children: [
           Text('甲《${book.title}》与乙《${book.otherTitle}》的可见正文、分段和标题层级相同。'),
           Text(skipped, style: detail),
-          TextButton(
-            onPressed: () => setState(() => result = null),
-            child: const Text('另选乙本'),
-          ),
+          TextButton(onPressed: _changeWitness, child: const Text('另选乙本')),
         ],
       );
     }
@@ -295,7 +342,17 @@ class _CollationDialogState extends State<_CollationDialog> {
     return ListView(
       key: ValueKey(index),
       children: [
-        Text('甲《${book.title}》  对  乙《${book.otherTitle}》', style: fieldLabel),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '甲《${book.title}》  对  乙《${book.otherTitle}》',
+                style: fieldLabel,
+              ),
+            ),
+            TextButton(onPressed: _changeWitness, child: const Text('另选乙本')),
+          ],
+        ),
         Text('$skipped · 〈段〉表示分段，# 表示标题 · 不判断哪本有误', style: detail),
         const SizedBox(height: 12),
         Wrap(
@@ -336,9 +393,26 @@ class _CollationDialogState extends State<_CollationDialog> {
         ),
         if (d.coarse)
           const Text('本段未能逐字对齐，合并为一处。请核对整段后取舍。', style: TextStyle(color: seal)),
-        _reading(book, d, Reading.left),
-        const SizedBox(height: 10),
-        _reading(book, d, Reading.right),
+        LayoutBuilder(
+          builder: (context, box) {
+            final left = _reading(book, d, Reading.left);
+            final right = _reading(book, d, Reading.right);
+            if (box.maxWidth < 620) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [left, const SizedBox(height: 10), right],
+              );
+            }
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: left),
+                const SizedBox(width: 14),
+                Expanded(child: right),
+              ],
+            );
+          },
+        ),
         const SizedBox(height: 16),
         TextFormField(
           initialValue: d.note,
@@ -359,7 +433,7 @@ class _CollationDialogState extends State<_CollationDialog> {
           controlAffinity: ListTileControlAffinity.leading,
           title: const Text('在副本末尾排入校记', style: fieldLabel),
           subtitle: const Text(
-            '副本可从“更多操作”查阅、复制校记。不附入正文时，移除或退出前请复制留存。',
+            '副本可从“更多操作”查阅、复制校记。不附入正文时，移除或退出前请保存书稿或复制留存。',
             style: detail,
           ),
         ),
@@ -390,61 +464,90 @@ class _CollationDialogState extends State<_CollationDialog> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) => PopScope(
-    canPop: !changed && activity == null,
-    onPopInvokedWithResult: (didPop, _) {
-      if (!didPop && activity == null) _close();
-    },
-    child: Dialog(
-      insetPadding: const EdgeInsets.all(12),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 760, maxHeight: 720),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 10, 20, 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      '两种底本对勘',
-                      style: TextStyle(color: pine, fontSize: 19),
-                    ),
-                  ),
-                  if (activity == null) CloseButton(onPressed: _close),
-                ],
+  Widget _content() => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      if (!_embedded)
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                '两种底本对勘',
+                style: TextStyle(color: pine, fontSize: 19),
               ),
-              if (error != null)
-                Text(
-                  error!,
-                  style: const TextStyle(color: seal),
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              Expanded(
-                child: activity != null
-                    ? Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const CircularProgressIndicator(),
-                            const SizedBox(height: 12),
-                            Text(activity!),
-                          ],
+            ),
+            if (activity == null) CloseButton(onPressed: close),
+          ],
+        ),
+      if (error != null)
+        Text(
+          error!,
+          style: const TextStyle(color: seal),
+          maxLines: 3,
+          overflow: TextOverflow.ellipsis,
+        ),
+      Expanded(
+        child: activity != null
+            ? Center(
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const CircularProgressIndicator(),
+                      const SizedBox(height: 12),
+                      Text(activity!),
+                      if (!_finishing)
+                        TextButton(
+                          onPressed: () => setState(() {
+                            _request++;
+                            activity = null;
+                          }),
+                          child: const Text('取消对勘'),
                         ),
-                      )
-                    : result == null
-                    ? _choose()
-                    : _review(result!),
-              ),
-            ],
+                    ],
+                  ),
+                ),
+              )
+            : result == null
+            ? _choose()
+            : _review(result!),
+      ),
+    ],
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    if (_embedded) {
+      return Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1080),
+          child: Material(
+            color: Colors.white,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+              child: _content(),
+            ),
+          ),
+        ),
+      );
+    }
+    return PopScope(
+      canPop: !changed && activity == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && activity == null) close();
+      },
+      child: Dialog(
+        insetPadding: const EdgeInsets.all(12),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760, maxHeight: 720),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 16),
+            child: _content(),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 class _LongPassage extends StatelessWidget {

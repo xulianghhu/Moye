@@ -83,6 +83,9 @@ class Preferences {
         'omit_copyright': final bool omitCopyright,
         'top_margin': final int top,
         'bottom_margin': final int bottom,
+        'grid_rows': final int rows,
+        'black_mouth': final bool blackMouth,
+        'side_double': final bool sideDouble,
         'single_frame': final bool single,
         'hide_fishtails': final bool hideFish,
         'title_wave': final bool titleWave,
@@ -122,6 +125,8 @@ class Preferences {
           top <= 100 &&
           bottom >= 50 &&
           bottom <= 100 &&
+          (rows == 0 || rows >= 10 && rows <= 46) &&
+          !(sideDouble && single) &&
           stops != null) {
         return Preferences(
           layout: LayoutOptions(
@@ -134,6 +139,9 @@ class Preferences {
             omitCopyright: omitCopyright,
             topMargin: top,
             bottomMargin: bottom,
+            gridRows: rows,
+            blackMouth: blackMouth,
+            sideDouble: sideDouble,
             singleFrame: single,
             hideFishtails: hideFish,
             titleWave: titleWave,

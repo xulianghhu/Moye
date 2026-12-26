@@ -1,17 +1,19 @@
 //! ABI v1. Each request transfers a document once or at most one complete page.
 
 mod export;
+mod manuscript;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use moye_edition::EditionSession;
 use moye_export::{
-    automatic_slip, BodyPaper, BookOptions, BookPart, BookPlan, BookPreview, CoverSlip,
-    ExportError, ExportProgress,
+    automatic_slip, BodyPaper, BookOptions, BookPart, BookPlan, BookPreview, CoverScheme,
+    CoverSlip, ExportError, ExportProgress,
 };
 use moye_import::{ImportError, ImportedFile};
 use moye_layout::{LayoutError, LayoutSession};
 use moye_model::{
-    Document, LayoutOptions, LayoutProgress, NoteLink, OutlineEntry, Page, SourcePosition,
-    SourceRange, Stamp,
+    Annotation, AnnotationLayer, Document, FlowChoice, Folio, LayoutOptions, LayoutProgress,
+    NoteLink, Origin, OutlineEntry, Page, Plate, SourcePosition, SourceRange, Stamp,
 };
 use serde::{de, Deserialize, Serialize};
 use std::{
@@ -31,6 +33,24 @@ use std::{
 struct ColumnEndpoint {
     index: usize,
     column: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlateSpec {
+    columns: u16,
+    caption: String,
+    image: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OpeningParagraph {
+    block: usize,
+    opening_block: usize,
+    text: String,
+    changed: bool,
+    before: bool,
+    after: bool,
 }
 
 // Serde also accepts positional arrays for structs and ranges. Require
@@ -62,8 +82,13 @@ enum Request {
     PaperTexture {
         paper: BodyPaper,
     },
+    CoverTexture {
+        scheme: CoverScheme,
+    },
     Open {
         document: Document,
+        #[serde(default)]
+        origins: Vec<Origin>,
         #[serde(default)]
         options: LayoutOptions,
         #[serde(default)]
@@ -77,6 +102,19 @@ enum Request {
         options: LayoutOptions,
         #[serde(default)]
         chapter_flow: bool,
+    },
+    SaveManuscript {
+        session: u64,
+        path: PathBuf,
+        book: Named<BookOptions>,
+        #[serde(default, deserialize_with = "present")]
+        editor: Option<Named<manuscript::Editor>>,
+    },
+    OpenManuscript {
+        path: PathBuf,
+    },
+    OpenPreview {
+        session: u64,
     },
     Export(export::Request),
     ExportStart(export::Request),
@@ -115,6 +153,10 @@ enum Request {
     CollationSource {
         session: u64,
     },
+    OpeningText {
+        session: u64,
+        anchors: Vec<SourcePosition>,
+    },
     Locate {
         session: u64,
         source: SourcePosition,
@@ -122,6 +164,8 @@ enum Request {
     LocateRetained {
         session: u64,
         source: SourcePosition,
+        #[serde(default)]
+        plate: bool,
     },
     SamplePages {
         session: u64,
@@ -137,17 +181,65 @@ enum Request {
         range: Named<SourceRange>,
         enabled: bool,
     },
+    FlowChoice {
+        session: u64,
+        range: Named<SourceRange>,
+        expected: String,
+    },
+    SetFlow {
+        session: u64,
+        range: Named<SourceRange>,
+        expected: String,
+        choice: Named<FlowChoice>,
+    },
+    SetCanonOnly {
+        session: u64,
+        enabled: bool,
+    },
     MarkName {
         session: u64,
         range: Named<SourceRange>,
         expected: String,
         enabled: bool,
     },
+    AnnotationsAt {
+        session: u64,
+        range: Named<SourceRange>,
+        expected: String,
+    },
+    Annotate {
+        session: u64,
+        annotation: Named<Annotation>,
+        expected: String,
+        remove: bool,
+    },
+    ShowAnnotations {
+        session: u64,
+        visible: bool,
+    },
     Replace {
         session: u64,
         range: Named<SourceRange>,
         expected: String,
         text: String,
+    },
+    SetFolio {
+        session: u64,
+        range: Named<SourceRange>,
+        expected: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        folio: Option<Named<Folio>>,
+    },
+    SetPlate {
+        session: u64,
+        range: Named<SourceRange>,
+        expected: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        plate: Option<Named<PlateSpec>>,
+    },
+    PlateImage {
+        session: u64,
+        asset: String,
     },
     Remove {
         session: u64,
@@ -196,8 +288,20 @@ struct FileInfo {
 struct PageNotes {
     note_pairs: usize,
     note_links: Vec<NoteLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reserved_source: Option<SourcePosition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stamps: Vec<Stamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotations: Option<Box<AnnotationLayer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    annotations_visible: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    origins: Vec<Origin>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    plate_specs: Vec<Plate>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    plate_sources: HashMap<usize, String>,
 }
 
 #[derive(Serialize)]
@@ -211,11 +315,47 @@ struct Sample {
 struct UndoCorrection {
     range: SourceRange,
     original: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    flow: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    annotation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    illustration: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ReadingStatus {
+    canon_only: bool,
+    hidden_blocks: Vec<usize>,
+}
+
+impl ReadingStatus {
+    fn from_layout(layout: &LayoutSession) -> Option<Self> {
+        let flow = layout.flow_settings();
+        let commentary = flow
+            .paragraphs
+            .iter()
+            .filter(|(_, p)| p.layer.is_commentary());
+        (flow.canon_only || commentary.clone().next().is_some()).then(|| Self {
+            canon_only: flow.canon_only,
+            hidden_blocks: if flow.canon_only {
+                commentary.map(|&(b, _)| b).collect()
+            } else {
+                Vec::new()
+            },
+        })
+    }
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum ResultData {
+    SavedManuscript {
+        path: PathBuf,
+    },
+    Annotations {
+        items: Vec<Annotation>,
+    },
     PaperTexture {
         jpeg_base64: Option<String>,
     },
@@ -230,6 +370,10 @@ enum ResultData {
     EditionPage(Box<moye_edition::EditionPage>),
     Book {
         session: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        manuscript: Option<Box<manuscript::Info>>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        has_illustrations: bool,
         outline: Vec<OutlineEntry>,
         progress: LayoutProgress,
         #[serde(flatten)]
@@ -240,6 +384,12 @@ enum ResultData {
         can_restore: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         undo_correction: Option<UndoCorrection>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reading: Option<ReadingStatus>,
+    },
+    FlowChoice {
+        choice: FlowChoice,
+        heading: bool,
     },
     Export(export::Output),
     ExportStarted {
@@ -271,6 +421,9 @@ enum ResultData {
         blocks: Vec<(u8, String)>,
         skipped: usize,
     },
+    OpeningText {
+        paragraphs: Vec<OpeningParagraph>,
+    },
     BookPage {
         #[serde(flatten)]
         preview: Box<BookPreview>,
@@ -278,6 +431,8 @@ enum ResultData {
         forms: HashMap<String, (char, bool)>,
         #[serde(skip_serializing_if = "HashMap::is_empty")]
         originals: HashMap<usize, String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        proof_stops: Vec<usize>,
         automatic_slip: CoverSlip,
         #[serde(flatten)]
         notes: PageNotes,
@@ -318,13 +473,21 @@ impl From<LayoutError> for Error {
             LayoutError::InvalidOptions => "invalid_options",
             LayoutError::InvalidSource => "invalid_source",
             LayoutError::InvalidName => "invalid_name",
+            LayoutError::InvalidAnnotation => "invalid_annotation",
+            LayoutError::AnnotationConflict => "annotation_conflict",
             LayoutError::InvalidCorrection => "invalid_correction",
+            LayoutError::InvalidIllustration => "invalid_illustration",
+            LayoutError::InvalidImage => "invalid_image",
+            LayoutError::ImageLimit => "image_limit",
             LayoutError::StaleSelection => "stale_selection",
             LayoutError::ProtectedMarker => "protected_marker",
             LayoutError::PartialName => "partial_name",
+            LayoutError::InvalidFlow => "invalid_flow",
+            LayoutError::PartialFlow => "partial_flow",
+            LayoutError::EmptyCanon => "empty_canon",
             LayoutError::HiddenSource => "hidden_source",
             LayoutError::SourceMismatch => "source_mismatch",
-            LayoutError::InvalidPage => "invalid_page",
+            LayoutError::InvalidPage | LayoutError::EmptyFace => "invalid_page",
             LayoutError::InvalidPageRange => "invalid_request",
             LayoutError::InvalidColumn => "invalid_column",
             LayoutError::WouldEmptyDocument | LayoutError::NoVisibleContent => {
@@ -411,6 +574,18 @@ fn validate_book(book: &BookOptions) -> Result<(), Error> {
 }
 
 impl Session {
+    fn reset_book(&mut self) -> Result<(), Error> {
+        self.book = None;
+        if self.layout.has_leaf_breaks() {
+            let options = BookOptions {
+                cover: false,
+                ..Default::default()
+            };
+            BookPlan::new(&self.layout, &options)?.align_body(&mut self.layout)?;
+        }
+        Ok(())
+    }
+
     // Explicit opt-in only: normal opens and previews do not transfer a book.
     fn collation_source(&self) -> Result<ResultData, Error> {
         let source = self.layout.source_document();
@@ -438,6 +613,50 @@ impl Session {
         })
     }
 
+    fn opening_text(&self, anchors: Vec<SourcePosition>) -> Result<ResultData, Error> {
+        if anchors.len() > 1024 || !anchors.windows(2).all(|a| a[0].block < a[1].block) {
+            return Err(Error {
+                code: "invalid_source",
+                message: "原文对照每次最多 1024 段，须按当前原稿段号升序且不重复。".into(),
+            });
+        }
+        let mut bytes = 0;
+        let mut paragraphs = Vec::with_capacity(anchors.len());
+        for anchor in anchors {
+            let (at, text) = self.layout.opening_paragraph(anchor)?;
+            // A whole novel may be one paragraph. Keep the window near this
+            // page's first surviving byte rather than sending it on every turn.
+            let mut start = at
+                .byte
+                .saturating_sub(1024)
+                .min(text.len().saturating_sub(8192));
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            let mut end = (start + 8192).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            bytes += end - start;
+            if bytes > 512 * 1024 {
+                return Err(Error {
+                    code: "comparison_limit",
+                    message: "本页对应原文超过 512 KiB，请减少栏数后再对照。".into(),
+                });
+            }
+            paragraphs.push(OpeningParagraph {
+                block: anchor.block,
+                opening_block: at.block,
+                changed: matches!(text, std::borrow::Cow::Owned(_))
+                    && text != self.layout.source_document().blocks[anchor.block].text,
+                text: text[start..end].to_owned(),
+                before: start != 0,
+                after: end < text.len(),
+            });
+        }
+        Ok(ResultData::OpeningText { paragraphs })
+    }
+
     fn outline(&self) -> Vec<OutlineEntry> {
         let mut entries = self.layout.outline();
         for entry in &mut entries {
@@ -455,14 +674,38 @@ impl Session {
         let mut notes = PageNotes {
             note_pairs: self.layout.note_pairs(),
             note_links: Vec::new(),
+            reserved_source: None,
             stamps: Vec::new(),
+            annotations: None,
+            annotations_visible: None,
+            origins: Vec::new(),
+            plate_specs: Vec::new(),
+            plate_sources: HashMap::new(),
         };
         let Some(page) = page else { return notes };
+        if !self.layout.annotations().is_empty() {
+            notes.annotations_visible = Some(self.layout.annotations_visible());
+        }
+        if page.glyphs.is_empty() {
+            notes.reserved_source = self
+                .layout
+                .page_start(page.index)
+                .map(|at| self.layout.source_position(at));
+        }
         // Resolve notes and seals on the final imposed page before replacing
         // its printable coordinates with manuscript anchors for the host.
         notes.note_links = self.layout.note_links(page);
         notes.stamps = self.layout.stamps(page);
-        if self.layout.options().traditional || self.layout.skipped_copyright_units() != 0 {
+        if notes.annotations_visible == Some(true) {
+            let layer = self.layout.annotation_layer(page);
+            if !layer.is_empty() {
+                notes.annotations = Some(Box::new(layer));
+            }
+        }
+        if self.layout.options().traditional
+            || self.layout.skipped_copyright_units() != 0
+            || self.layout.flow_settings().canon_only
+        {
             for glyph in page
                 .glyphs
                 .iter_mut()
@@ -473,6 +716,27 @@ impl Session {
             for link in &mut notes.note_links {
                 link.source = self.layout.source_range(link.source);
                 link.target = self.layout.source_position(link.target);
+            }
+        }
+        if !self.layout.origins().is_empty() || !self.layout.plates().is_empty() {
+            let blocks = page
+                .glyphs
+                .iter()
+                .map(|g| g.source.block)
+                .chain(page.plates.iter().map(|p| p.plate.anchor.block))
+                .collect::<std::collections::BTreeSet<_>>();
+            for block in blocks {
+                if let Some(origin) = self.layout.origin(block) {
+                    notes.origins.push(origin.clone());
+                }
+                if let Some(plate) = self.layout.plate(block) {
+                    notes.plate_specs.push(plate.clone());
+                }
+            }
+            for placed in &page.plates {
+                let r = placed.plate.anchor;
+                let text = &self.layout.source_document().blocks[r.block].text[r.start..r.end];
+                notes.plate_sources.insert(r.block, text.to_owned());
             }
         }
         notes
@@ -506,7 +770,13 @@ impl Session {
                 link.target = self.layout.source_position(link.target);
             }
         }
-        let notes = self.body_sources(preview.page.as_mut().filter(|_| part == BookPart::Body));
+        let body = preview.page.as_mut().filter(|_| part == BookPart::Body);
+        let proof_stops = body
+            .as_deref()
+            .filter(|_| proof)
+            .map(|page| self.layout.proof_stops(page))
+            .unwrap_or_default();
+        let notes = self.body_sources(body);
         let glyphs = preview.page.iter().flat_map(|p| &p.glyphs);
         let mut originals = HashMap::new();
         if proof && part == BookPart::Body {
@@ -522,6 +792,7 @@ impl Session {
         let forms = glyphs
             .chain(&preview.decorations)
             .chain(notes.stamps.iter().flat_map(|s| &s.glyphs))
+            .chain(notes.annotations.iter().flat_map(|layer| &layer.glyphs))
             .filter(|g| g.text.chars().nth(1).is_some())
             .filter_map(|g| Some((g.text.clone(), moye_export::display_form(&g.text)?)))
             .collect();
@@ -529,6 +800,7 @@ impl Session {
             preview: Box::new(preview),
             forms,
             originals,
+            proof_stops,
             automatic_slip,
             notes,
         })
@@ -566,15 +838,22 @@ impl Session {
     fn edited(&self, session: u64) -> ResultData {
         ResultData::Book {
             session,
+            manuscript: None,
+            has_illustrations: !self.layout.origins().is_empty()
+                || !self.layout.plates().is_empty(),
             outline: self.outline(),
             progress: self.layout.progress(),
             file: Some(self.file_info()),
             can_undo: Some(self.layout.can_undo()),
             can_restore: Some(self.layout.can_restore()),
+            reading: ReadingStatus::from_layout(&self.layout),
             undo_correction: self.layout.pending_correction().map(|(range, original)| {
                 UndoCorrection {
                     range,
                     original: original.map(str::to_owned),
+                    flow: self.layout.pending_flow(),
+                    annotation: self.layout.pending_annotation(),
+                    illustration: self.layout.pending_illustration(),
                 }
             }),
         }
@@ -650,32 +929,42 @@ fn edit(
 ) -> Result<ResultData, Error> {
     with_session(session, |state| {
         change(&mut state.layout)?;
-        state.book = None;
+        state.reset_book()?;
         Ok(state.edited(session))
     })
 }
 
-fn open(layout: LayoutSession, warnings: Option<Vec<String>>) -> Result<ResultData, Error> {
+fn open(
+    layout: LayoutSession,
+    warnings: Option<Vec<String>>,
+    manuscript: Option<Box<manuscript::Info>>,
+) -> Result<ResultData, Error> {
     let imported = warnings.is_some();
     let options = layout.options();
-    let state = Session {
+    let mut state = Session {
         layout,
         warnings: warnings.unwrap_or_default(),
         book: None,
     };
+    state.reset_book()?;
+    let reading = ReadingStatus::from_layout(&state.layout);
     let outline = state.outline();
     let progress = state.layout.progress();
     let file =
         (imported || options.traditional || options.omit_copyright).then(|| state.file_info());
+    let has_illustrations = !state.layout.origins().is_empty() || !state.layout.plates().is_empty();
     let session = register(Opened::Manuscript(Box::new(state)))?;
     Ok(ResultData::Book {
         session,
+        manuscript,
+        has_illustrations,
         outline,
         progress,
         file,
         can_undo: None,
         can_restore: None,
         undo_correction: None,
+        reading,
     })
 }
 
@@ -684,14 +973,31 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
         Request::PaperTexture { paper } => Ok(ResultData::PaperTexture {
             jpeg_base64: paper.jpeg_base64(),
         }),
+        Request::CoverTexture { scheme } => Ok(ResultData::PaperTexture {
+            jpeg_base64: scheme.jpeg().map(|data| STANDARD.encode(data)),
+        }),
         Request::Open {
             document,
+            origins,
             options,
             chapter_flow,
-        } => open(
-            LayoutSession::new_with_chapter_flow(document, options, chapter_flow)?,
-            None,
-        ),
+        } => {
+            let mut layout = LayoutSession::new_with_chapter_flow(document, options, chapter_flow)?;
+            layout.load_origins(origins)?;
+            open(layout, None, None)
+        }
+        Request::SaveManuscript {
+            session,
+            path,
+            book: Named(book),
+            editor,
+        } => with_session(session, |state| {
+            manuscript::save(&state.layout, path, book, editor.map(|e| e.0))
+        }),
+        Request::OpenManuscript { path } => manuscript::read(&path),
+        Request::OpenPreview { session } => with_session(session, |state| {
+            open(state.layout.preview_copy()?, Some(Vec::new()), None)
+        }),
         Request::OpenFile {
             path,
             allow_edition,
@@ -708,6 +1014,7 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
                     imported.note_anchors,
                 )?,
                 Some(imported.warnings),
+                None,
             ),
             ImportedFile::Edition(source) => {
                 let edition = Box::new(moye_edition::info(&source));
@@ -781,6 +1088,9 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
         Request::CollationSource { session } => {
             with_session(session, |state| state.collation_source())
         }
+        Request::OpeningText { session, anchors } => {
+            with_session(session, |state| state.opening_text(anchors))
+        }
         Request::Locate { session, source } => with_session(session, |state| {
             Ok(ResultData::Locate {
                 index: state.layout.locate_source(source)?,
@@ -788,8 +1098,22 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
                 progress: state.layout.progress(),
             })
         }),
-        Request::LocateRetained { session, source } => with_session(session, |state| {
-            let (index, source) = state.layout.locate_retained(source)?;
+        Request::LocateRetained {
+            session,
+            source: requested,
+            plate,
+        } => with_session(session, |state| {
+            let (mut index, source) = state.layout.locate_retained(requested)?;
+            if plate
+                && source == requested
+                && source.byte == 0
+                && state
+                    .layout
+                    .plate(source.block)
+                    .is_some_and(|p| p.columns == 0 || p.columns >= state.layout.options().columns)
+            {
+                index = index.checked_sub(1).ok_or(LayoutError::InvalidPage)?;
+            }
             Ok(ResultData::Locate {
                 index,
                 source: Some(source),
@@ -823,7 +1147,7 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
             let old = state.layout.options();
             if old != options {
                 state.layout.reconfigure(options)?;
-                state.book = None;
+                state.reset_book()?;
             }
             let processed = old.traditional != options.traditional
                 || old.omit_copyright != options.omit_copyright;
@@ -835,12 +1159,77 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
                 file: processed.then(|| state.file_info()),
             })
         }),
+        Request::FlowChoice {
+            session,
+            range: Named(range),
+            expected,
+        } => with_session(session, |state| {
+            Ok(ResultData::FlowChoice {
+                choice: state.layout.flow_choice(range, &expected)?,
+                heading: state.layout.source_document().blocks[range.block].level > 0,
+            })
+        }),
+        Request::SetFlow {
+            session,
+            range: Named(range),
+            expected,
+            choice: Named(choice),
+        } => edit(session, |layout| layout.set_flow(range, &expected, choice)),
+        Request::SetCanonOnly { session, enabled } => {
+            edit(session, |layout| layout.set_canon_only(enabled))
+        }
         Request::Replace {
             session,
             range: Named(range),
             expected,
             text,
         } => edit(session, |layout| layout.replace(range, &expected, &text)),
+        Request::SetFolio {
+            session,
+            range: Named(range),
+            expected,
+            folio,
+        } => edit(session, |layout| {
+            layout.set_folio(range, &expected, folio.map(|v| v.0))
+        }),
+        Request::SetPlate {
+            session,
+            range: Named(range),
+            expected,
+            plate,
+        } => edit(session, |layout| {
+            let Some(Named(spec)) = plate else {
+                return layout.set_plate(range, &expected, None);
+            };
+            let data = spec
+                .image
+                .map(|encoded| {
+                    if encoded.len() > 16 << 20 {
+                        return Err(LayoutError::ImageLimit);
+                    }
+                    STANDARD
+                        .decode(encoded)
+                        .map_err(|_| LayoutError::InvalidImage)
+                })
+                .transpose()?;
+            layout.set_plate(
+                range,
+                &expected,
+                Some((spec.columns, spec.caption, data.as_deref())),
+            )
+        }),
+        Request::PlateImage { session, asset } => with_session(session, |state| {
+            if !state.layout.printed_assets().contains(asset.as_str()) {
+                return Err(LayoutError::InvalidIllustration.into());
+            }
+            let data = state
+                .layout
+                .plate_asset(&asset)
+                .ok_or(LayoutError::InvalidImage)?;
+            Ok(ResultData::PaperTexture {
+                jpeg_base64: Some(STANDARD.encode(data)),
+            })
+        }),
         Request::MarkName {
             session,
             range: Named(range),
@@ -848,6 +1237,31 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
             enabled,
         } => edit(session, |layout| {
             layout.mark_name(range, &expected, enabled)
+        }),
+        Request::AnnotationsAt {
+            session,
+            range: Named(range),
+            expected,
+        } => with_session(session, |state| {
+            Ok(ResultData::Annotations {
+                items: state.layout.annotations_at(range, &expected)?,
+            })
+        }),
+        Request::Annotate {
+            session,
+            annotation: Named(annotation),
+            expected,
+            remove,
+        } => edit(session, |layout| {
+            layout.annotate(annotation, &expected, remove)
+        }),
+        Request::ShowAnnotations { session, visible } => with_session(session, |state| {
+            state.layout.show_annotations(visible);
+            Ok(ResultData::Progress {
+                progress: state.layout.progress(),
+                outline: None,
+                file: None,
+            })
         }),
         Request::SetName {
             session,
@@ -905,9 +1319,9 @@ fn dispatch(request: Request) -> Result<ResultData, Error> {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum Reply {
-    Success { ok: bool, result: ResultData },
-    Failure { ok: bool, error: Error },
+enum Reply<'a> {
+    Success { ok: bool, result: &'a ResultData },
+    Failure { ok: bool, error: &'a Error },
 }
 
 #[no_mangle]
@@ -962,7 +1376,8 @@ pub unsafe extern "C" fn moye_request(data: *const u8, length: usize) -> *mut c_
             // SAFETY: caller provides the borrowed bytes, checked for null above.
             unsafe { slice::from_raw_parts(data, length) }
         });
-        let reply = match handle(input) {
+        let response = handle(input);
+        let reply = match &response {
             Ok(result) => Reply::Success { ok: true, result },
             Err(error) => Reply::Failure { ok: false, error },
         };
@@ -993,6 +1408,141 @@ mod tests {
     use serde_json::{json, Value};
     use std::ffi::CStr;
 
+    #[test]
+    fn proof_distinguishes_stops_from_markers_and_lyric_breaks() {
+        let opened = call(json!({"op":"open","document":{"blocks":[
+            {"text":"㓆桥，水3.14[1]。"},{"text":"[1]注。"},{"kind":"lyric","text":"月 落，烏啼「詞」"}
+        ]},"options":{"traditional":true,"punctuation":"plain"}}));
+        let session = &opened["result"]["session"];
+        let leaf = |proof| {
+            call(json!({"op":"book_page","part":"body","index":0,"session":session,"proof":proof}))
+                ["result"]
+                .clone()
+        };
+        let result = leaf(true);
+        assert_eq!(result["note_links"].as_array().unwrap().len(), 2);
+        let glyphs = result["page"]["glyphs"].as_array().unwrap();
+        let stops: Vec<_> = result["proof_stops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| &glyphs[i.as_u64().unwrap() as usize])
+            .collect();
+        assert_eq!(
+            stops
+                .iter()
+                .map(|g| g["text"].as_str().unwrap())
+                .collect::<String>(),
+            "，。。，"
+        );
+        assert!(glyphs
+            .iter()
+            .any(|g| g["hidden"] == true && g["text"] == " "));
+        assert_eq!(stops[0]["source"]["start"], "㓆桥".len());
+        assert!(leaf(false).get("proof_stops").is_none());
+        call(json!({"op":"configure","session":session,"options":{"punctuation":"vermilion"}}));
+        assert!(leaf(true).get("proof_stops").is_none());
+        call(json!({"op":"close","session":session}));
+    }
+
+    #[test]
+    fn manual_flow_shares_rectos_and_source_positions_with_books() {
+        let dir = tempfile::tempdir().unwrap();
+        let fonts =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../resources/fonts");
+        let opened = call(json!({"op":"open","document":{"title":"經解","blocks":[
+            {"kind":"heading","level":1,"text":"卷上"},{"text":"甲"},
+            {"text":"注文小字"},{"text":"疏文"},
+            {"kind":"heading","level":1,"text":"卷下"},{"text":"乙"}
+        ]},"options":{"half_rail":true}}));
+        let id = &opened["result"]["session"];
+        let flow = |block: usize, word: &str, start: &str, layer: &str| {
+            json!({
+                "op":"set_flow","session":id,"expected":word,
+                "range":{"block":block,"start":0,"end":word.len()},
+                "choice":{"start":start,"paragraph":{"layer":layer,"keep_next":false}}
+            })
+        };
+        for change in [
+            flow(1, "甲", "page", "canon"),
+            flow(2, "注", "auto", "gloss"),
+            flow(3, "疏", "auto", "commentary"),
+            flow(4, "卷", "leaf", "auto"),
+        ] {
+            assert_eq!(call(change)["result"]["undo_correction"]["flow"], true);
+        }
+        let target = json!({"block":4,"byte":0});
+        let locate = || call(json!({"op":"locate","session":id,"source":target}));
+        assert_eq!(locate()["result"]["index"], 3);
+        let page = |index| {
+            call(json!({"op":"book_page","session":id,"part":"body","index":index,"proof":true}))
+        };
+        assert_eq!(
+            page(1)["result"]["page"]["glyphs"][1]["lane"],
+            "gloss_right"
+        );
+        assert_eq!(page(2)["result"]["page"]["glyphs"], json!([]));
+        assert_eq!(page(2)["result"]["reserved_source"], target);
+        assert_eq!(page(3)["result"]["verso"], false);
+        let toc = call(json!({"op":"book_page","session":id,"part":"contents","index":0}));
+        assert!(toc["result"]["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["part"] == "body" && l["index"] == 3));
+        let view = |enabled| call(json!({"op":"set_canon_only","session":id,"enabled":enabled}));
+        let hidden = view(true);
+        assert_eq!(hidden["result"]["reading"]["hidden_blocks"], json!([2, 3]));
+        assert_eq!(hidden["result"]["outline"][1]["block"], 4);
+        assert_eq!(
+            page(1)["result"]["page"]["glyphs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(page(3)["result"]["page"]["glyphs"][0]["source"]["block"], 4);
+        assert_eq!(
+            call(flow(2, "注", "auto", "auto"))["error"]["code"],
+            "hidden_source"
+        );
+        let canon = dir.path().join("canon.epub");
+        let output = call(json!({"op":"export","session":id,"format":"epub","book":{},
+            "path":canon,"fonts_dir":fonts}));
+        assert_eq!(output["result"]["body_pages"], 4, "{output}");
+        let reread = |path: &std::path::Path| {
+            moye_import::import_file(path)
+                .unwrap()
+                .document
+                .blocks
+                .into_iter()
+                .map(|b| b.text)
+                .collect::<String>()
+        };
+        assert_eq!(reread(&canon), "卷上甲卷下乙");
+        assert_eq!(view(false)["ok"], true);
+        for format in ["pdf", "epub", "html"] {
+            let path = dir.path().join(format!("book.{format}"));
+            let output = call(json!({"op":"export","session":id,"format":format,"book":{},
+                "path":path,"fonts_dir":fonts}));
+            assert_eq!(output["result"]["body_pages"], 4, "{output}");
+            assert_eq!(output["result"]["pages"], 6);
+            if format == "pdf" {
+                let fixed = call(json!({"op":"open_file","allow_edition":true,"path":path}));
+                assert_eq!(fixed["result"]["edition"]["body_pages"], 4, "{fixed}");
+                let mut edit = flow(1, "甲", "auto", "auto");
+                edit["session"] = fixed["result"]["session"].clone();
+                assert_eq!(call(edit)["error"]["code"], "read_only_edition");
+                call(json!({"op":"close","session":fixed["result"]["session"]}));
+            } else if format == "epub" {
+                assert_eq!(reread(&path), "卷上甲注文小字疏文卷下乙");
+            }
+        }
+        assert_eq!(call(json!({"op":"undo","session":id}))["ok"], true);
+        assert_eq!(locate()["result"]["index"], 2);
+        call(json!({"op":"close","session":id}));
+    }
+
     fn call(request: Value) -> Value {
         raw(Some(&serde_json::to_vec(&request).unwrap()))
     }
@@ -1006,6 +1556,36 @@ mod tests {
             moye_free(response);
             value
         }
+    }
+
+    #[test]
+    fn plate_assets_are_scoped_to_the_session_and_visible_text() {
+        let open = call(json!({"op":"open", "document":{"blocks":[{"text":"甲𠀀乙"}]}}));
+        let id = &open["result"]["session"];
+        let mut spec = json!({"op":"set_plate","session":id,
+            "range":{"block":0,"start":3,"end":7},"expected":"𠀀"});
+        assert_eq!(call(spec.clone())["error"]["code"], "invalid_request");
+        spec["plate"] = json!({"columns":0,"caption":"圖","image":STANDARD.encode(include_bytes!("../../../../app/assets/papers/xuan.png"))});
+        let result = call(spec.clone());
+        assert_eq!(result["result"]["has_illustrations"], true);
+        assert_eq!(result["result"]["undo_correction"]["illustration"], "plate");
+        let a = call(json!({"op":"book_page","session":id,"part":"body","index":0}));
+        let asset = &a["result"]["page"]["plates"][0]["plate"]["asset"];
+        let read = || call(json!({"op":"plate_image","session":id,"asset":asset}));
+        assert!(read()["result"]["jpeg_base64"].is_string());
+        let locate = |plate| {
+            call(
+                json!({"op":"locate_retained","session":id,"source":{"block":0,"byte":0},"plate":plate}),
+            )
+        };
+        assert_eq!(locate(false)["result"]["index"], 1);
+        assert_eq!(locate(true)["result"]["index"], 0);
+        spec["plate"] = Value::Null;
+        assert_eq!(call(spec)["ok"], true);
+        assert_eq!(read()["error"]["code"], "invalid_illustration");
+        assert_eq!(call(json!({"op":"undo","session":id}))["ok"], true);
+        assert!(read()["result"]["jpeg_base64"].is_string());
+        call(json!({"op":"close","session":id}));
     }
 
     #[test]
@@ -1246,6 +1826,167 @@ mod tests {
     }
 
     #[test]
+    fn manuscript_reopens_edited_source_with_imported_links_and_hidden_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("選本.moye");
+        let doc = serde_json::from_value(json!({"title":"云集","blocks":[
+            {"text":"版权甲"},{"text":"版权乙"},{"text":"㓆山[1]。甲[1]。"},
+            {"text":"[1]正注。"},{"text":"[1]另注。"}
+        ]}))
+        .unwrap();
+        let anchors = [
+            (2, 6, Some(7), false),
+            (2, 15, None, false),
+            (3, 0, None, false),
+            (4, 0, Some(7), true),
+        ]
+        .into_iter()
+        .map(|(block, start, pair, definition)| moye_model::NoteAnchor {
+            source: SourceRange {
+                block,
+                start,
+                end: start + 3,
+            },
+            pair,
+            definition,
+        })
+        .collect();
+        let options = LayoutOptions {
+            traditional: true,
+            omit_copyright: true,
+            ..Default::default()
+        };
+        let layout = LayoutSession::new_imported_with_notes(
+            doc,
+            options,
+            true,
+            vec![0..1, 1..2],
+            false,
+            anchors,
+        )
+        .unwrap();
+        let ResultData::Book { session: id, .. } = open(layout, Some(vec![]), None).unwrap() else {
+            unreachable!()
+        };
+        let name = call(json!({"op":"mark_name","session":id,
+            "range":{"block":2,"start":3,"end":6},"expected":"山","enabled":true}));
+        assert_eq!(name["ok"], true);
+        let edit = call(json!({"op":"replace","session":id,
+            "range":{"block":2,"start":0,"end":3},"expected":"㓆","text":"㓆𠀀"}));
+        assert_eq!(edit["ok"], true);
+        let page = |id| call(json!({"op":"page","session":id,"index":0}))["result"].clone();
+        let before = page(id);
+        assert_eq!(before["note_links"][0]["target"]["block"], 4);
+        assert_eq!(before["note_links"][0]["source"]["start"], 10);
+        assert_eq!(before["page"]["glyphs"][2]["name_line"], true);
+        let save = json!({"op":"save_manuscript","session":id,"path":path,
+            "book":{"scheme":"pine","author":"","title":"手填题签","paper":"xuan","supplement":true}});
+        assert_eq!(call(save.clone())["ok"], true);
+        assert_eq!(call(save)["error"]["code"], "already_exists");
+        assert_eq!(call(json!({"op":"undo","session":id}))["ok"], true);
+        assert_eq!(call(json!({"op":"close","session":id}))["ok"], true);
+        let reopened = call(json!({"op":"open_manuscript","path":path}));
+        let result = &reopened["result"];
+        let id = result["session"].as_u64().unwrap();
+        assert_eq!(result["manuscript"]["options"], json!(options));
+        assert_eq!(result["manuscript"]["book"]["author"], "");
+        assert_eq!(result["manuscript"]["book"]["title"], "手填题签");
+        assert_eq!(result["manuscript"]["book"]["supplement"], true);
+        assert!(result["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("跳过 2 个"));
+        assert_eq!(page(id), before);
+        assert_eq!(
+            call(json!({"op":"undo","session":id}))["error"]["code"],
+            "nothing_to_undo"
+        );
+        let config = call(json!({"op":"configure","session":id,"options":{}}));
+        assert_eq!(config["result"]["title"], "云集");
+        assert_eq!(page(id)["page"]["glyphs"][0]["text"], "版");
+        let protected = call(json!({"op":"replace","session":id,
+            "range":{"block":2,"start":10,"end":13},"expected":"[1]","text":"甲"}));
+        assert_eq!(protected["error"]["code"], "protected_marker");
+        assert_eq!(call(json!({"op":"close","session":id}))["ok"], true);
+    }
+
+    #[test]
+    fn manuscript_before_grid_keeps_proportional_layout_and_single_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("舊稿.moye");
+        let legacy = json!({
+            "document":{"blocks":[{"text":"甲乙丙丁".repeat(80)}]},
+            "source_s2t":false, "chapter_flow":true,
+            "copyright_ranges":[], "note_anchors":[], "names":[],
+            "options":{"columns":9,"top_margin":72,"single_frame":true},
+            "book":{"title":"舊稿題簽"}, "editor":null
+        });
+        let body = legacy.to_string();
+        std::fs::write(
+            &path,
+            format!(
+                "MOYE-MANUSCRIPT 1 {:08x}\n{body}",
+                crc32fast::hash(body.as_bytes())
+            ),
+        )
+        .unwrap();
+        let reply = call(json!({"op":"open_manuscript","path":path}));
+        let options = &reply["result"]["manuscript"]["options"];
+        assert_eq!(options["grid_rows"], 0);
+        assert_eq!(options["black_mouth"], false);
+        assert_eq!(options["side_double"], false);
+        assert_eq!(options["single_frame"], true);
+        let raw = call(json!({"op":"open","chapter_flow":true,
+            "document":legacy["document"],"options":legacy["options"]}));
+        let first = |result: &Value| {
+            let id = &result["result"]["session"];
+            let page = call(json!({"op":"page","session":id,"index":0}));
+            assert_eq!(call(json!({"op":"close","session":id}))["ok"], true);
+            page
+        };
+        assert_eq!(first(&reply), first(&raw));
+    }
+
+    #[test]
+    fn damaged_manuscript_does_not_replace_or_invalidate_a_live_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("手編.moye");
+        let opened = call(json!({"op":"open","document":{"blocks":[{"text":"甲乙"}]}}));
+        let id = &opened["result"]["session"];
+        let mut save = json!({"op":"save_manuscript","session":id,"path":path,"book":{},"editor":{"text":"错稿"}});
+        assert_eq!(call(save.clone())["error"]["code"], "invalid_manuscript");
+        assert!(!path.exists());
+        save["editor"]["text"] = json!("甲乙");
+        assert_eq!(call(save.clone())["ok"], true);
+        save["path"] = json!(dir.path().join("missing/手編.moye"));
+        assert_eq!(call(save)["error"]["code"], "manuscript_io");
+        let bytes = std::fs::read(&path).unwrap();
+        let read = |data: &[u8]| {
+            std::fs::write(&path, data).unwrap();
+            call(json!({"op":"open_manuscript","path":path}))["error"]["code"].clone()
+        };
+        assert_eq!(
+            read(b"MOYE-MANUSCRIPT 2 00000000\n{}"),
+            "unsupported_manuscript"
+        );
+        assert_eq!(read(&bytes[..bytes.len() - 1]), "invalid_manuscript");
+        let offset = bytes.iter().position(|&c| c == b'\n').unwrap() + 1;
+        let mut data: Value = serde_json::from_slice(&bytes[offset..]).unwrap();
+        data["names"] = json!([{"block":0,"byte":1}]);
+        let body = data.to_string();
+        let forged = format!(
+            "MOYE-MANUSCRIPT 1 {:08x}\n{body}",
+            crc32fast::hash(body.as_bytes())
+        );
+        assert_eq!(read(forged.as_bytes()), "invalid_manuscript");
+        assert_eq!(
+            call(json!({"op":"page","session":id,"index":0}))["ok"],
+            true
+        );
+        assert_eq!(call(json!({"op":"close","session":id}))["ok"], true);
+    }
+
+    #[test]
     fn reopened_epub_preserves_printed_words_and_uses_printed_source_bytes() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1357,6 +2098,17 @@ mod tests {
             comparison["result"]["blocks"],
             json!([[1, "诗稿"], [0, "㓆山[1]。㓆。[1]原书。"], [0, "□"]])
         );
+        let opening = |block| {
+            call(json!({"op":"opening_text","session":id,
+            "anchors":[{"block":block,"byte":0}]}))
+        };
+        assert_eq!(opening(0)["error"]["code"], "hidden_source");
+        assert_eq!(
+            opening(2)["result"]["paragraphs"],
+            json!([{
+                "block":2, "opening_block":2, "text":"诗稿", "before":false, "after":false, "changed":false
+            }])
+        );
         let proof =
             call(json!({"op":"book_page","session":id,"part":"body","index":0,"proof":true}));
         assert_eq!(proof["result"]["originals"]["2"], "㓆");
@@ -1379,6 +2131,29 @@ mod tests {
             menu()["pending_links"][0]["target"],
             json!({"block":0,"byte":0})
         );
+        assert_eq!(call(json!({"op":"close","session":id}))["ok"], true);
+    }
+
+    #[test]
+    fn opening_text_limits_long_blocks_and_rejects_stale_or_duplicate_anchors() {
+        let text = format!("{}小橋，{}末", "𠀀".repeat(3000), "風".repeat(3000));
+        let opened = call(json!({"op":"open","document":{"blocks":[{"text":text}]}}));
+        let id = &opened["result"]["session"];
+        let read = |bytes: &[usize]| {
+            let anchors: Vec<_> = bytes
+                .iter()
+                .map(|byte| json!({"block":0,"byte":byte}))
+                .collect();
+            call(json!({"op":"opening_text","session":id,"anchors":anchors}))
+        };
+        let excerpt = &read(&[12000])["result"]["paragraphs"][0];
+        assert_eq!(excerpt["before"], true);
+        assert_eq!(excerpt["after"], true);
+        let window = excerpt["text"].as_str().unwrap();
+        assert!(window.len() <= 8192 && window.contains("小橋，"));
+        assert_eq!(read(&[0, 4])["error"]["code"], "invalid_source");
+        assert_eq!(read(&[1])["error"]["code"], "invalid_source");
+        assert_eq!(read(&[text.len()])["error"]["code"], "invalid_source");
         assert_eq!(call(json!({"op":"close","session":id}))["ok"], true);
     }
 
@@ -1944,6 +2719,13 @@ mod tests {
         assert_eq!(normal["result"]["pages"], 4);
         assert!(normal["result"].get("booklets").is_none());
         let fixed = call(json!({"op":"open_file","allow_edition":true,"path":original}));
+        let draft = dir.path().join("保版.moye");
+        let saved = call(
+            json!({"op":"save_manuscript","session":fixed["result"]["session"],
+            "path":draft,"book":{}}),
+        );
+        assert_eq!(saved["error"]["code"], "read_only_edition");
+        assert!(!draft.exists());
         let target = dir.path().join("線裝.pdf");
         op["path"] = json!(target);
         for bad in [
@@ -1960,6 +2742,9 @@ mod tests {
         op["format"] = json!("pdf");
         op["session"] = fixed["result"]["session"].clone();
         assert_eq!(call(op.clone())["error"]["code"], "read_only_edition");
+        let annotate = json!({"op":"annotate","session":op["session"],"expected":"甲","remove":false,
+            "annotation":{"range":{"block":1,"start":0,"end":3},"kind":"circle","ink":"black"}});
+        assert_eq!(call(annotate)["error"]["code"], "read_only_edition");
         assert!(!target.exists());
         op["session"] = id.clone();
         let printed = call(op);
@@ -1999,6 +2784,46 @@ mod tests {
         assert_eq!(missing["error"]["code"], "import_failed");
         let page = call(json!({"op":"page","session":id,"index":0}));
         assert_eq!(page["result"]["page"]["glyphs"][3]["text"], "□");
+        assert_eq!(call(json!({"op":"close","session":id}))["ok"], true);
+    }
+
+    #[test]
+    fn annotations_keep_punctuation_and_original_positions_when_toggled() {
+        let id = call(
+            json!({"op":"open","options":{"traditional":true,"punctuation":"vermilion"},
+            "document":{"blocks":[{"text":"㓆聽雨。"}]}}),
+        )["result"]["session"]
+            .clone();
+        let range = json!({"block":0,"start":3,"end":9});
+        let page = || {
+            call(json!({"op":"book_page","session":id,"part":"body","index":0,"proof":true}))
+                ["result"]
+                .clone()
+        };
+        let plain = page();
+        assert!(plain.get("annotations").is_none());
+        let annotation = json!({"range":range,"kind":"circle","ink":"black"});
+        let ink = call(
+            json!({"op":"annotate","session":id,"annotation":annotation,"expected":"聽雨","remove":false}),
+        );
+        assert_eq!(ink["result"]["undo_correction"]["annotation"], true);
+        let marked = page();
+        assert_eq!(marked["annotations"]["marks"].as_array().unwrap().len(), 2);
+        assert_eq!(plain["page"], marked["page"]);
+        assert_eq!(plain["page"]["glyphs"][3]["vermilion"], true);
+        let at = call(json!({"op":"annotations_at","session":id,"range":range,"expected":"聽雨"}));
+        assert_eq!(at["result"]["items"][0], annotation);
+        let hidden = call(json!({"op":"show_annotations","session":id,"visible":false}));
+        assert_eq!(hidden["result"]["progress"], ink["result"]["progress"]);
+        let off = page();
+        assert_eq!(off["annotations_visible"], false);
+        assert!(off.get("annotations").is_none());
+        assert_eq!(plain["page"], off["page"]);
+        assert_eq!(
+            call(json!({"op":"undo","session":id}))["result"]["can_undo"],
+            false
+        );
+        assert_eq!(page(), plain);
         assert_eq!(call(json!({"op":"close","session":id}))["ok"], true);
     }
 

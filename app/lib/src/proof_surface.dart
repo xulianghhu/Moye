@@ -4,11 +4,17 @@ import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'annotation_editor.dart';
 import 'book.dart';
-import 'panels.dart' show compactButton, seal;
+import 'flow_dialog.dart';
+import 'illustration_dialog.dart';
+import 'name_dialog.dart';
+import 'panels.dart' show compactButton, pine, seal;
 import 'reader.dart';
+import 'sheet.dart' show PlateTap, plateTargets;
 
 typedef _Hit = ({BookPage page, int index});
+const _annotationWidth = 386.0;
 
 // Keep hit testing and the floating controls in the same coordinate system.
 // A spread places its first leaf on the right; the transform is over both.
@@ -27,23 +33,41 @@ class _Geometry {
   final Rect sheet;
   final Matrix4 transform;
 
-  Rect bounds(BookPage page, Glyph glyph) {
+  Rect placed(BookPage page, Rect area) {
     final width = sheet.width / leaves.length;
     final scale = width / page.width;
     final offset = leaves.length == 2 && page == leaves.first ? width : 0.0;
     final rect = Rect.fromLTWH(
-      offset + (glyph.x - glyph.fontSize / 2) * scale,
-      glyph.y * scale,
-      glyph.fontSize * scale,
-      glyph.advance * scale,
+      offset + area.left * scale,
+      area.top * scale,
+      area.width * scale,
+      area.height * scale,
     );
     return MatrixUtils.transformRect(transform, rect).shift(sheet.topLeft);
   }
+
+  Rect bounds(BookPage page, Glyph glyph) => placed(
+    page,
+    Rect.fromLTWH(
+      glyph.x - glyph.fontSize / 2,
+      glyph.y,
+      glyph.fontSize,
+      glyph.advance,
+    ),
+  );
 
   _Hit? hit(Offset point) {
     if (!sheet.contains(point)) return null;
     for (final page in leaves) {
       if (page.part != BookPart.body || page.original != null) continue;
+      // Horizontal note markers have overlapping glyph boxes.
+      for (final link in page.noteLinks) {
+        if (!placed(page, link.rect).contains(point)) continue;
+        final index = page.glyphs.indexWhere(
+          (g) => g.source == link.source.start,
+        );
+        if (index >= 0) return (page: page, index: index);
+      }
       _Hit? hit;
       for (final (index, glyph) in page.glyphs.indexed) {
         if (glyph.hidden || glyph.advance <= 0 || glyph.text.trim().isEmpty) {
@@ -66,6 +90,7 @@ class ProofSurface extends StatefulWidget {
     required this.leaves,
     required this.transform,
     required this.activate,
+    required this.onPlate,
     required this.child,
   });
 
@@ -73,6 +98,7 @@ class ProofSurface extends StatefulWidget {
   final List<BookPage> leaves;
   final TransformationController transform;
   final bool Function(BookPage page) activate;
+  final PlateTap? onPlate;
   final Widget child;
 
   @override
@@ -85,6 +111,8 @@ class ProofSurfaceState extends State<ProofSurface> {
   _Hit? _end;
   int? _pointer;
   bool _editing = false;
+  bool _annotating = false;
+  bool _brow = false;
   String? _error;
 
   @override
@@ -107,13 +135,15 @@ class ProofSurfaceState extends State<ProofSurface> {
     _pointer = null;
     _start = _end = null;
     _editing = false;
+    _annotating = false;
     _error = null;
   }
 
   bool escape() {
-    if (_editing) {
+    if (_editing || _annotating) {
       setState(() {
         _editing = false;
+        _annotating = false;
         _error = null;
       });
       return true;
@@ -127,6 +157,7 @@ class ProofSurfaceState extends State<ProofSurface> {
     if (widget.reader.busy || event.buttons != kPrimaryButton) return;
     final hit = geometry.hit(event.localPosition);
     if (_editing ||
+        _annotating ||
         _pointer != null ||
         hit == null ||
         !widget.activate(hit.page)) {
@@ -149,7 +180,6 @@ class ProofSurfaceState extends State<ProofSurface> {
         hit != null &&
         first.page == hit.page &&
         hit.page.glyphs[hit.index].source.block == g.source.block &&
-        hit.page.glyphs[hit.index].lane == g.lane &&
         hit.page.glyphs[hit.index].column == g.column;
     setState(() {
       if (sameRun) {
@@ -207,13 +237,25 @@ class ProofSurfaceState extends State<ProofSurface> {
     );
     final marked = glyphs.every((g) => g.nameLine);
     final original = page.originalText(span);
-    final printed = glyphs.map((g) => g.text).join();
+    final hiddenStops = glyphs.any((g) => g.hidden);
+    final withStops =
+        hiddenStops ||
+        glyphs.length > 1 && glyphs.any((g) => g.wood && g.vermilion);
+    final punctuation = widget.reader.options.punctuation;
+    final printed = glyphs.where((g) => !g.hidden).map((g) => g.text).join();
     final touch = MediaQuery.sizeOf(context).width < 900;
     final style = compactButton(touch: touch);
+    void annotate({bool brow = false}) => setState(() {
+      _annotating = true;
+      _brow = brow;
+      _error = null;
+    });
     void edit() {
       _input.value = TextEditingValue(
         text: original,
-        selection: TextSelection(baseOffset: 0, extentOffset: original.length),
+        selection: withStops
+            ? TextSelection.collapsed(offset: original.length)
+            : TextSelection(baseOffset: 0, extentOffset: original.length),
       );
       setState(() {
         _editing = true;
@@ -221,11 +263,48 @@ class ProofSurfaceState extends State<ProofSurface> {
       });
     }
 
-    Future<void> mark() async {
-      if (widget.reader.busy) return;
-      await widget.reader.setName(span, !marked, leaf: page);
+    Future<void> mark({bool acrossColumns = false}) async {
+      bool current() =>
+          mounted &&
+          !widget.reader.busy &&
+          _start?.page == page &&
+          widget.reader.page == page;
+      if (!current()) return;
+      final change = acrossColumns
+          ? await showDialog<NameChange>(
+              context: context,
+              builder: (_) => NameDialog(page: page),
+            )
+          : (range: span, enabled: !marked);
+      if (change == null || !current()) return;
+      await widget.reader.setName(change.range, change.enabled, leaf: page);
       if (mounted && widget.reader.failed) {
         setState(() => _error = widget.reader.message);
+      }
+    }
+
+    Future<void> flow() async {
+      if (widget.reader.busy) return;
+      final first = _start;
+      try {
+        final selection = await widget.reader.flowChoice(page, span);
+        if (!mounted || first != _start || page != widget.reader.page) return;
+        final choice = await showDialog<FlowChoice>(
+          context: context,
+          builder: (_) => FlowDialog(selection: selection, text: printed),
+        );
+        if (!mounted ||
+            choice == null ||
+            first != _start ||
+            widget.reader.busy) {
+          return;
+        }
+        await widget.reader.setFlow(page, span, choice);
+        if (mounted && widget.reader.failed) {
+          setState(() => _error = widget.reader.message);
+        }
+      } on MoyeError catch (error) {
+        if (mounted && first == _start) setState(() => _error = error.message);
       }
     }
 
@@ -249,6 +328,7 @@ class ProofSurfaceState extends State<ProofSurface> {
         child: TextField(
           controller: _input,
           autofocus: true,
+          selectAllOnFocus: !withStops,
           style: const TextStyle(fontSize: 17),
           textInputAction: TextInputAction.done,
           onEditingComplete: () {},
@@ -272,9 +352,24 @@ class ProofSurfaceState extends State<ProofSurface> {
         child: const Text('确认'),
       ),
     ];
+    Widget tool(IconData icon, String label, VoidCallback tap) => TextButton(
+      style: style.copyWith(
+        minimumSize: WidgetStatePropertyAll(Size(0, touch ? 41 : 34)),
+        padding: WidgetStatePropertyAll(
+          EdgeInsets.symmetric(horizontal: touch ? 5 : 8),
+        ),
+      ),
+      onPressed: tap,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 4,
+        children: [if (!touch) Icon(icon, size: 16), Text(label)],
+      ),
+    );
     final controls = _editing
         ? LayoutBuilder(
-            builder: (context, box) => box.maxWidth < 220
+            builder: (context, box) =>
+                box.maxWidth < 220 || withStops && box.maxWidth < 335
                 ? Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -291,23 +386,68 @@ class ProofSurfaceState extends State<ProofSurface> {
           )
         : Wrap(
             alignment: WrapAlignment.center,
-            spacing: 6,
+            spacing: 2,
             children: [
-              TextButton(
-                style: style,
-                onPressed: edit,
-                child: const Text('改字'),
-              ),
-              TextButton(
-                style: style,
-                onPressed: mark,
-                child: Text(marked ? '去除直线' : '加专名线'),
-              ),
-              TextButton(
-                style: style,
-                onPressed: () => _copy(printed),
-                child: const Text('复制'),
-              ),
+              tool(Icons.edit_outlined, '改字', edit),
+              if (!hiddenStops)
+                tool(Icons.format_underlined, marked ? '去除直线' : '专名线', mark),
+              tool(Icons.chat_bubble_outline, '评点', annotate),
+              tool(Icons.edit_note, '眉批', () => annotate(brow: true)),
+              if (!hiddenStops) tool(Icons.view_column_outlined, '行款', flow),
+              if (!hiddenStops)
+                PopupMenuButton<VoidCallback>(
+                  tooltip: '选字更多操作',
+                  onSelected: (action) => action(),
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: () => _copy(printed),
+                      child: const Text('复制'),
+                    ),
+                    PopupMenuItem(
+                      value: () => mark(acrossColumns: true),
+                      child: const Text('跨栏标专名'),
+                    ),
+                    PopupMenuItem(
+                      value: () =>
+                          editPlate(context, widget.reader, page, span),
+                      child: Text(
+                        page.plateSpecs.containsKey(span.start.block)
+                            ? '图版设置'
+                            : '插图',
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: () => showOrigin(
+                        context,
+                        widget.reader,
+                        page,
+                        selection: span,
+                      ),
+                      child: Text(
+                        page.origins.containsKey(span.start.block)
+                            ? '原叶对照'
+                            : '标记原叶',
+                      ),
+                    ),
+                  ],
+                  child: SizedBox(
+                    height: touch ? 41 : 34,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.more_horiz, size: 17),
+                        const Text(
+                          '更多',
+                          style: TextStyle(
+                            color: pine,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                      ],
+                    ),
+                  ),
+                ),
             ],
           );
     return Material(
@@ -321,19 +461,51 @@ class ProofSurfaceState extends State<ProofSurface> {
       child: SingleChildScrollView(
         primary: false,
         child: Container(
-          width: _editing ? math.min(300, width) : null,
+          width: _annotating || _editing && withStops
+              ? math.min(_annotationWidth, width)
+              : _editing
+              ? math.min(300, width)
+              : null,
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (_editing && printed != original)
+              if (_editing &&
+                  (printed != original ||
+                      widget.reader.options.traditional)) ...[
                 Text(
-                  '排印：$printed　修改原字',
+                  '排印：$printed',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 12),
                 ),
-              controls,
+                Text(
+                  '原稿：$original',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12, color: pine),
+                ),
+                const SizedBox(height: 4),
+              ],
+              if (_annotating)
+                AnnotationEditor(
+                  reader: widget.reader,
+                  page: page,
+                  span: span,
+                  cancel: escape,
+                  brow: _brow,
+                  selection: hiddenStops ? printed : original,
+                )
+              else ...[
+                controls,
+                if (_editing && withStops)
+                  Text(
+                    punctuation == Punctuation.plain
+                        ? '编辑原稿，确认后仍按白文隐藏标点。'
+                        : '编辑原稿，确认后仍按朱色句读排印。',
+                    style: const TextStyle(fontSize: 12, color: pine),
+                  ),
+              ],
               if (_error != null)
                 Text(
                   _error!,
@@ -371,27 +543,30 @@ class ProofSurfaceState extends State<ProofSurface> {
               if (!g.hidden)
                 geometry.bounds(first!.page, g).intersect(geometry.sheet),
           ].where((r) => !r.isEmpty).toList();
-          final blocked =
-              selection.any(
-                (g) => g.hidden || g.lane != selection.first.lane,
-              ) ||
-              (first != null &&
-                  first.page.noteLinks.any(
-                    (l) => selection.any(
-                      (g) =>
-                          g.source.block == l.source.start.block &&
-                          g.source.byte >= l.source.start.byte &&
-                          g.source.byte < l.source.end.byte,
-                    ),
-                  ));
+          final issue = first != null && last != null && _pointer == null
+              ? first.page.selectionIssue(
+                  math.min(first.index, last.index),
+                  math.max(first.index, last.index),
+                  allowHiddenStops: true,
+                )
+              : null;
           return Stack(
             fit: StackFit.expand,
             children: [
               IgnorePointer(child: child),
-              for (final rect in rects)
+              if (rects.isNotEmpty)
                 Positioned.fromRect(
-                  rect: rect,
-                  child: const ColoredBox(color: Color(0x55339987)),
+                  rect: rects.reduce((a, b) => a.expandToInclude(b)).inflate(2),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: const Color(0x443a866b),
+                      border: Border.all(
+                        color: const Color(0xff377863),
+                        width: 1.2,
+                      ),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                  ),
                 ),
               MouseRegion(
                 cursor: SystemMouseCursors.text,
@@ -403,18 +578,25 @@ class ProofSurfaceState extends State<ProofSurface> {
                   onPointerCancel: (_) => setState(_clear),
                 ),
               ),
+              if (!_editing && !_annotating && _pointer == null)
+                for (final leaf in widget.leaves)
+                  ...plateTargets(
+                    leaf,
+                    widget.onPlate,
+                    transform: (rect) =>
+                        geometry.placed(leaf, rect).intersect(geometry.sheet),
+                  ),
               if (first != null &&
                   rects.isNotEmpty &&
                   _pointer == null &&
-                  !blocked)
+                  issue == null)
                 CustomSingleChildLayout(
                   delegate: _BesideSelection(
                     rects.reduce((a, b) => a.expandToInclude(b)),
                   ),
                   child: _tools(first.page, selection, box.maxWidth),
                 ),
-              if ((_error != null && first == null) ||
-                  blocked && _pointer == null)
+              if ((_error != null && first == null) || issue != null)
                 Align(
                   alignment: Alignment.bottomCenter,
                   child: Material(
@@ -422,7 +604,7 @@ class ProofSurfaceState extends State<ProofSurface> {
                     child: Padding(
                       padding: const EdgeInsets.all(6),
                       child: Text(
-                        blocked ? '请避开注号和隐藏符号，夹注请逐行选择' : _error!,
+                        issue ?? _error!,
                         style: const TextStyle(color: seal),
                       ),
                     ),
@@ -440,6 +622,7 @@ class ProofSurfaceState extends State<ProofSurface> {
 class _BesideSelection extends SingleChildLayoutDelegate {
   const _BesideSelection(this.target);
   final Rect target;
+  static const gap = 8.0;
 
   @override
   BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
@@ -448,7 +631,10 @@ class _BesideSelection extends SingleChildLayoutDelegate {
     final roomY = math.max(target.top, constraints.maxHeight - target.bottom);
     final roomX = math.max(target.left, constraints.maxWidth - target.right);
     if (roomY < 104 && roomX >= 100) {
-      return constraints.loosen().copyWith(maxWidth: roomX - 8);
+      return constraints.loosen().copyWith(maxWidth: roomX - gap);
+    }
+    if (roomX < _annotationWidth + gap && roomY >= 104) {
+      return constraints.loosen().copyWith(maxHeight: roomY - gap);
     }
     return constraints.loosen();
   }
@@ -459,7 +645,6 @@ class _BesideSelection extends SingleChildLayoutDelegate {
     final bottom = size.height - childSize.height;
     final x = (target.center.dx - childSize.width / 2).clamp(0.0, right);
     final y = (target.center.dy - childSize.height / 2).clamp(0.0, bottom);
-    const gap = 8.0;
     if (target.left >= childSize.width + gap) {
       return Offset(target.left - childSize.width - gap, y);
     }

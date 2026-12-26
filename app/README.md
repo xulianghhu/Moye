@@ -1,6 +1,12 @@
-# 墨叶 1.6.2 · Flutter 古籍排版工作台
+# 墨叶 1.7.0（构建 22）开发版 · Flutter 古籍排版工作台
 
-**构建 21** · [1.6.2 正式版下载与安装](../README.md#下载与安装) · [快速开始](#快速开始) · [工作台操作](#工作台) · [平台构建](#准备与运行) · [命令行与资源维护](../docs/development.md)
+**未发布。** 本分支的工作台要配合同一修订的 Rust 排版库使用。打开可重排稿后，可试用[刻本行格与版口](../docs/user-guide.md#刻本行格与版口)、[行款与经注疏](../docs/user-guide.md#行款微调与经注疏)、[朱墨评点](../docs/user-guide.md#朱墨评点与阅读显隐)及[原叶对照与插图](../docs/user-guide.md#原书叶码对照与插图入版)。回看 OCR 书影仅限 macOS，重开书稿后需重新关联本机原件。
+
+**[精简工作台](../docs/user-guide.md#工作台与选字工具)**：桌面直接切换标点、版心，点“详细排版”试调当前稿副本或更换[纹理书衣与素纸](../docs/user-guide.md#纹理书衣与素纸)。画布足够大时自动对开。主预览和放大预览顶部均可点“校对与批注”，选字后直接改带标点的原稿或写眉批；窄屏点底栏“校对”。不用扫描件也能[对照原文或版本](../docs/user-guide.md#原文与当前排版)。
+
+**[保存书稿与继续校改](../docs/user-guide.md#保存书稿与继续校改)**：打开普通稿后点顶栏“保存书稿”或“更多操作 → 保存书稿…”（桌面 `⌘S` / `Ctrl+S`），再用“添加文档”打开 `.moye`。“生成”只输出成品，不保存可编辑书稿。保版成书不能转为 `.moye`。
+
+**[正式版 1.6.2（构建 21）下载与安装](../README.md#下载与安装)** · [快速开始](#快速开始)与[工作台操作](#工作台)以正式版为准，不含上述新增功能。开发版见[平台构建](#准备与运行)及[命令行与资源维护](../docs/development.md)。
 
 ## 快速开始
 
@@ -136,7 +142,7 @@ macOS 工作台在转换队列上方和“更多操作”中提供独立入口�
 
 五个原生工程共用 `lib/`。`lib/src/engine.dart` 在一个工作 isolate 中串行调用 [Rust ABI v1](../docs/api.md)。已预览的文稿各有独立的 Rust 会话，未预览的桌面文件只入队路径，批处理才逐份打开、生成、释放。Flutter 按需取整页，按返回的字素坐标绘制、命中和缩放，不自行分页。重排以原文块号和 UTF-8 字节偏移定位；总页数尚未知时显示 `…`。
 
-版本由 [pubspec.yaml](pubspec.yaml) 的 `1.6.2+21` 统一提供。各端可在“更多操作 → 字体及开源许可”查看版本和构建号。macOS / iOS 的应用 Info.plist、Android 的 `versionName` / `versionCode`、Windows 文件版本资源和 Linux 的 `version.json` 均取自 Flutter 构建配置，不另行维护版本号。
+本分支由 [pubspec.yaml](pubspec.yaml) 的 `1.7.0+22` 统一提供版本。在“更多操作 → 字体及开源许可”核对 `1.7.0（构建 22）`，显示值取自 Flutter 的 `appBuildName` 和 `appBuildNumber`。macOS / iOS 的应用 Info.plist、Android 的 `versionName` / `versionCode`、Windows 文件版本资源和 Linux 的 `data/flutter_assets/version.json` 均使用 Flutter 构建配置，不另行维护版本号。
 
 使用 Flutter 3.50 及以上（Dart 3.14）、Rust stable、Cargo 和目标端的 Flutter 原生工具链。引擎须包含 `open_file`（含文字 PDF、MOBI7、KF8 和 `allow_edition` 成书分流）、`edition_page`、`chapter_flow`、`options.traditional`、`options.omit_copyright` 及原稿坐标 `locate_retained`、`sample_pages`、范围校改及撤销恢复、`book_page`（含 `automatic_slip`、`note_links`、校本朱印、分卷目录和 `defer_targets`）、`book.face`、整书 `export`（支持 `pdf`、`epub`、`html`，返回 `body_pages`，在 PDF 内写入 `MoyeEdition` 分部标记）、桌面生成任务 `export_start` / `export_poll` / `export_cancel` 及 `Glyph.wood`，仅有初版 ABI v1 的库不能代替。先用 `flutter doctor -v` 检查对应端。在仓库根目录执行：
 

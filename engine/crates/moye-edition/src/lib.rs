@@ -103,6 +103,7 @@ pub fn preview(
                 width: 550.,
                 height: 778.,
                 glyphs: Vec::new(),
+                plates: Vec::new(),
             }),
             progress: known(end - start),
             cover: None,

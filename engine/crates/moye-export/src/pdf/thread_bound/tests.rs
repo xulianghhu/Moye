@@ -1,6 +1,42 @@
 use super::*;
 use moye_model::{Block, Document};
 
+#[test]
+fn manual_rectos_follow_the_physical_fold_even_when_contents_parity_changes() {
+    use moye_model::{FlowChoice, SourceRange, StartRule};
+    let mut session = manuscript();
+    session
+        .set_flow(
+            SourceRange {
+                block: 2,
+                start: 0,
+                end: 3,
+            },
+            "甲",
+            FlowChoice {
+                start: StartRule::Leaf,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for verso in [false, true] {
+        session.set_first_verso(verso);
+        let plan = Plan::new(&mut session, &ExportControl::default()).unwrap();
+        let mut read = String::new();
+        for span in plan.starts.windows(2) {
+            let sheet = pair(&mut session, span[0], span[1], BookPart::Body).unwrap();
+            assert!(!sheet.page.glyphs.is_empty());
+            for glyph in sheet.page.glyphs {
+                if glyph.text == "甲" {
+                    assert!(glyph.x > 0.);
+                }
+                read.push_str(&glyph.text);
+            }
+        }
+        assert_eq!(read, "序卷一甲乙卷二丙卷三丁戊己庚");
+    }
+}
+
 fn manuscript() -> LayoutSession {
     LayoutSession::new_with_chapter_flow(
         Document {
@@ -27,6 +63,86 @@ fn manuscript() -> LayoutSession {
         true,
     )
     .unwrap()
+}
+
+#[test]
+fn a_standalone_plate_clears_only_its_own_column_rules() {
+    let mut session = manuscript();
+    session
+        .reconfigure(LayoutOptions {
+            columns: 6,
+            black_mouth: true,
+            side_double: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let image = include_bytes!("../../../../../../app/assets/papers/xuan.png");
+    session
+        .set_plate(
+            moye_model::SourceRange {
+                block: 0,
+                start: 0,
+                end: 3,
+            },
+            "序",
+            Some((0, "圖".into(), Some(image))),
+        )
+        .unwrap();
+    let plate = session.page(0).unwrap();
+    let body = session.page(1).unwrap();
+    for reverse in [false, true] {
+        let (front, back) = if reverse {
+            (body.clone(), plate.clone())
+        } else {
+            (plate.clone(), body.clone())
+        };
+        let sheet = leaf(&session, BookPart::Body, front, Some(back));
+        let placed = &sheet.page.plates[0];
+        assert_eq!(placed.x < 0., reverse);
+        assert_eq!(placed.caption_x < 0., reverse);
+        let rules = |back| {
+            sheet
+                .frame
+                .as_ref()
+                .unwrap()
+                .rules
+                .iter()
+                .filter(|&&((x, _), _, w)| w == 0.45 && (x < 0.) == back)
+                .count()
+        };
+        assert_eq!(rules(reverse), 1);
+        assert_eq!(rules(!reverse), 6);
+        assert_eq!(
+            sheet
+                .frame
+                .as_ref()
+                .unwrap()
+                .rules
+                .iter()
+                .filter(|r| r.2 == 14.)
+                .count(),
+            2
+        );
+    }
+    session
+        .set_flow(
+            moye_model::SourceRange {
+                block: 0,
+                start: 0,
+                end: 3,
+            },
+            "序",
+            moye_model::FlowChoice {
+                start: moye_model::StartRule::Leaf,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    session.set_first_verso(true);
+    let plan = Plan::new(&mut session, &ExportControl::default()).unwrap();
+    let opening = pair(&mut session, plan.starts[0], plan.starts[1], BookPart::Body).unwrap();
+    assert_eq!(opening.page.plates.len(), 1);
+    assert_eq!(opening.page.glyphs[0].text, "序");
 }
 
 #[test]
@@ -242,7 +358,7 @@ fn print_single_sided_with_an_empty_verso_and_no_edition_manifest() {
     let mut press = Press::new(&mut bytes, &control, PrintPaper::A4).unwrap();
     press.bookmarks.push(Bookmark::front("試印", 0));
     press.print(&sheet, &mut fonts).unwrap();
-    assert_eq!(press.finish(&fonts, "試印", "").unwrap(), 1);
+    assert_eq!(press.finish(&fonts, &session).unwrap(), 1);
     let pdf = String::from_utf8_lossy(&bytes);
     assert!(pdf.contains("/Duplex /Simplex") && pdf.contains("/PrintScaling /None"));
     assert!(!pdf.contains("/MoyeEdition"));

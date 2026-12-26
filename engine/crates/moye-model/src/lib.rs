@@ -2,6 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
+mod annotation;
+mod flow;
+pub use annotation::*;
+pub use flow::{FlowChoice, FlowSettings, ParagraphFlow, ReadingLayer, StartRule};
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Document {
@@ -101,9 +106,38 @@ pub struct SourceRange {
     pub end: usize,
 }
 
+/// A physical scan index is independent of the printed leaf designation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Folio {
+    pub volume: String,
+    pub leaf: String,
+    pub verso: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub block: usize,
+    pub scan: Option<u32>,
+    pub digest: Option<String>,
+    pub folio: Option<Folio>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plate {
+    pub anchor: SourceRange,
+    /// Zero means a standalone leaf; otherwise reserve this many columns.
+    pub columns: u16,
+    pub caption: String,
+    pub asset: String,
+}
+
 /// Imported links reserve their exact spelling even if the target is missing.
 /// A pair ID is local to one manuscript, not the number printed in the book.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoteAnchor {
     pub source: SourceRange,
     pub pair: Option<usize>,
@@ -166,6 +200,10 @@ pub struct LayoutOptions {
     /// Distance from the paper edge to the body type area, in points.
     pub top_margin: u8,
     pub bottom_margin: u8,
+    /// Fixed cells per ordinary body column; zero keeps proportional flow.
+    pub grid_rows: u8,
+    pub black_mouth: bool,
+    pub side_double: bool,
     pub single_frame: bool,
     pub hide_fishtails: bool,
     pub title_wave: bool,
@@ -183,6 +221,9 @@ impl Default for LayoutOptions {
             omit_copyright: false,
             top_margin: 65,
             bottom_margin: 65,
+            grid_rows: 0,
+            black_mouth: false,
+            side_double: false,
             single_frame: false,
             hide_fishtails: false,
             title_wave: false,
@@ -236,11 +277,45 @@ pub struct Stamp {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlacedPlate {
+    pub plate: Plate,
+    pub from_column: u16,
+    pub span: u16,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub caption_x: f32,
+    pub caption_y: f32,
+    pub caption_size: f32,
+}
+
+impl PlacedPlate {
+    pub fn spans_rule(&self, boundary: u16) -> bool {
+        self.from_column < boundary && boundary < self.from_column + self.span
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub index: usize,
     pub width: f32,
     pub height: f32,
     pub glyphs: Vec<Glyph>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plates: Vec<PlacedPlate>,
+}
+
+impl Page {
+    pub fn shift_columns(&mut self, shift: f32) {
+        for glyph in &mut self.glyphs {
+            glyph.x += shift;
+        }
+        for plate in &mut self.plates {
+            plate.x += shift;
+            plate.caption_x += shift;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

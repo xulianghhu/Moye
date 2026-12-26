@@ -130,7 +130,7 @@ fn rgb(color: u32) -> (f32, f32, f32) {
     (channel(color >> 16), channel(color >> 8), channel(color))
 }
 
-fn fill_path(c: &mut Content, path: &[PathElement]) {
+pub(super) fn fill_path(c: &mut Content, path: &[PathElement]) {
     let mut last = (0., 0.);
     for &element in path {
         last = match element {
@@ -190,10 +190,17 @@ fn draw(c: &mut Content, sheet: &Sheet, fonts: &mut Fonts) -> Result<()> {
             .restore_state();
     }
     if let Some(cover) = &sheet.cover {
-        let (r, g, b) = rgb(cover.rgb);
-        c.set_fill_rgb(r, g, b)
-            .rect(0.0, 0.0, sheet.page.width, h)
-            .fill_nonzero();
+        if cover.texture.is_some() {
+            c.save_state()
+                .transform([sheet.page.width, 0., 0., h, 0., 0.])
+                .x_object(Name(b"MoyeCloth"))
+                .restore_state();
+        } else {
+            let (r, g, b) = rgb(cover.rgb);
+            c.set_fill_rgb(r, g, b)
+                .rect(0.0, 0.0, sheet.page.width, h)
+                .fill_nonzero();
+        }
         let bottom = h - cover.y - cover.height;
         let (r, g, b) = rgb(cover.paper);
         c.set_fill_rgb(r, g, b)
@@ -213,6 +220,12 @@ fn draw(c: &mut Content, sheet: &Sheet, fonts: &mut Fonts) -> Result<()> {
                 .move_to(x, h - y)
                 .line_to(u, h - v)
                 .stroke();
+        }
+        for p in &sheet.page.plates {
+            c.save_state()
+                .transform([p.width, 0., 0., p.height, p.x, h - p.y - p.height])
+                .x_object(Name(format!("Plate{}", p.plate.asset).as_bytes()))
+                .restore_state();
         }
         for fish in &frame.fish {
             let (x, y) = fish[0];
@@ -339,6 +352,7 @@ fn draw(c: &mut Content, sheet: &Sheet, fonts: &mut Fonts) -> Result<()> {
         }
         c.end_marked_content();
     }
+    crate::annotation::pdf(c, &sheet.annotations, h, fonts)?;
     Ok(())
 }
 
@@ -574,38 +588,88 @@ fn embed(pdf: &mut Pdf<'_>, face: &Face, tag: char) -> Result<Ref> {
     Ok(id)
 }
 
+fn texture(pdf: &mut Pdf<'_>, bytes: &[u8]) -> Result<Ref> {
+    let id = pdf.reserve()?;
+    if let Some(check) = &mut pdf.check {
+        check.update(bytes);
+    }
+    pdf.object(id, |chunk| {
+        let mut image = chunk.image_xobject(id, bytes);
+        image.width(825).height(1167).bits_per_component(8);
+        image.color_space().device_rgb();
+        image.filter(Filter::DctDecode);
+    })?;
+    Ok(id)
+}
+
 fn page_resources(
     pdf: &mut Pdf<'_>,
     resources: Ref,
     fonts: &Fonts,
     paper: BodyPaper,
+    session: Option<&moye_layout::LayoutSession>,
+    cover: Option<(Ref, Ref)>,
 ) -> Result<()> {
-    let texture = if let Some(bytes) = paper.jpeg() {
-        let id = pdf.reserve()?;
-        if let Some(check) = &mut pdf.check {
-            check.update(bytes);
+    let texture = paper.jpeg().map(|bytes| texture(pdf, bytes)).transpose()?;
+    let mut plates = Vec::new();
+    if let Some(session) = session {
+        for key in session.printed_assets() {
+            pdf.control.check()?;
+            let name = format!("Plate{key}");
+            let bytes = session
+                .plate_asset(key)
+                .ok_or(ExportError::Invalid("缺少图版资源"))?;
+            let (w, h) = session
+                .plate_size(key)
+                .ok_or(ExportError::Invalid("缺少图版尺寸"))?;
+            if let Some(check) = &mut pdf.check {
+                check.update(name.as_bytes());
+                check.update(&w.to_be_bytes());
+                check.update(&h.to_be_bytes());
+                check.update(bytes);
+            }
+            let id = pdf.reserve()?;
+            pdf.object(id, |chunk| {
+                let mut image = chunk.image_xobject(id, bytes);
+                image.width(w as i32).height(h as i32).bits_per_component(8);
+                image.color_space().device_rgb();
+                image.filter(Filter::DctDecode);
+            })?;
+            plates.push((name, id));
         }
-        pdf.object(id, |chunk| {
-            let mut image = chunk.image_xobject(id, bytes);
-            image.width(825).height(1167).bits_per_component(8);
-            image.color_space().device_rgb();
-            image.filter(Filter::DctDecode);
-        })?;
-        Some(id)
-    } else {
-        None
-    };
+    }
     let mut used = Vec::new();
     for (index, face) in fonts.used().enumerate() {
         let tag = char::from(b'A' + index as u8);
         used.push((face.name, embed(pdf, face, tag)?));
     }
-    pdf.object(resources, |chunk| {
-        let mut dict = chunk.indirect(resources).dict();
-        if let Some(id) = texture {
+    // A rebind must drop the old cloth, not leave it reachable through
+    // every body page. Only font objects are shared across the two sets.
+    if let Some((leaf, cloth)) = cover {
+        pdf.object(leaf, |chunk| {
+            let mut dict = chunk.indirect(leaf).dict();
             dict.insert(Name(b"XObject"))
                 .dict()
-                .pair(Name(b"MoyePaper"), id);
+                .pair(Name(b"MoyeCloth"), cloth);
+            let mut fonts = dict.insert(Name(b"Font")).dict();
+            for &(name, id) in &used {
+                fonts.pair(Name(name.as_bytes()), id);
+            }
+        })?;
+        if leaf == resources {
+            return Ok(());
+        }
+    }
+    pdf.object(resources, |chunk| {
+        let mut dict = chunk.indirect(resources).dict();
+        if texture.is_some() || !plates.is_empty() {
+            let mut objects = dict.insert(Name(b"XObject")).dict();
+            if let Some(id) = texture {
+                objects.pair(Name(b"MoyePaper"), id);
+            }
+            for (name, id) in plates {
+                objects.pair(Name(name.as_bytes()), id);
+            }
         }
         let mut fonts = dict.insert(Name(b"Font")).dict();
         for (name, id) in used {
@@ -637,6 +701,7 @@ pub fn cover_pdf_with_control(
         links: Vec::new(),
         notes: Vec::new(),
         stamps: Vec::new(),
+        annotations: Default::default(),
         landmarks: Vec::new(),
     };
     let mut data = Vec::new();
@@ -647,8 +712,20 @@ pub fn cover_pdf_with_control(
     let resources = pdf.reserve()?;
     let info = pdf.reserve()?;
     let stream = pdf.stream(&content(&sheet, &mut fonts)?.finish(), false)?;
+    let cloth = cover
+        .texture
+        .and_then(|s| s.jpeg())
+        .map(|bytes| texture(&mut pdf, bytes))
+        .transpose()?;
     let cover_check = pdf.cover_check()?;
-    page_resources(&mut pdf, resources, &fonts, BodyPaper::None)?;
+    page_resources(
+        &mut pdf,
+        resources,
+        &fonts,
+        BodyPaper::None,
+        None,
+        cloth.map(|id| (resources, id)),
+    )?;
     pdf.object(leaf, |chunk| {
         chunk
             .page(leaf)
@@ -742,6 +819,7 @@ pub(super) fn write(
     let mut pdf = Pdf::new(out, publication.plan.is_some(), publication.control)?;
     let pages_root = pdf.reserve()?;
     let resources = pdf.reserve()?;
+    let mut cover_resources = None;
     let mut page_ids = Vec::new();
     let mut groups = Vec::new();
     let mut pending = BTreeMap::<SourcePosition, PendingNote>::new();
@@ -765,6 +843,14 @@ pub(super) fn write(
         let data = content(sheet, fonts)?.finish();
         let stream = pdf.stream(&data, false)?;
         let id = page_ids[sheet.index];
+        let page_resources =
+            if let Some(bytes) = sheet.cover.as_ref().and_then(|c| c.texture?.jpeg()) {
+                let leaf = pdf.reserve()?;
+                cover_resources = Some((leaf, texture(&mut pdf, bytes)?));
+                leaf
+            } else {
+                resources
+            };
         let cover_check = (sheet.part == BookPart::Cover)
             .then(|| pdf.cover_check())
             .transpose()?;
@@ -825,7 +911,7 @@ pub(super) fn write(
             leaf.parent(groups[sheet.index / GROUP])
                 .media_box(Rect::new(0.0, 0.0, sheet.page.width, sheet.page.height))
                 .contents(stream)
-                .pair(Name(b"Resources"), resources);
+                .pair(Name(b"Resources"), page_resources);
             if let Some(check) = cover_check {
                 leaf.pair(Name(b"MoyeCover"), Str(&check));
             }
@@ -850,7 +936,14 @@ pub(super) fn write(
         chunk.pages(pages_root).kids(groups).count(count as i32);
     })?;
     publication.control.stage(ExportStage::Fonts)?;
-    page_resources(&mut pdf, resources, fonts, publication.paper())?;
+    page_resources(
+        &mut pdf,
+        resources,
+        fonts,
+        publication.paper(),
+        Some(publication.session),
+        cover_resources,
+    )?;
     publication.control.stage(ExportStage::Finishing)?;
     let outlines = pdf.reserve()?;
     let (first, last, entries) = outline(&mut pdf, outlines, &publication.bookmarks, &page_ids)?;

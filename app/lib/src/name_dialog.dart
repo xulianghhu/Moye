@@ -14,12 +14,12 @@ class NameDialog extends StatefulWidget {
 }
 
 class _NameDialogState extends State<NameDialog> {
-  final _starts = <int, Glyph>{};
-  final _ends = <int, Glyph>{};
+  final _starts = <int, int>{};
+  final _ends = <int, int>{};
   late final _text = _pageText();
   SourceSpan? _range;
   bool _canRemove = false;
-  String _feedback = '拖选或长按选取本页同一段中的人名、地名。已有专名带下划线。';
+  String _feedback = '拖选或长按选取同一段中的完整专名。已有专名带下划线。';
 
   TextSpan _pageText() {
     final spans = <TextSpan>[];
@@ -27,14 +27,14 @@ class _NameDialogState extends State<NameDialog> {
     int? previous;
     // SelectableText supplies UTF-16 offsets. Only use whole-glyph boundaries
     // and the bridge's original byte positions, even for converted text.
-    for (final g in widget.page.glyphs) {
+    for (final (index, g) in widget.page.glyphs.indexed) {
       if (previous != null && previous != g.source.block) {
         spans.add(const TextSpan(text: '\n'));
         offset++;
       }
-      _starts[offset] = g;
+      _starts[offset] = index;
       offset += g.text.length;
-      _ends[offset] = g;
+      _ends[offset] = index;
       spans.add(
         TextSpan(
           text: g.text,
@@ -49,28 +49,26 @@ class _NameDialogState extends State<NameDialog> {
   }
 
   void _select(TextSelection selection, SelectionChangedCause? cause) {
-    final first = _starts[selection.start];
-    final last = _ends[selection.end];
+    final start = _starts[selection.start];
+    final end = _ends[selection.end];
+    final glyphs = widget.page.glyphs;
     setState(() {
       _range = null;
       _canRemove = false;
       if (selection.isCollapsed) {
         _feedback = '请先选取专名。';
-      } else if (first == null ||
-          last == null ||
-          first.source.block != last.source.block) {
+      } else if (start == null ||
+          end == null ||
+          glyphs[start].source.block != glyphs[end].source.block) {
         _feedback = '请在同一段中选择完整的字。';
+      } else if (widget.page.selectionIssue(start, end) case final issue?) {
+        _feedback = issue;
       } else {
         _range = (
-          start: first.source,
-          end: (block: last.source.block, byte: last.endByte),
+          start: glyphs[start].source,
+          end: (block: glyphs[end].source.block, byte: glyphs[end].endByte),
         );
-        _canRemove = _starts.entries.any(
-          (e) =>
-              e.key >= selection.start &&
-              e.key < selection.end &&
-              e.value.nameLine,
-        );
+        _canRemove = glyphs.getRange(start, end + 1).any((g) => g.nameLine);
         _feedback = '选中：${selection.textInside(widget.page.sourceText)}';
       }
     });
@@ -80,7 +78,7 @@ class _NameDialogState extends State<NameDialog> {
   Widget build(BuildContext context) {
     final range = _range;
     return AlertDialog(
-      title: Text('专名直线 · 正文第 ${widget.page.index + 1} 页'),
+      title: Text('跨栏标专名 · 正文第 ${widget.page.index + 1} 页'),
       scrollable: true,
       content: SizedBox(
         width: 520,
@@ -88,7 +86,9 @@ class _NameDialogState extends State<NameDialog> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Text('只标本次选中的字，不匹配同名。标记随本稿导出，不写入原文或模板；重新打开或替换稿件后不保留。'),
+            const Text(
+              '可跨竖栏选取本页同一段中的人名、地名。只标选中这一处，不匹配其他同名。保存为 .moye 书稿后可继续编辑。',
+            ),
             const Divider(height: 24),
             SelectableText.rich(
               _text,

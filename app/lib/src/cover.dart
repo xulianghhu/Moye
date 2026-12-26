@@ -10,10 +10,21 @@ import 'sheet.dart';
 String _hex(int rgb) =>
     '#${rgb.toRadixString(16).padLeft(6, '0').toUpperCase()}';
 
-class PaletteChip extends StatelessWidget {
-  const PaletteChip({super.key, required this.rgb, this.slip, this.texture});
+extension CoverSwatch on CoverScheme {
+  AssetImage? get thumbnail =>
+      textured ? AssetImage('assets/covers/$name.png') : null;
+}
 
-  PaletteChip.paper(BodyPaper paper, {super.key})
+class PaletteChip extends StatelessWidget {
+  const PaletteChip({
+    super.key,
+    required this.rgb,
+    this.slip,
+    this.texture,
+    this.preview,
+  });
+
+  PaletteChip.paper(BodyPaper paper, {super.key, this.preview})
     : rgb = paper.swatch,
       slip = null,
       texture = paper == BodyPaper.none
@@ -23,11 +34,12 @@ class PaletteChip extends StatelessWidget {
   final int rgb;
   final int? slip;
   final AssetImage? texture;
+  final Widget? preview;
 
   @override
   Widget build(BuildContext context) => Container(
-    width: 30,
-    height: 20,
+    width: preview == null ? 30 : null,
+    height: preview == null ? 20 : null,
     alignment: Alignment.topLeft,
     decoration: BoxDecoration(
       color: Color(0xff000000 | rgb),
@@ -38,7 +50,7 @@ class PaletteChip extends StatelessWidget {
       borderRadius: BorderRadius.circular(3),
     ),
     child: slip == null
-        ? null
+        ? preview
         : Container(
             width: 5,
             height: 13,
@@ -59,7 +71,7 @@ class PaletteGrid extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final columns = touch ? 4 : 8;
+    final columns = touch ? 4 : 6;
     return Column(
       spacing: 6,
       children: [
@@ -102,6 +114,7 @@ class CoverPalette extends StatelessWidget {
             showLabel: touch,
             rgb: scheme.swatch,
             paper: scheme.slipColor,
+            texture: scheme.thumbnail,
             selected: style.rgb == null && style.scheme == scheme,
             onTap: enabled
                 ? () => reader.setStyle(style.withColor(scheme))
@@ -139,6 +152,7 @@ class PaletteSwatch extends StatelessWidget {
     required this.label,
     required int rgb,
     int paper = 0xffffff,
+    AssetImage? texture,
     this.showLabel = true,
     bool custom = false,
     required this.selected,
@@ -152,8 +166,8 @@ class PaletteSwatch extends StatelessWidget {
                  child: Icon(Icons.add, size: 17),
                ),
              )
-           : PaletteChip(rgb: rgb, slip: paper),
-       tooltip = '$label · ${_hex(rgb)}';
+           : PaletteChip(rgb: rgb, slip: paper, texture: texture),
+       tooltip = texture == null ? '$label · ${_hex(rgb)}' : label;
 
   PaletteSwatch.paper({
     super.key,

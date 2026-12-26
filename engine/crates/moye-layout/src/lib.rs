@@ -1,12 +1,16 @@
 //! A layout session owns one document and retains page boundaries, not a book
 //! of expanded glyphs. Preview, navigation and export use the same page path.
 
+mod annotation;
 mod edit;
 mod flow;
+mod grid;
+mod illustrations;
 mod markup;
 mod names;
 mod notes;
 mod proof;
+mod rules;
 mod source;
 mod study;
 #[cfg(test)]
@@ -16,7 +20,8 @@ mod typography;
 use flow::{Column, Plan};
 pub use markup::volume_heading;
 use moye_model::{
-    BlockKind, Document, LayoutOptions, LayoutProgress, NoteAnchor, Page, SourcePosition,
+    BlockKind, Document, FlowSettings, LayoutOptions, LayoutProgress, NoteAnchor, Page,
+    SourcePosition, StartRule,
 };
 use std::cell::OnceCell;
 use std::fmt;
@@ -33,13 +38,22 @@ pub enum LayoutError {
     InvalidOptions,
     InvalidSource,
     InvalidName,
+    InvalidAnnotation,
+    AnnotationConflict,
     InvalidCorrection,
+    InvalidIllustration,
+    InvalidImage,
+    ImageLimit,
     StaleSelection,
     ProtectedMarker,
     PartialName,
+    InvalidFlow,
+    PartialFlow,
+    EmptyCanon,
     HiddenSource,
     SourceMismatch,
     InvalidPage,
+    EmptyFace,
     InvalidPageRange,
     InvalidColumn,
     WouldEmptyDocument,
@@ -54,10 +68,19 @@ impl fmt::Display for LayoutError {
             Self::InvalidBlock(i) => write!(f, "段落 {i} 的文字或标题层级无效"),
             Self::InvalidCopyrightRanges => f.write_str("独立版权单元的段落范围无效"),
             Self::NoVisibleContent => f.write_str("跳过独立版权页后没有可排版的文字，请关闭此选项"),
-            Self::InvalidOptions => f.write_str("栏数、字号、栏宽或天头地脚无效"),
+            Self::InvalidOptions => f.write_str("栏数、字号、栏宽、天头地脚、刻本行格或版框无效"),
             Self::InvalidSource => f.write_str("原文位置必须指向段落内的 UTF-8 字符起点"),
+            Self::InvalidIllustration => f.write_str("原叶或图版的锚点、卷叶、图题、栏数或资源无效"),
+            Self::InvalidImage => f.write_str("图像损坏或格式不符，请选择 PNG、JPEG 静态图片"),
+            Self::ImageLimit => f.write_str("图版超限：单图 12 MiB、长边 8192、1200 万像素，整书最多 128 图、含撤销资源共 64 MiB"),
             Self::InvalidName => {
                 f.write_str("请在同一段内选取完整的人名或地名，不含空格、标点或注号")
+            }
+            Self::InvalidAnnotation => {
+                f.write_str("请选择完整的原文，眉批限 32 字、总评限 64 字，均须为非空单行文字")
+            }
+            Self::AnnotationConflict => {
+                f.write_str("选区跨越已有评点边界，请分别选取或先移除原评点")
             }
             Self::InvalidCorrection => f.write_str(
                 "请选取完整的字，替换为不同的单行文字（最多 128 个字素），不能与相邻字合并",
@@ -65,11 +88,17 @@ impl fmt::Display for LayoutError {
             Self::StaleSelection => f.write_str("所选原文已改变，请重新选字"),
             Self::ProtectedMarker => f.write_str("不能改写有链接的注号，请在注号前后分别选字"),
             Self::PartialName => f.write_str("变长改字时请将已标线的专名与其余文字分开校改"),
+            Self::InvalidFlow => f.write_str("行款或分层位置无效，标题不能设为经、注、疏"),
+            Self::PartialFlow => f.write_str("变长校改跨越了行款起点，请在起点前后分别改字"),
+            Self::EmptyCanon => {
+                f.write_str("隐藏注疏后没有可排版的文字，请保留经文或切回经注疏合读")
+            }
             Self::HiddenSource => f.write_str("此处原文已在当前排版中隐藏"),
             Self::SourceMismatch => {
                 f.write_str("简转繁无法与原文逐字对应，未更改文稿，请关闭简转繁后重试")
             }
             Self::InvalidPage => f.write_str("要删除的页面不存在"),
+            Self::EmptyFace => f.write_str("空面没有可删除的正文，请调整下一面的行款"),
             Self::InvalidPageRange => f.write_str("请指定至少一个从小到大的正文页码范围"),
             Self::InvalidColumn => f.write_str("该页没有要删除的栏"),
             Self::WouldEmptyDocument => f.write_str("不能删除全部正文"),
@@ -87,6 +116,8 @@ fn validate_options(options: LayoutOptions) -> Result<(), LayoutError> {
         || options.font_size * f32::from(options.columns) > 451.0
         || !(50..=100).contains(&options.top_margin)
         || !(50..=100).contains(&options.bottom_margin)
+        || !matches!(options.grid_rows, 0 | 10..=46)
+        || options.single_frame && options.side_double
     {
         return Err(LayoutError::InvalidOptions);
     }
@@ -126,10 +157,37 @@ pub struct LayoutSession {
     note_anchors: Vec<NoteAnchor>,
     notes: notes::Notes,
     names: names::Names,
+    flow: FlowSettings,
+    starts_in_print: Vec<(SourcePosition, StartRule)>,
+    first_verso: bool,
+    annotations: annotation::Annotations,
+    illustrations: illustrations::Illustrations,
     edits: edit::Edits,
 }
 
 impl LayoutSession {
+    /// Isolate trial pagination and visibility changes from the editor. Only
+    /// immutable image bytes are shared; the undo log stays with its owner.
+    pub fn preview_copy(&self) -> Result<Self, LayoutError> {
+        let mut preview = Self::new_imported_with_notes(
+            self.source_document().clone(),
+            self.options,
+            self.chapter_flow,
+            self.copyright_ranges(),
+            self.source_s2t,
+            self.note_anchors.clone(),
+        )?;
+        if self.flow != FlowSettings::default() {
+            preview.load_flow_settings(self.flow.clone())?;
+        }
+        preview.names.0.clone_from(&self.names.0);
+        preview.load_annotations(self.annotations().to_vec())?;
+        preview.show_annotations(self.annotations_visible());
+        preview.illustrations = self.illustrations.clone();
+        preview.reset_pagination();
+        Ok(preview)
+    }
+
     pub fn new(document: Document, options: LayoutOptions) -> Result<Self, LayoutError> {
         Self::new_with_chapter_flow(document, options, false)
     }
@@ -257,6 +315,11 @@ impl LayoutSession {
             note_anchors,
             notes: notes::Notes::default(),
             names: names::Names::default(),
+            flow: FlowSettings::default(),
+            starts_in_print: Vec::new(),
+            first_verso: false,
+            annotations: annotation::Annotations::default(),
+            illustrations: illustrations::Illustrations::default(),
             edits: edit::Edits::default(),
         };
         session.prepare(options)?;
@@ -265,11 +328,13 @@ impl LayoutSession {
 
     fn reset_pagination(&mut self) {
         self.starts.truncate(1);
+        self.illustrations.standalone_pages.clear();
         self.samples = SamplePages::default();
         self.rail_sections.take();
     }
 
     fn reindex(&mut self) {
+        self.annotations.ends.take();
         self.reset_pagination();
         let study = self.study();
         study::index(&self.document, &mut self.blocks, study);
@@ -282,6 +347,7 @@ impl LayoutSession {
         if study {
             study::classify(&self.document, &mut self.blocks, &self.notes);
         }
+        self.index_flow();
     }
 
     fn study(&self) -> bool {
@@ -385,7 +451,11 @@ impl LayoutSession {
             return None;
         }
         let (page, end) = self.compose(index, self.starts[index], render);
-        debug_assert!(end > self.starts[index]);
+        debug_assert!(
+            end > self.starts[index]
+                || (end == self.starts[index]
+                    && (self.leaf_gap(index, end) || self.standalone_plate(index)))
+        );
         self.starts.push(end);
         Some(page)
     }
@@ -463,6 +533,21 @@ impl LayoutSession {
                     }
                 }
             }
+            if let Some(next) = self.next_start(source) {
+                limit = limit.min(next);
+            }
+            let rule = self.start_rule(source);
+            if rule != StartRule::Auto {
+                initial = None;
+            }
+            match rule {
+                StartRule::Auto => {}
+                StartRule::Lower => {
+                    style.first = f32::from(self.options.top_margin) + 2.0 * self.body_pitch();
+                    style.top = style.first;
+                }
+                _ => style.top = style.first,
+            }
             let end = plan.column(&text[..limit], source.byte, style, layer, initial, scratch);
             if end == source.byte
                 || (initial.is_some()
@@ -485,6 +570,12 @@ impl LayoutSession {
             let Some(next) = self.blocks.get(source.block) else {
                 return source;
             };
+            if self.start_rule(source) != StartRule::Auto
+                || (source.byte == 0 && next.keep_next)
+                || self.plate_before(source).is_some()
+            {
+                return source;
+            }
             initial = match (layer, next.layer_at(source.byte)) {
                 (Layer::Category, Layer::Title) => None,
                 (_, Layer::Byline) => Some(scratch.bottom() + 24.0 * self.options.font_size / BODY),
@@ -499,24 +590,41 @@ impl LayoutSession {
         }
     }
 
+    fn forces_page(&self, source: SourcePosition) -> bool {
+        let block = &self.document.blocks[source.block];
+        matches!(self.start_rule(source), StartRule::Page | StartRule::Leaf)
+            || (source.byte == 0
+                || self.blocks[source.block]
+                    .tail
+                    .is_some_and(|t| t.get() == source.byte))
+                && block.kind == BlockKind::Heading
+                && self.blocks[source.block].level == 1
+                && (!self.chapter_flow
+                    || self.has_subheadings
+                    || markup::volume_heading(&block.text))
+    }
+
     fn break_before(&self, source: SourcePosition, remaining: u16, scratch: &mut Column) -> bool {
         let blocks = &self.document.blocks;
         let block = source.block;
         let current = &blocks[block];
         let context = &self.blocks[block];
+        if self.forces_page(source) {
+            return true;
+        }
         let layer = context.layer_at(source.byte);
         if source.byte != 0 && !context.tail.is_some_and(|at| at.get() == source.byte) {
             return false;
         }
         let heading = current.kind == BlockKind::Heading;
-        if heading
-            && context.level == 1
-            && (!self.chapter_flow || self.has_subheadings || markup::volume_heading(&current.text))
-        {
-            return true;
-        }
         if self.contents {
             return false;
+        }
+        if source.byte == 0 && block != 0 && self.blocks[block - 1].keep_next {
+            return false;
+        }
+        if self.keep_break(source, remaining, scratch) {
+            return true;
         }
         let advance = |at, scratch: &mut Column| self.column(at, scratch, |_, _, _, _| {});
         if remaining == 1 && layer.label().is_some() && !context.continuation {
@@ -613,6 +721,7 @@ impl LayoutSession {
             width: 550.0,
             height: 778.0,
             glyphs: Vec::new(),
+            plates: Vec::new(),
         };
         let step = 451.0 / f32::from(self.options.columns);
         let edge = match (self.options.half_rail, index % 2) {
@@ -621,13 +730,39 @@ impl LayoutSession {
             (true, _) => 527.25,
         };
         let mut scratch = Column::default();
-        for column in 0..self.options.columns {
-            if source.block == self.document.blocks.len() {
+        let mut column = 0;
+        while column < self.options.columns {
+            // A blank verso and a standalone plate can precede the same text.
+            // Once the plate has consumed the recto, neither may fire again.
+            let after_plate = column == 0 && index > 0 && self.standalone_plate(index - 1);
+            if source.block == self.document.blocks.len()
+                || (column == 0 && !after_plate && self.leaf_gap(index, source))
+            {
                 break;
             }
             if column > 0 && self.break_before(source, self.options.columns - column, &mut scratch)
             {
                 break;
+            }
+            if let Some(plate) = self.plate_before(source).filter(|_| !after_plate) {
+                let standalone = plate.columns == 0 || plate.columns >= self.options.columns;
+                let span = if standalone {
+                    self.options.columns
+                } else {
+                    plate.columns
+                };
+                if column > 0 && column + span >= self.options.columns {
+                    break;
+                }
+                if render {
+                    page.plates
+                        .push(self.position_plate(plate, column, span, edge, step));
+                }
+                if standalone {
+                    self.illustrations.standalone_pages.insert(index);
+                    break;
+                }
+                column += span;
             }
             source = self.column(source, &mut scratch, |block, kind, layer, cells| {
                 if check_samples {
@@ -644,6 +779,7 @@ impl LayoutSession {
                     ));
                 }
             });
+            column += 1;
         }
         if check_samples {
             samples.checked_pages += 1;

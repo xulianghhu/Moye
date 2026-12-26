@@ -14,6 +14,7 @@ import 'package:moye/src/fonts.dart';
 import 'package:moye/src/page_image.dart';
 import 'package:moye/src/preferences.dart';
 import 'package:moye/src/reader.dart';
+import 'package:moye/src/scan_draft.dart';
 
 import 'native.dart';
 
@@ -572,6 +573,363 @@ void main() {
     expect(unread.warnings.join(), isNot(contains('已跳过')));
     expect(await old.readAsBytes(), bytes);
     expect(await File(files.last).readAsString(), endsWith('云桥'));
+  });
+
+  test('详细排版隔离当前原稿及评点，关闭副本不关闭原句柄和撤销历史', () async {
+    await reader.openDraft(const Manuscript(title: '甲', text: '山川。\n河流。'));
+    await reader.view(BookPart.body);
+    const range = (start: (block: 0, byte: 0), end: (block: 0, byte: 3));
+    await reader.annotate(
+      reader.page!,
+      const BookAnnotation(
+        range,
+        AnnotationKind.circle,
+        AnnotationInk.black,
+        '',
+      ),
+    );
+    final page = reader.page;
+    final trial = await reader.previewLayout();
+    expect(trial.book!.session, isNot(reader.book!.session));
+    expect(trial.page!.annotations.marks, hasLength(1));
+    await trial.configure(trial.options.copyWith(gridRows: 16));
+    expect(trial.options.gridRows, 16);
+    expect(reader.options.gridRows, 0);
+    expect(reader.page, same(page));
+    expect(trial.canUndo, isFalse);
+    await trial.shutdown();
+    trial.dispose();
+    await reader.undo();
+    expect(reader.page!.annotations.marks, isEmpty);
+  });
+
+  test('保存书稿后关闭引擎再开：手编全文、字节标线、校记和本稿版式以保存时为准', () async {
+    final root = await Directory.systemTemp.createTemp('moye-manuscript-');
+    addTearDown(() => root.delete(recursive: true));
+    const draft = Manuscript(
+      title: '云记',
+      author: '孙云',
+      text: '\r\n#\t 诗稿\r\n\r\n㓆元積。\n',
+    );
+    await reader.openDraft(draft, collationNotes: '積，乙本作稹。');
+    await reader.configure(
+      const LayoutOptions(columns: 7, topMargin: 91, titleWave: true),
+    );
+    await reader.setStyle(
+      defaultStyle
+          .withColor(CoverScheme.pine, custom: 0x232423)
+          .withPaper(BodyPaper.songhua)
+          .withFace(BodyFace.ming),
+    );
+    await reader.setSupplement(true);
+    await reader.setSlip(title: '手填书名', author: '');
+    await reader.view(BookPart.body);
+    const name = (start: (block: 1, byte: 3), end: (block: 1, byte: 9));
+    await reader.setName(name, true);
+    await reader.replace(reader.page!, name, '元微之');
+    expect(reader.failed, isFalse, reason: reader.message);
+    expect(reader.unsavedCount, 1);
+    final layout = reader.options.toJson();
+    final publication = reader.publication.toJson();
+    final text = reader.draft!.text;
+    expect(text, '\r\n#\t 诗稿\r\n\r\n㓆元微之。\n');
+    final saving = reader.saveManuscript(Rect.zero, directory: root);
+    expect(reader.deferClose(), isTrue);
+    await saving;
+    expect(reader.failed, isFalse, reason: reader.message);
+    expect(reader.unsavedCount, 0);
+    expect(reader.canUndo, isTrue);
+    final first = (await root.list().single) as File;
+    final bytes = await first.readAsBytes();
+    await reader.undo();
+    expect(reader.unsavedCount, 1);
+    await reader.saveManuscript(Rect.zero, directory: root);
+    expect(await root.list().length, 2);
+    expect(await first.readAsBytes(), bytes);
+    await reader.shutdown();
+
+    final restored = Reader(await startNativeEngine());
+    addTearDown(restored.dispose);
+    await restored.openFile(first.path);
+    expect(restored.failed, isFalse, reason: restored.message);
+    expect(restored.unsavedCount, 0);
+    expect(restored.canUndo || restored.canRestore, isFalse);
+    expect(restored.options.toJson(), layout);
+    expect(restored.publication.toJson(), publication);
+    expect(restored.visiblePage!.cover!.slip, (title: '手填书名', author: ''));
+    expect(restored.draft!.title, draft.title);
+    expect(restored.draft!.author, draft.author);
+    expect(restored.draft!.text, text);
+    expect(restored.collationNotes, '積，乙本作稹。');
+    expect(
+      restored.page!.glyphs.where((g) => g.nameLine).map((g) => g.text).join(),
+      '元微之',
+    );
+    await restored.view(BookPart.body);
+    await restored.replace(restored.page!, name, '乙');
+    expect(restored.draft!.text, contains('㓆乙之'));
+    await restored.restore();
+    expect(restored.draft!.text, text);
+    expect(restored.unsavedCount, 0);
+    await restored.shutdown();
+  });
+
+  test('纹理书衣与素纸独立重开，保版换签和切回纯色不残留旧书衣', () async {
+    final root = await Directory.systemTemp.createTemp('moye-cloth-');
+    addTearDown(() => root.delete(recursive: true));
+    final fonts = await BookFonts.load();
+    await reader.openDraft(
+      const Manuscript(title: '清溪集（重刊）', author: '林泉', text: '# 山居\n松影入窗。'),
+    );
+    final style = defaultStyle
+        .withColor(CoverScheme.jiangyun)
+        .withPaper(BodyPaper.zhusu);
+    final prefs = File.fromUri(root.uri.resolve('prefs.json'));
+    await Preferences(style: style).write(prefs);
+    expect((await Preferences.read(prefs)).style, style);
+    await prefs.delete();
+    await reader.setStyle(style);
+    expect(reader.visiblePage!.cover!.slip.title, '清溪集');
+    await reader.setSlip(title: '重校清溪別集', author: '林泉校');
+    await reader.saveManuscript(Rect.zero, directory: root);
+    final file = await root.list().single;
+    final restored = Reader(await startNativeEngine());
+    addTearDown(restored.shutdown);
+    await restored.openFile(file.path);
+    expect(restored.failed, isFalse, reason: restored.message);
+    expect(restored.publication.style, style);
+    final cover = restored.visiblePage!.cover!;
+    expect(cover.texture, CoverScheme.jiangyun);
+    expect(cover.slip, (title: '重校清溪別集', author: '林泉校'));
+    expect(restored.page!.paper, BodyPaper.zhusu);
+    await restored.chooseOutput(root);
+    await restored.exportImage(
+      fonts,
+      PageImage(restored.visiblePage!),
+      Rect.zero,
+    );
+    final png =
+        (await root.list().firstWhere((f) => f.path.endsWith('.png'))) as File;
+    final pixels = await imagePixels(png, 1);
+    expect(
+      {for (var x = 500; x < 900; x++) pixels.getUint32((900 * 1100 + x) * 4)}
+          .length,
+      greaterThan(10),
+    );
+    await restored.export(fonts, BookFormat.pdf, Rect.zero);
+    expect(restored.failed, isFalse, reason: restored.message);
+    final pdf = restored.selected!.lastSaved!.result.path;
+    await restored.setStyle(
+      style.withColor(CoverScheme.jiangyun, custom: 0x123456),
+    );
+    expect(restored.visiblePage!.cover!.texture, isNull);
+    expect(restored.visiblePage!.cover!.rgb, 0x123456);
+    await restored.setStyle(style.withColor(CoverScheme.gold));
+    expect(restored.visiblePage!.cover!.texture, isNull);
+    await restored.openFile(pdf);
+    expect(restored.edition, isNotNull, reason: restored.message);
+    await restored.setStyle(style.withColor(CoverScheme.yuebai));
+    expect(restored.visiblePage!.cover!.texture, CoverScheme.yuebai);
+    expect(restored.visiblePage!.cover!.textureImage.width, 825);
+    await restored.export(fonts, BookFormat.pdf, Rect.zero);
+    expect(restored.failed, isFalse, reason: restored.message);
+    final rebound = File(restored.selected!.lastSaved!.result.path);
+    final data = latin1.decode(await rebound.readAsBytes());
+    for (final (resource, included) in [
+      ('covers/jiangyun', false),
+      ('covers/yuebai', true),
+      ('papers/zhusu', true),
+    ]) {
+      final source = await File('../resources/$resource.jpg').readAsBytes();
+      expect(data.contains(latin1.decode(source)), included, reason: resource);
+    }
+  });
+
+  test('导入稿独立保存，写入失败、坏书稿和保版原页不影响待存修改', () async {
+    final root = await Directory.systemTemp.createTemp('moye-source-');
+    addTearDown(() => root.delete(recursive: true));
+    final input = await File.fromUri(root.uri.resolve('诗.txt'))
+        .writeAsString('旧字。\n# 卷二\n后文。');
+    await reader.openFile(input.path);
+    expect(reader.unsavedCount, 0);
+    await reader.view(BookPart.body);
+    const span = (start: (block: 0, byte: 0), end: (block: 0, byte: 3));
+    await reader.replace(reader.page!, span, '校');
+    final current = reader.selected!;
+    await reader.saveManuscript(
+      Rect.zero,
+      directory: Directory.fromUri(root.uri.resolve('missing/')),
+    );
+    expect(reader.failed, isTrue);
+    expect(current.unsaved, isTrue);
+    expect(reader.canUndo, isTrue);
+    expect(await input.readAsString(), '旧字。\n# 卷二\n后文。');
+    final broken = await File.fromUri(root.uri.resolve('坏.moye'))
+        .writeAsString('不是书稿');
+    await reader.openFile(broken.path);
+    expect(reader.failed, isTrue);
+    expect(reader.unsavedCount, 1);
+    final edition = await writeTestEdition(
+      File.fromUri(root.uri.resolve('成书.pdf')),
+    );
+    await reader.openFile(edition.path);
+    await reader.saveManuscript(Rect.zero, directory: root);
+    expect(reader.message, contains('仅能调整封面'));
+    await reader.select(current);
+    await reader.chooseOutput(root);
+    await reader.export(await BookFonts.load(), BookFormat.pdf, Rect.zero);
+    final product = current.outputPath;
+    expect(product, isNotNull);
+    expect(current.unsaved, isTrue);
+    await reader.saveManuscript(Rect.zero, directory: root);
+    expect(reader.failed, isFalse, reason: reader.message);
+    expect(current.unsaved, isFalse);
+    expect(current.outputPath, product);
+    final path =
+        (await root.list().where((f) => f.path.endsWith('书稿.moye')).single)
+            .path;
+    await input.delete();
+    await reader.openFile(path);
+    expect(reader.failed, isFalse, reason: reader.message);
+    expect(reader.draft, isNull);
+    expect(reader.page!.sourceText, startsWith('校字'));
+    await reader.setSlip(title: '新题', author: null);
+    expect(reader.unsavedCount, 1);
+    await reader.setSlip(title: null, author: null);
+    expect(reader.unsavedCount, 0);
+  });
+
+  test('书稿仅嵌入在用图，注疏隐藏时不输出图和批语，重开不携带书影授权', () async {
+    final root = await Directory.systemTemp.createTemp('moye-illustrated-');
+    addTearDown(() => root.delete(recursive: true));
+    final digest = base64Encode(List.filled(32, 8));
+    final bookmark = Uint8List.fromList(utf8.encode('local-only-grant'));
+    final draft = ScanManuscript(
+      '圖說',
+      [ScanPage(7)..text = '經文\n注文\n疏文\n後段'],
+      digest: digest,
+      bookmark: bookmark,
+    );
+    await reader.openDraft(draft, preserveCharacters: true);
+    await reader.view(BookPart.body);
+    SourceSpan first(int b) =>
+        (start: (block: b, byte: 0), end: (block: b, byte: 3));
+    await reader.setFolio(reader.page!, first(1), {
+      'volume': '三',
+      'leaf': '十二',
+      'verso': true,
+    });
+    final image = Uint8List.sublistView(
+      await rootBundle.load('assets/papers/xuan.png'),
+    );
+    for (final b in [1, 2]) {
+      await reader.setFlow(reader.page!, first(b), (
+        start: StartRule.auto,
+        layer: b == 1 ? ReadingLayer.gloss : ReadingLayer.commentary,
+        keepNext: false,
+      ));
+      await reader.setPlate(
+        reader.page!,
+        first(b),
+        columns: 2,
+        caption: '圖$b',
+        image: image,
+      );
+    }
+    await reader.annotate(
+      reader.page!,
+      BookAnnotation(first(1), AnnotationKind.brow, AnnotationInk.black, '注解'),
+    );
+    expect(reader.failed, isFalse, reason: reader.message);
+    expect(reader.page!.plates, hasLength(2));
+    final asset = reader.page!.plates.first.spec.asset;
+    await reader.setCanonOnly(true);
+    await reader.saveManuscript(Rect.zero, directory: root);
+    expect(reader.failed, isFalse, reason: reader.message);
+    final file = (await root.list().single) as File;
+    final data = await file.readAsString();
+    final saved = jsonDecode(data.substring(data.indexOf('\n') + 1)) as Json;
+    expect((saved['plate_assets'] as Json).keys.single, asset);
+    expect(data, isNot(contains(base64Encode(bookmark))));
+    expect(data, isNot(contains('bookmark')));
+    await reader.resetToExample();
+    await reader.openFile(file.path);
+    expect(reader.failed, isFalse, reason: reader.message);
+    expect(reader.scanBookmark(digest), isNull);
+    expect(reader.hasPlatesOrOrigins, isTrue);
+    expect(reader.page!.origins[0]!.scan, 7);
+    expect(reader.page!.origins[0]!.label, '原卷三·第十二叶背');
+    expect(reader.page!.plates, isEmpty);
+    expect(reader.page!.annotations.glyphs, isEmpty);
+    await reader.chooseOutput(root);
+    await reader.export(await BookFonts.load(), BookFormat.html, Rect.zero);
+    final html = await File(reader.selected!.outputPath!).readAsString();
+    expect(html, isNot(contains(asset)));
+    expect(html, isNot(contains(digest)));
+    expect(html, isNot(contains('id="annotations"')));
+    await reader.setCanonOnly(false);
+    expect(reader.page!.plates.map((p) => p.spec.caption), ['圖1', '圖2']);
+    expect(reader.page!.annotations.glyphs.map((g) => g.text).join(), '注解');
+    await reader.replace(reader.page!, first(1), '釋義');
+    expect(reader.page!.plates.first.spec.anchor.end.byte, 6);
+    await reader.undo();
+    expect(reader.page!.plates.first.spec.anchor.end.byte, 3);
+    final column = reader.page!.glyphs
+        .firstWhere((g) => g.source.block == 1)
+        .column;
+    await reader.remove(column);
+    expect(reader.failed, isFalse, reason: reader.message);
+    expect(reader.page!.plates.single.spec.caption, '圖2');
+    expect(reader.page!.annotations.glyphs, isEmpty);
+    await reader.undo();
+    expect(reader.draft!.text, draft.text);
+    expect(reader.page!.plates, hasLength(2));
+    expect(reader.page!.annotations.glyphs.map((g) => g.text).join(), '注解');
+    final original = reader.selected!;
+    await reader.openDraft(
+      const Manuscript(title: '文字副本', text: '新文'),
+      replace: true,
+    );
+    expect(reader.queue, [original, reader.selected]);
+    expect(reader.hasPlatesOrOrigins, isFalse);
+    await reader.select(original);
+    expect(reader.page!.plates, hasLength(2));
+    expect(reader.page!.origins[0]!.label, '原卷三·第十二叶背');
+  });
+
+  test('OCR 入队书稿重开保留疑栏，后续改字不复用失效定位', () async {
+    final root = await Directory.systemTemp.createTemp('moye-ocr-book-');
+    addTearDown(() => root.delete(recursive: true));
+    final page = ScanPage(3)
+      ..recognize([
+        {
+          'text': '𠀀甲乙',
+          'cells': 3,
+          'box': [.6, .1, .2, .8],
+          'confidence': .4,
+        },
+      ]);
+    final draft = ScanManuscript('试', [page]);
+    await reader.openDraft(
+      draft,
+      preserveCharacters: true,
+      suspectColumns: draft.suspectColumns,
+    );
+    await reader.saveManuscript(Rect.zero, directory: root);
+    expect(reader.failed, isFalse, reason: reader.message);
+    await reader.resetToExample();
+    await reader.openFile((await root.list().single).path);
+    expect(reader.suspectColumns, [
+      (start: (block: 0, byte: 0), end: (block: 0, byte: 10)),
+    ]);
+    expect(reader.options.traditional, isFalse);
+    await reader.view(BookPart.body);
+    await reader.replace(reader.page!, (
+      start: (block: 0, byte: 0),
+      end: (block: 0, byte: 4),
+    ), '正');
+    expect(reader.draft!.text, '正甲乙');
+    expect(reader.suspectColumns, isNull);
   });
 
   test('重启只读取布局、底色和格式，损坏的偏好明确提示，不恢复题签、原稿或路径', () async {

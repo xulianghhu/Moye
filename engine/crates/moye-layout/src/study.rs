@@ -8,7 +8,9 @@ use crate::{
     typography::{couplets, genre, ideograph, meter, BODY, PITCH},
     LayoutSession,
 };
-use moye_model::{Block, BlockKind, Document, Glyph, Lane, OutlineEntry, Page, Punctuation, Stamp};
+use moye_model::{
+    Block, BlockKind, Document, Glyph, Lane, OutlineEntry, Page, Punctuation, ReadingLayer, Stamp,
+};
 use std::{borrow::Cow, cell::OnceCell, num::NonZeroUsize};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -80,6 +82,8 @@ impl Layer {
 #[derive(Default)]
 pub(super) struct Context {
     pub plan: OnceCell<Plan>,
+    pub reading: ReadingLayer,
+    pub keep_next: bool,
     pub genre: Option<BlockKind>,
     pub level: u8,
     pub layer: Layer,
@@ -459,7 +463,11 @@ impl LayoutSession {
     /// Use the opening article for the title, but the first non-plain column
     /// anywhere on this body page for the red label, including continuations.
     pub fn rail(&self, page: &Page) -> (Cow<'_, str>, Option<&'static str>) {
-        let Some(first) = page.glyphs.first() else {
+        let Some(first_block) = page.glyphs.first().map(|g| g.source.block).or_else(|| {
+            self.page_start(page.index)
+                .filter(|_| !page.plates.is_empty())
+                .map(|s| s.block)
+        }) else {
             return (Cow::Borrowed("正文"), None);
         };
         let layer = page
@@ -467,13 +475,16 @@ impl LayoutSession {
             .chunk_by(|a, b| a.column == b.column)
             .find_map(|column| {
                 let g = &column[0];
-                self.blocks
-                    .get(g.source.block)?
-                    .layer_at(g.source.start)
-                    .rail_label(g.kind)
+                let context = self.blocks.get(g.source.block)?;
+                match context.reading {
+                    ReadingLayer::Auto => context.layer_at(g.source.start).rail_label(g.kind),
+                    ReadingLayer::Canon => Some("經"),
+                    ReadingLayer::Gloss => Some("注"),
+                    ReadingLayer::Commentary => Some("疏"),
+                }
             });
         let headings = self.rail_sections.get_or_init(|| self.rail_headings());
-        let n = headings.partition_point(|&i| i <= first.source.block);
+        let n = headings.partition_point(|&i| i <= first_block);
         let Some(&heading) = headings[..n].last() else {
             return (Cow::Borrowed("正文"), layer);
         };
