@@ -1,8 +1,8 @@
-# 墨叶 1.6.2 开发版回归与长书验收
+# 墨叶 1.6.2 回归与长书验收
 
 以下命令从仓库根目录执行。**基础回归、精细排版、旧版差分、文件联调、单次编辑、批量编辑与章篇接排、完整成书分别验收**，不能用其中一份代替其他项。脚本不下载字库、不修改样本；库未找到、ABI 不符、操作不支持或断言失败均非零退出。
 
-1.6.2（构建 21，未发布）的工作区各 `moye-*` 包应同为 `1.6.2`，Flutter 为 `1.6.2+21`，动态库仍返回 ABI 1。用 `cargo tree --manifest-path engine/Cargo.toml --workspace --locked --depth 0` 核对包版本；构建后在「更多操作 → 字体及开源许可」核对 `1.6.2（构建 21）`，同时检查平台版本和试用包文件名。下文带提交号的实测记录只对应当时的修订，不作为当前版本的性能或实机验收结论。
+1.6.2（构建 21）的工作区各 `moye-*` 包应同为 `1.6.2`，Flutter 为 `1.6.2+21`，动态库仍返回 ABI 1。用 `cargo tree --manifest-path engine/Cargo.toml --workspace --locked --depth 0` 核对包版本；构建后在「更多操作 → 字体及开源许可」核对 `1.6.2（构建 21）`，同时检查平台版本和试用包文件名。下文带提交号的实测记录只对应当时的修订，不作为当前版本的性能或实机验收结论。
 
 ## PR 自动回归
 
@@ -24,7 +24,9 @@ Flutter 只生成配置，Xcode 构建调试宿主并通过原生工程嵌入桥
 
 1.6.2 的[原图复读](user-guide.md#原图复读)回归分两层：Swift 检查居中 PDF 与非整数边界的字格映射；[Flutter 工作台](../app/test/workspace_test.dart)用模拟通道核对选栏、确认前不改稿、替换与撤回、手改保护和过期坐标拒绝。真实书影与系统 Vision 需单独核对，NDL 离线评测不属于应用依赖或 PR 检查。
 
-**本地验证边界**：在 macOS arm64 上分别对 `13f5812` 和 `88f8fd6` 运行了上述 Rust、Python（本机 3.9.6）和 Flutter 检查，均通过。只有 Command Line Tools，故用临时 Swift Testing 命令行宿主运行两版原有用例，手动将各自的 release 桥放入宿主的 `Frameworks`。这不验证 Xcode 的插件配置、Runner 启动或自动嵌库。工作流已用 `actionlint` 本地检查，GitHub 事件、托管环境及完整 Xcode 测试仍须在提交到 GitHub 后以实际 PR 运行确认。
+**本地验证边界**：在 macOS arm64 上分别对 `13f5812` 和 `88f8fd6` 运行了上述 Rust、Python（本机 3.9.6）和 Flutter 检查，均通过。只有 Command Line Tools，故用临时 Swift Testing 命令行宿主运行两版原有用例，手动将各自的 release 桥放入宿主的 `Frameworks`。这不验证 Xcode 的插件配置、Runner 启动或自动嵌库。工作流另经 `actionlint` 本地检查。
+
+**1.6.2 发布验收**：[构建提交](https://github.com/xulianghhu/Moye/commit/d77caff0cbfbee3bcc6693d5711b573bacbd72fd)的 [Test Moye 第二次运行](https://github.com/xulianghhu/Moye/actions/runs/51923281357/attempts/2)通过，含 Xcode RunnerTests。[五端归档](https://github.com/xulianghhu/Moye/actions/runs/51923281289)已核对入口、版本、架构、资源和 SHA-256。Mac 通用包在 Apple 芯片上解压冷启动，另以包内桥和字库验证样稿导入、校改、保版、PDF、EPUB、HTML 和线装打印稿，并用离线 Chrome 核对两种装帧。未逐项验证成品界面、Intel Mac、其他系统实机或实物装订。
 
 ## 1. 构建与基础回归
 

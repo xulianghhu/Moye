@@ -1,4 +1,4 @@
-# 墨叶 1.6.2 开发版架构
+# 墨叶 1.6.2 架构
 
 新版只在 [Rust 工作区](../engine/Cargo.toml) 实现排版，可独立构建和测试。Windows、macOS、Linux、Android、iOS 共用 [Flutter 交互层](../app/README.md) 和同一引擎，各端原生装载、文件访问与发布仍须分别验证。
 
@@ -119,7 +119,7 @@ EPUB 独立链接目录逐行核对书内路径、标题和 NCX 或 EPUB 3 导�
 
 ## 边界与状态
 
-产品及 Rust 工作区各包版本为 `1.6.2`（未发布），[Flutter 构建号](../app/pubspec.yaml)为 `21`，`develop/v2` 是集成分支名，桥协议仍为 [ABI 1](api.md)。右起分页、禁则、双行夹注、章节与诗词规则见[排版规范](typography.md)，动态库与旧版差分、文件及长书验证见[验收说明](testing.md)。[注号索引](../engine/crates/moye-layout/src/notes.rs) 只保存成对的原文位置，翻页时从正文页提取热区，不提前排到远端尾注。智能开关与正文改动会重建索引。PDF、EPUB 和 HTML 从拼版后的同一页取注号热区，写入双向链接。成书可选汉字字面，字库选择不参与布局。新增的桥能力与 Flutter 工作台实际启用的功能须分别验收。
+产品及 Rust 工作区各包版本为 `1.6.2`，[Flutter 构建号](../app/pubspec.yaml)为 `21`，`develop/v2` 是集成分支名，桥协议仍为 [ABI 1](api.md)。右起分页、禁则、双行夹注、章节与诗词规则见[排版规范](typography.md)，动态库与旧版差分、文件及长书验证见[验收说明](testing.md)。[注号索引](../engine/crates/moye-layout/src/notes.rs) 只保存成对的原文位置，翻页时从正文页提取热区，不提前排到远端尾注。智能开关与正文改动会重建索引。PDF、EPUB 和 HTML 从拼版后的同一页取注号热区，写入双向链接。成书可选汉字字面，字库选择不参与布局。新增的桥能力与 Flutter 工作台实际启用的功能须分别验收。
 
 建立基线时本机缺少 Flutter、Dart 和 `flutter_rust_bridge_codegen`，无法同步生成和验证两端绑定。首版使用稳定 C ABI + Dart FFI，导出三个符号，以 UTF-8 JSON 一次传入本地路径或手编文档，按需取整页；无需在核心引入 Flutter SDK。代价是编解码及内存复制，须以实测决定是否升级批量编码。以后引入生成桥也不改变排版算法或文档模型。
 
