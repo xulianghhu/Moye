@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:moye/src/book.dart';
 import 'package:moye/src/fonts.dart';
+import 'package:moye/src/glyph_audit.dart';
 import 'package:moye/src/sheet.dart';
 
 import 'native.dart';
@@ -62,6 +63,71 @@ Future<Uint8List> pixels(SheetPainter painter) async {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('原稿方框、兼容字、扩展与复合字分列；补字后预览和三种导出仍保留原码点', () async {
+    final fonts = await BookFonts.load();
+    final engine = await startNativeEngine();
+    addTearDown(engine.shutdown);
+    const options = LayoutOptions(traditional: false);
+    const text = '□﨑﨑𠀀峯神\u{e0100}e\u0301🌿';
+    final book = await engine.open(
+      const Manuscript(title: '異文', text: text),
+      options,
+    );
+    final page = (await engine.proofPage(
+      book.session,
+      0,
+      const BookOptions(),
+    )).page!;
+    final audit = GlyphAudit(fonts, [
+      (start: (block: 0, byte: 3), end: (block: 0, byte: 9)),
+    ])..add(page);
+    expect(audit.counts[FindingKind.blank], 1);
+    expect(audit.counts[FindingKind.ocr], 1);
+    expect(audit.counts[FindingKind.variant], 4);
+    expect(audit.counts[FindingKind.missing], 3);
+    expect(audit.counts[FindingKind.fallback], 1);
+    final gap = audit.findings.singleWhere(
+      (e) => e.kind == FindingKind.missing && e.text == '﨑',
+    );
+    expect(gap.hits.map((h) => h.source.byte), [3, 6]);
+    expect(gap.extra, BodyFace.ming.label);
+    expect(page.displayText('神\u{e0100}'), '神');
+    expect(page.displayText('e\u0301'), 'é');
+    expect(fonts.familyFor(page, page.glyphs[1]), isNull);
+    const choices = BookOptions(supplement: true);
+    final filled = (await engine.page(book.session, 0, book: choices)).page!;
+    expect(filled.sourceText, text);
+    expect(fonts.familyFor(filled, filled.glyphs[1]), BodyFace.ming.family);
+    expect(fonts.familyFor(filled, filled.glyphs.last), isNull);
+    final preview = fonts.preparePreview(filled);
+    await preview.loading;
+    await fonts.preparePreview(page).loading;
+    final before = await pixels(SheetPainter(page, options, fonts));
+    final after = await pixels(SheetPainter(filled, options, fonts));
+    expect(listEquals(before, after), isFalse);
+    final root = await Directory.systemTemp.createTemp('moye-proof-');
+    addTearDown(() => root.delete(recursive: true));
+    for (final format in BookFormat.values) {
+      final output = await engine.export(
+        book.session,
+        format,
+        root.uri.resolve('校本.${format.name}').toFilePath(),
+        Directory('assets/book').absolute.path,
+        book: choices,
+      );
+      expect(
+        output.warnings,
+        containsAll(preview.warnings.map((w) => w.replaceFirst('本页字库', '字库'))),
+      );
+      expect(output.warnings.join(), contains('按原码点补排 1 种汉字：﨑'));
+      expect(output.warnings.join(), contains('U+1F33F'));
+      if (format == BookFormat.epub) {
+        final imported = await engine.openFile(output.path, options);
+        expect((await engine.page(imported.session, 0)).page!.sourceText, text);
+      }
+    }
+  });
 
   test('配对圆括号在原文和释文中直立，方括号和普通竖排不变', () async {
     final fonts = await BookFonts.load();

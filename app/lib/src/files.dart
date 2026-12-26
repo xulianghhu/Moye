@@ -204,8 +204,9 @@ Future<Directory?> pickOutputDirectory({bool remember = false}) async {
 Future<String> newOutputPath(
   Directory directory,
   String title,
-  BookFormat format,
-) => _newPath(directory, title, '竖排', format.name);
+  BookFormat format, {
+  String label = '竖排',
+}) => _newPath(directory, title, label, format.name);
 
 Future<String> _newPath(
   Directory directory,

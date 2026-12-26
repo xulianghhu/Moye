@@ -1,14 +1,18 @@
-use super::{LayoutError, LayoutSession};
-use moye_model::{Block, Page, SourcePosition, SourceRange};
+use super::{names::Names, proof::Correction, LayoutError, LayoutSession};
+use moye_model::{Block, NoteAnchor, Page, SourcePosition, SourceRange};
 use std::ops::{Range, RangeInclusive};
 
 #[derive(Default)]
 pub(super) struct Edits {
     undo: Option<Deletion>,
     earlier: Vec<Deletion>,
+    pub corrections: Vec<Correction>,
 }
 
 struct Deletion {
+    preceding: Vec<Correction>,
+    names: Names,
+    anchors: Vec<NoteAnchor>,
     blocks: Vec<(usize, Block)>,
     units: Vec<(usize, usize)>,
     // Pre-edit block number, byte offset in the surviving text.
@@ -109,16 +113,108 @@ impl LayoutSession {
         }
         let visible = self.document.blocks.len();
         let (blocks, units) = self.source_blocks_mut();
-        let deletion = Deletion::apply(blocks, units, visible, &cuts)?;
+        let mut deletion = Deletion::apply(blocks, units, visible, &cuts)?;
+        deletion.preceding = std::mem::take(&mut self.edits.corrections);
+        deletion.names = self.names.cut(&deletion.blocks, &cuts);
+        if !self.note_anchors.is_empty() {
+            let mut shift = after_cut(&deletion.blocks, &cuts);
+            self.note_anchors.retain_mut(|anchor| {
+                if let Some(position) = shift(anchor.source) {
+                    move_anchor(anchor, position);
+                    true
+                } else {
+                    deletion.anchors.push(*anchor);
+                    false
+                }
+            });
+        }
         if let Some(previous) = self.edits.undo.replace(deletion) {
             self.edits.earlier.push(previous);
         }
         self.refresh_document();
         Ok(())
     }
+}
 
+fn move_anchor(anchor: &mut NoteAnchor, position: SourcePosition) {
+    let s = &mut anchor.source;
+    s.block = position.block;
+    s.end = position.byte + (s.end - s.start);
+    s.start = position.byte;
+}
+
+// Consume source-ordered annotations with the same sorted cuts as the text.
+// A cut anywhere inside a marker invalidates the entire linked spelling.
+pub(super) fn after_cut<'a>(
+    blocks: &'a [(usize, Block)],
+    cuts: &'a [SourceRange],
+) -> impl FnMut(SourceRange) -> Option<SourcePosition> + 'a {
+    let mut cuts = cuts.iter().peekable();
+    let mut shift = 0;
+    let mut previous = None;
+    move |SourceRange { block, start, end }| {
+        if previous != Some(block) {
+            shift = 0;
+            previous = Some(block);
+        }
+        while let Some(cut) = cuts.next_if(|c| (c.block, c.end) <= (block, start)) {
+            if cut.block == block {
+                shift += cut.end - cut.start;
+            }
+        }
+        let whole = blocks.partition_point(|(i, _)| *i < block);
+        if blocks.get(whole).is_some_and(|(i, _)| *i == block)
+            || cuts
+                .peek()
+                .is_some_and(|c| c.block == block && c.start < end)
+        {
+            None
+        } else {
+            Some(SourcePosition {
+                block: block - whole,
+                byte: start - shift,
+            })
+        }
+    }
+}
+
+pub(super) fn after_restore<'a>(
+    blocks: &'a [(usize, Block)],
+    fragments: &'a [(SourcePosition, String)],
+) -> impl FnMut(SourcePosition) -> SourcePosition + 'a {
+    let mut fragments = fragments.iter().peekable();
+    let mut whole = 0;
+    let mut shift = 0;
+    let mut previous = None;
+    move |pos| {
+        while blocks
+            .get(whole)
+            .is_some_and(|(i, _)| *i <= pos.block + whole)
+        {
+            whole += 1;
+        }
+        let block = pos.block + whole;
+        if previous != Some(block) {
+            shift = 0;
+            previous = Some(block);
+        }
+        while let Some((at, s)) =
+            fragments.next_if(|(at, _)| (at.block, at.byte) <= (block, pos.byte))
+        {
+            if at.block == block {
+                shift += s.len();
+            }
+        }
+        SourcePosition {
+            block,
+            byte: pos.byte + shift,
+        }
+    }
+}
+
+impl LayoutSession {
     pub fn can_undo(&self) -> bool {
-        self.edits.undo.is_some()
+        !self.edits.corrections.is_empty() || self.edits.undo.is_some()
     }
 
     pub fn can_restore(&self) -> bool {
@@ -126,10 +222,15 @@ impl LayoutSession {
     }
 
     pub fn undo(&mut self) -> Result<(), LayoutError> {
-        let deletion = self.edits.undo.take().ok_or(LayoutError::NothingToUndo)?;
-        let (blocks, units) = self.source_blocks_mut();
-        deletion.revert(blocks, units);
-        self.refresh_document();
+        if let Some(change) = self.edits.corrections.pop() {
+            if change.revert(self) {
+                self.refresh_document();
+            }
+        } else {
+            let deletion = self.edits.undo.take().ok_or(LayoutError::NothingToUndo)?;
+            deletion.revert(self);
+            self.refresh_document();
+        }
         Ok(())
     }
 
@@ -138,14 +239,14 @@ impl LayoutSession {
         if !self.can_restore() {
             return Err(LayoutError::NothingToRestore);
         }
-        let edits = std::mem::take(&mut self.edits);
-        let (blocks, units) = self.source_blocks_mut();
-        for deletion in edits
-            .undo
-            .into_iter()
-            .chain(edits.earlier.into_iter().rev())
-        {
-            deletion.revert(blocks, units);
+        loop {
+            while let Some(change) = self.edits.corrections.pop() {
+                change.revert(self);
+            }
+            let Some(deletion) = self.edits.undo.take().or_else(|| self.edits.earlier.pop()) else {
+                break;
+            };
+            deletion.revert(self);
         }
         self.refresh_document();
         Ok(())
@@ -258,13 +359,37 @@ impl Deletion {
         }
 
         Ok(Self {
+            preceding: Vec::new(),
+            names: Names::default(),
+            anchors: Vec::new(),
             blocks: extract(blocks, &whole),
             units: extract(units, &whole),
             fragments,
         })
     }
 
-    fn revert(self, blocks: &mut Vec<Block>, units: &mut Vec<usize>) {
+    fn revert(self, layout: &mut LayoutSession) {
+        layout.edits.corrections = self.preceding;
+        layout
+            .names
+            .restore(self.names, &self.blocks, &self.fragments);
+        if !layout.note_anchors.is_empty() {
+            let mut shift = after_restore(&self.blocks, &self.fragments);
+            for anchor in &mut layout.note_anchors {
+                let position = shift(SourcePosition {
+                    block: anchor.source.block,
+                    byte: anchor.source.start,
+                });
+                move_anchor(anchor, position);
+            }
+        }
+        if !self.anchors.is_empty() {
+            layout.note_anchors.extend(self.anchors);
+            layout
+                .note_anchors
+                .sort_unstable_by_key(|a| (a.source.block, a.source.start));
+        }
+        let (blocks, units) = layout.source_blocks_mut();
         reinsert(blocks, self.blocks);
         reinsert(units, self.units);
         for group in self.fragments.chunk_by(|a, b| a.0.block == b.0.block) {

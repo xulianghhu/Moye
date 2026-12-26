@@ -5,6 +5,10 @@ import 'package:flutter/services.dart';
 
 import 'book.dart';
 
+String codePoints(String text) => text.runes
+    .map((cp) => 'U+${cp.toRadixString(16).toUpperCase().padLeft(4, '0')}')
+    .join(' ');
+
 class BookFonts {
   BookFonts._(this._coverage);
 
@@ -121,7 +125,7 @@ class BookFonts {
 
   // Keep the same Han-only ranges as moye-export; Latin and punctuation
   // retain the metrics of the default engraved faces.
-  static bool _han(int cp) =>
+  static bool han(int cp) =>
       cp >= 0x3400 && cp <= 0x4dbf ||
       cp >= 0x4e00 && cp <= 0x9fff ||
       cp >= 0xf900 && cp <= 0xfaff ||
@@ -133,57 +137,78 @@ class BookFonts {
     String text, {
     bool wood = false,
     BodyFace face = BodyFace.kai,
+    bool supplement = false,
   }) {
     final cp = text.runes.singleOrNull;
     if (cp == null) return null;
     if (wood) {
       if (_covers(woodFamily, cp)) return woodFamily;
-    } else if (face != BodyFace.kai && _han(cp) && _covers(face.family, cp)) {
+    } else if (face != BodyFace.kai && han(cp) && _covers(face.family, cp)) {
       return face.family;
     }
     if (_covers(BodyFace.kai.family, cp)) return BodyFace.kai.family;
     if (_covers(extendedKai, cp)) return extendedKai;
+    if (supplement && !wood && han(cp)) {
+      for (final other in BodyFace.values) {
+        if (other != face && _covers(other.family, cp)) return other.family;
+      }
+    }
     return null;
   }
+
+  String? familyFor(BookPage page, Glyph glyph) => faceFor(
+    page.displayText(glyph.text),
+    wood: glyph.wood,
+    face: page.face,
+    supplement: page.supplement,
+  );
 
   ({List<String> warnings, Future<void>? loading}) preparePreview(
     BookPage page,
   ) {
     final missing = <String>{};
     final fallback = <String>{};
+    final extras = <String, Set<String>>{};
     final needed = <String>{};
     final face = page.face;
     var woodFallback = false;
+    var composite = false;
     for (final glyph in page.printedGlyphs) {
       if (glyph.hidden || glyph.text.trim().isEmpty) continue;
-      final family = faceFor(glyph.text, wood: glyph.wood, face: face);
+      final text = page.displayText(glyph.text);
+      composite |= page.uncertainForm(glyph.text);
+      final family = familyFor(page, glyph);
       if (family == null) {
-        missing.add(glyph.text);
+        missing.add(text);
         continue;
       }
       if (!_loaded.contains(family)) needed.add(family);
       if (glyph.wood) {
         woodFallback |= family != woodFamily;
+      } else if (family != face.family &&
+          family != extendedKai &&
+          family != BodyFace.kai.family) {
+        final extra = BodyFace.values.firstWhere((f) => f.family == family);
+        (extras[extra.label] ??= {}).add(text);
       } else if (face != BodyFace.kai &&
           family != face.family &&
-          _han(glyph.text.runes.first)) {
-        fallback.add(glyph.text);
+          han(text.runes.first)) {
+        fallback.add(text);
       }
     }
-    String codes(String text) => text.runes
-        .map((cp) => 'U+${cp.toRadixString(16).toUpperCase().padLeft(4, '0')}')
-        .join(' ');
     return (
       warnings: [
         if (!available(face))
           '未找到${face.label}字库 ${face.family}.ttf，已改用全字齊楷。'
         else if (fallback.isNotEmpty)
           '${face.label} 本页缺少 ${fallback.length} 种汉字，已用全字齊楷补排：'
-              '${fallback.take(12).map((c) => '$c（${codes(c)}）').join('、')}。',
+              '${fallback.take(12).map((c) => '$c（${codePoints(c)}）').join('、')}。',
+        for (final entry in extras.entries)
+          '已用${entry.key}按原码点补排 ${entry.value.length} 种汉字：${entry.value.take(12).join()}。',
         if (woodFallback) '本页部分刻本句读缺字，预览已改用正文字库。',
         if (missing.isNotEmpty)
-          '本页有 ${missing.length} 种字形需系统字体回退：${missing.take(12).map(codes).join('、')}。'
-              '预览只检查当前页，全书缺字以生成结果为准。',
+          '本页字库缺少 ${missing.length} 种字形，已用方框标示，文字层保留原文：${missing.take(12).map(codePoints).join('、')}。',
+        if (composite) '复合字素可能仅显示基础字形，文字层保留完整原文。',
       ],
       loading: needed.isEmpty
           ? null

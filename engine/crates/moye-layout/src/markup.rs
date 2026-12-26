@@ -7,6 +7,7 @@ pub(super) struct Markup {
     pub notes: Vec<Range<usize>>,
     pub markers: Vec<Range<usize>>,
     pub imprint: Option<Imprint>,
+    pub heading: Option<Range<usize>>,
     titles: Vec<Range<usize>>,
     hidden_marks: Vec<usize>,
 }
@@ -21,6 +22,7 @@ pub(super) static EMPTY: Markup = Markup {
     notes: Vec::new(),
     markers: Vec::new(),
     imprint: None,
+    heading: None,
     titles: Vec::new(),
     hidden_marks: Vec::new(),
 };
@@ -31,7 +33,7 @@ fn is_number(c: char) -> bool {
 
 // A volume can carry a short label after a separator. A work number or a
 // chapter title starting with the same characters is not a volume boundary.
-pub(super) fn volume_heading(text: &str) -> bool {
+pub fn volume_heading(text: &str) -> bool {
     let text = text.trim();
     let tail = if let Some(rest) = text.strip_prefix('第') {
         let start = rest.trim_start();

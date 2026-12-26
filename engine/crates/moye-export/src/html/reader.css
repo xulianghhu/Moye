@@ -13,6 +13,7 @@
 html, body { height: 100%; margin: 0; }
 body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   background: var(--paper);
 }
@@ -21,6 +22,7 @@ header, footer, .title, .tools, #toc > div, button {
   align-items: center;
 }
 header { gap: 20px; padding: 10px 24px; border-bottom: 1px solid var(--line); }
+header > button, .tools { flex: none; white-space: nowrap; }
 .title { min-width: 0; margin-right: auto; gap: 13px; }
 .seal {
   flex: none;
@@ -61,6 +63,17 @@ button[aria-pressed=true], button:enabled:active { background: var(--ink); color
 button:disabled { cursor: default; opacity: .32; }
 #smaller, #larger, #close { font-size: 21px; }
 #spread { margin-right: 9px; }
+#binding {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  margin-right: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #f0f1e9;
+}
+#binding button { height: 32px; padding-inline: 12px; white-space: nowrap; }
+#binding [aria-pressed=true] { background: var(--ink); color: white; font-weight: 600; }
 #full { margin-left: 9px; }
 #scale { width: 52px; font-size: 13px; }
 :focus-visible { outline: 2px solid var(--seal); outline-offset: 2px; }
@@ -115,6 +128,20 @@ button:disabled { cursor: default; opacity: .32; }
   pointer-events: none;
   opacity: var(--seam, 1);
 }
+.threaded .pair::after {
+  inset-inline: 48.5%;
+  background: linear-gradient(90deg, transparent, #382a1540 48%, #382a1540 52%, transparent),
+              linear-gradient(#294c43, #294c43) center / 2px 100% no-repeat;
+}
+.threaded #book.solo-start::after, .threaded #book.solo-end::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 2px;
+  background: var(--ink);
+  pointer-events: none;
+}
+.threaded #book.solo-end::after { left: 0; right: auto; }
 @keyframes fade { to { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) {
   .leaf.target::after { animation: none; }
@@ -225,7 +252,7 @@ footer {
   .leaf a:not(.target):hover rect { fill: #184d3e; fill-opacity: .06; }
 }
 @media (max-width: 820px), (orientation: portrait) {
-  #spread { display: none; }
+  #spread, #binding { display: none; }
 }
 @media (max-width: 620px) {
   header { gap: 4px; padding: 8px; }

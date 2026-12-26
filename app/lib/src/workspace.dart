@@ -9,24 +9,34 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
 import 'book.dart';
+import 'collation_dialog.dart';
 import 'example.dart';
 import 'files.dart';
 import 'fonts.dart';
+import 'glyph_audit.dart';
 import 'page_image.dart';
 import 'panels.dart';
+import 'proof_surface.dart';
 import 'reader.dart';
+import 'scan.dart';
 import 'sheet.dart';
+import 'thread_bound.dart';
 import 'workbench.dart';
 
 enum _Command {
   create,
+  scan,
   edit,
+  glyphAudit,
+  collate,
+  notes,
   example,
   select,
   copy,
   savePage,
   copyImage,
   longImage,
+  threadBound,
   delete,
   deletePages,
   undo,
@@ -60,14 +70,16 @@ class Workspace extends StatefulWidget {
           [
             '添加本地 $documentTypes。可从“更多操作”新建手编稿，用 # 加空格标记标题。空队列中的示例不参与生成。',
             '用“正文字体”和“输出格式”下拉菜单选字面和整书格式：PDF、EPUB 固定版或 HTML 仿真翻页书。翻页书是一个 .html 文件，用浏览器打开，不作为原稿导入。',
-            '桌面点左栏的“更多配置”，窄屏点底栏的“排版设置”。“书页背景”默认无背景，可从七款纸样中点选预览。普通文稿的印刷目录与正文共用同一纸样，不影响封面、保版原页或导航菜单。关闭“自动封面”仍可选纸。',
+            '桌面点左栏的“更多配置”，一次展开一组，再点组名即可收起。点当前封面或纸样可直达“封面与纸张”。窄屏点底栏的“排版设置”。“书页背景”默认无背景，可从七款纸样中点选预览。普通文稿的印刷目录与正文共用同一纸样，不影响封面、保版原页或导航菜单。关闭“自动封面”仍可选纸。',
             '打开文稿后，右键点预览书页或打开“更多操作”，可保存当前封面、目录或正文页的高清 PNG。图片不含选区或高亮，目录会补齐页码。仅 macOS 可直接复制当前页图片。',
             '点“选页合成长图”输入正文页码（例如 1,3-4），不计封面和目录。按页码顺序去重，最多 ${PageImage.maxPages} 页，只生成一张 PNG。保存图片不改变整书的生成状态或输出格式。',
+            '普通文稿可从“更多操作”选“分册与线装打印”，按卷或每册最大叶数另存 PDF。按书签分册，横向单面原大打印，左半向背后折，字面朝外，右侧装订。',
             '初次使用时开启智能排版、简转繁、移除版权页、自动封面，选用朱色句读、半边版心和玄金封面。以后沿用已保存的设置。“恢复默认排版”不改手填题签、校改或输出格式。',
             if (!mobile)
               Platform.isMacOS ? '按 ⌘? 或 F1 查看本说明，也可从“墨叶”菜单打开。' : '按 F1 查看本说明。',
             '点预览下方的“提示 N 项”查看导入、用字和缺字详情。提示不代表失败。队列用蓝色显示生成进度，绿色表示已生成，红色表示失败。',
             '普通 PDF 按文字层和书签重排。图片扫描件需先做 OCR，加密或禁止复制的文件不导入。',
+            if (Platform.isMacOS) '“古籍 OCR”仅在本机识别竖排繁体扫描 PDF 或单张 JPG、PNG。选物理页后逐页核对，双页先右后左。点图文互查，“版面分区”可调整正文和双行夹注。校稿自动保存到本机，可从同一入口续校或删除；加入队列后作为独立手编稿排印，默认保留原字。',
             '用“添加文档”重新打开本版生成的整书 PDF，有无封面均可。核验通过的本版和旧版墨叶成书在队列中标为“保版”。墨叶的纯正文输出和缺少分部标记的早期开发版 PDF 不能换签或重排。',
             '开启“自动封面”可换色或编辑题签，关闭则另存无封面版，仍保留目录。重新添加成书时按原书名和作者拟签，不沿用上次手填的题签。',
             '保版不改变书目、目录和正文。若要重排、简转繁、移除版权页或校改，请添加原始文稿。原页预览或图版导出不可用时，仍可换签并另存 PDF。',
@@ -76,16 +88,19 @@ class Workspace extends StatefulWidget {
             'Kindle 支持无压缩、PalmDOC 和 HUFF/CDIC 压缩的 MOBI7 或 KF8 文字书，合订本只取 KF8。任一版本受保护或限制复制时不导入整本。不支持字典类电子书、复刻版或 KFX。',
             '“简转繁”使用本地词典。开启后预览、复制和生成都使用繁体，手填题签照录。请核对专名与多义字。关闭后恢复当前校改稿的原字，不改写源文件。',
             '重开带有效转换标记的墨叶文字 EPUB 时，沿用成书用字，关闭“简转繁”也不能还原转换前的原稿。已转过的早期无标记文字书，请关闭“简转繁”（保留原字），或从原稿重新生成。',
-            '“移除版权页”仅在预览和导出时跳过明确识别的独立版权页或章节，不删混排正文或手编稿，不修改原件。原位置被隐藏时转到下一段，书末回到上一段。若整稿被跳过，在“更多配置”中关闭此项，桌面会重试选中的失败稿；移动端请重新添加。',
-            '正文字体只替换正文、目录和版心的汉字，封面题签保持全字齊楷。缺字优先用全字齊楷补排，可点“提示 N 项”查看本页和成书的缺字情况。',
+            '“移除版权页”仅在预览和导出时跳过明确识别的独立版权页或章节，不删混排正文或手编稿，不修改原件。原位置被隐藏时转到下一段，书末回到上一段。若整稿被跳过，在“更多配置 → 文稿处理”（窄屏为“排版设置”）中关闭此项，桌面会重试选中的失败稿；移动端请重新添加。',
+            '正文字体只替换正文、目录和版心的汉字，封面题签保持全字齊楷。“更多操作 → 缺字与异体字清单”可定位原文方框、核对字形，并用其他内置字体按原码点补排。仍无字形时，预览和成书都用方框标示。',
+            '“两种底本对勘”以选中稿为甲本，另开乙本或从队列选择。逐处取舍后排印新副本。校记可附在书末，或在副本的“更多操作”中查阅、复制。',
             '桌面悬停小样可看名称，收起“更多配置”后左上角仍显示当前组合。触控面板可点小样或下方名称。开启“自动封面”后，在“封面配色”中点“＋”或“自定义”，拖动色相、浓淡和明暗看本书白签效果，也可点选常用色或输入色码。点“应用底色”才会保存。',
-            '“编辑题签”只改本书封面，清空标题恢复自动书名，清空署名可隐藏。默认只保存样式和输出格式偏好，不保存文稿、队列或输入路径。',
+            '“编辑题签”只改本书封面，清空标题恢复自动书名，清空署名可隐藏。可保存排版偏好和自定义模板，退出后不恢复排印队列。',
+            '桌面在“文字排版”点版式小样直接套用，“默认排版”只恢复正文版式。在“标点”选“白文”只隐去标点，不换版式或删除原文。点“古籍版式模板”可调版框、鱼尾并保存组合。“篇题与标记”可开关篇题波浪线，转到正文后可用“专名直线”标记本段文字。窄屏在“排版设置”中操作。重新打开或替换原稿后不保留可编辑的标记，请先导出。',
             if (!mobile) 'Ctrl / ⌘ + O 多选文档，加 Shift 选择文件夹。也可拖入文件和文件夹，子文件夹会一起扫描。Delete 移除选中的文稿。',
             '点击题签进入印刷目录。智能排版可为分卷长稿生成总目和分目。在总目点卷名进入分目，点下方朱色页码或“待排”直达正文；没有分目的卷和普通篇目点整栏均可进入正文。',
             '“待排”篇目点击后才定位，回目录可见已排页码，生成时会补齐全部页码。点正文版心上部回目录首页，下部回对应目录页；点分目版心回总目。点配对注号往返原文和注释。封面和目录不计入正文页码。',
             '智能排版识别到题序、注释或集评等小节时，可点页顶的“校本书签”跳转。朱印不计入正文，校本小节不印入目录。',
             '点预览下方的“样页”查看注释、夹注或诗词，点“返回原页”回到原来的位置。只查开篇前 8 页和已排正文，各取首处，跳过当前正文页。没有入口不代表整本书都没有。样页是正文原页，不额外印入成书。',
             '点页码跳页，点正文两侧或横滑翻页。触屏双击或捏合缩放。长按选列，可复制或单删；再点末列可跨页、反选，包含首尾和夹注。',
+            '在已入队的可重排正文点“校改”，点字或沿竖栏拖选同一段中的字，可改字、加减专名线或复制。夹注逐行选，避开注号与隐藏符号。输入框修改原字，组词后回车或点“确认”，按 Esc 取消。可逐次“撤销”或在输入框外按 ⌘Z / Ctrl+Z。“完成校改”恢复阅读，退出前请另行生成。',
             '用“删页”或“更多操作”输入正文页码，例如 1,3,5-8。可撤销最近一批删除或恢复全部正文。',
             if (!mobile) ...[
               '宽窗口点书页中央进入放大预览，封面单独显示，目录和正文从右向左对开。点一页选中它，右键只保存所点页。点最左外缘翻下一对、最右外缘翻上一对，点“完成”退出。',
@@ -121,6 +136,10 @@ class _WorkspaceState extends State<Workspace> {
   Reader get reader => widget.reader;
   final _transform = TransformationController();
   final _viewport = GlobalKey();
+  final _proofSurface = GlobalKey<ProofSurfaceState>();
+  int? _proofSession;
+  bool get _proofing =>
+      _proofSession != null && _proofSession == reader.book?.session;
   BookPage? _previousPage;
   OpenBook? _previousBook;
   Future<void>? _loadingPage;
@@ -319,6 +338,9 @@ class _WorkspaceState extends State<Workspace> {
   }
 
   void _changed() {
+    if (!_proofing || reader.part != BookPart.body || reader.edition != null) {
+      _proofSession = null;
+    }
     if (!mobile && (reader.writingBooks || reader.scanning)) _focused = false;
     if (_previousPage != _visiblePage) _resetView();
     _updateSpread();
@@ -355,7 +377,9 @@ class _WorkspaceState extends State<Workspace> {
   }
 
   void _escape() {
-    if (_activeSelection != null) {
+    if (_proofing) {
+      if (_proofSurface.currentState?.escape() != true) _toggleProof();
+    } else if (_activeSelection != null) {
       setState(() => _selection = null);
     } else if (_focused) {
       _focus(false);
@@ -364,7 +388,22 @@ class _WorkspaceState extends State<Workspace> {
     }
   }
 
+  void _toggleProof() {
+    if (reader.busy || !_canEdit) return;
+    setState(() {
+      _selection = null;
+      _proofSession = _proofing ? null : reader.book!.session;
+    });
+  }
+
+  void _undo() {
+    if (_workspaceShortcut && _canEdit && !reader.busy && reader.canUndo) {
+      unawaited(reader.undo());
+    }
+  }
+
   void _select([int? column]) {
+    _proofSession = null;
     final page = reader.page;
     if (page == null || !_textBody || reader.busy) return;
     final pending = _activeSelection;
@@ -419,16 +458,19 @@ class _WorkspaceState extends State<Workspace> {
     }
   }
 
-  void _configure(LayoutOptions options) {
+  Source? get _selectionAnchor {
     final range = _activeSelection?.columns;
+    if (range == null) return null;
     final anchor = reader.page?.glyphs
         .where(
-          (g) =>
-              range?.contains((index: reader.page!.index, column: g.column)) ==
-              true,
+          (g) => range.contains((index: reader.page!.index, column: g.column)),
         )
         .firstOrNull;
-    unawaited(reader.configure(options, at: anchor?.source));
+    return anchor?.source;
+  }
+
+  void _configure(LayoutOptions options) {
+    unawaited(reader.configure(options, at: _selectionAnchor));
   }
 
   Future<void> _jumpToPage() async {
@@ -531,7 +573,7 @@ class _WorkspaceState extends State<Workspace> {
         scrollable: true,
         content: Text(
           restore
-              ? '恢复本次打开时的正文，清除全部删除记录。当前排版、原件和已生成的文件不变。'
+              ? '恢复本次打开时的正文，清除全部删除、改字和专名线记录。当前排版、原件和已生成的文件不变。'
               : '${detail ?? ''}原文和夹注会一起移除，后文自动接排。本次可整批撤销，不改原件和已生成的文件。',
         ),
         actions: [
@@ -784,6 +826,8 @@ class _WorkspaceState extends State<Workspace> {
       value: _Command.longImage,
       child: const Text('选页合成长图…'),
     ),
+    if (!reader.showingExample && reader.edition == null)
+      const PopupMenuItem(value: _Command.threadBound, child: Text('分册与线装打印…')),
   ];
 
   PopupMenuItem<_Command> _copyItem() => PopupMenuItem(
@@ -811,8 +855,16 @@ class _WorkspaceState extends State<Workspace> {
     switch (command) {
       case _Command.create:
         await _edit();
+      case _Command.scan:
+        await openScan(context, reader);
       case _Command.edit:
         await _edit(reader.draft);
+      case _Command.glyphAudit:
+        await openGlyphAudit(context, reader, widget.fonts);
+      case _Command.collate:
+        await openCollation(context, reader);
+      case _Command.notes:
+        await showNotes(context, reader.collationNotes!);
       case _Command.example:
         await reader.openDraft(example);
       case _Command.select:
@@ -821,6 +873,23 @@ class _WorkspaceState extends State<Workspace> {
         await _copy();
       case _Command.copyImage || _Command.savePage || _Command.longImage:
         await _pageImage(command);
+      case _Command.threadBound:
+        final source = reader.selected?.book;
+        final action = await showDialog<(PrintBinding, bool)>(
+          context: context,
+          builder: (_) => ThreadBoundDialog(folder: reader.outputDirectory),
+        );
+        if (mounted &&
+            action != null &&
+            !reader.busy &&
+            source == reader.selected?.book) {
+          await reader.exportThreadBound(
+            widget.fonts,
+            action.$1,
+            _shareOrigin,
+            share: action.$2,
+          );
+        }
       case _Command.delete:
         if (_canEdit) {
           await _confirmEdit(
@@ -855,7 +924,7 @@ class _WorkspaceState extends State<Workspace> {
       const PopupMenuItem(value: _Command.deletePages, child: Text('删除指定页…')),
     ],
     if (_canEdit && reader.canUndo)
-      const PopupMenuItem(value: _Command.undo, child: Text('撤销删除')),
+      PopupMenuItem(value: _Command.undo, child: Text(reader.undoLabel)),
     if (_canEdit && reader.canRestore)
       const PopupMenuItem(value: _Command.restore, child: Text('恢复全部正文')),
   ];
@@ -866,15 +935,21 @@ class _WorkspaceState extends State<Workspace> {
     onSelected: _menuAction,
     itemBuilder: (context) => [
       const PopupMenuItem(value: _Command.create, child: Text('新建文稿')),
+      if (Platform.isMacOS)
+        const PopupMenuItem(value: _Command.scan, child: Text('古籍 OCR…')),
       if (reader.draft != null)
         PopupMenuItem(
           value: _Command.edit,
           child: Text(reader.showingExample ? '编辑示例' : '编辑文稿'),
         ),
-      const PopupMenuItem(value: _Command.example, child: Text('用示例新建')),
-      if (!reader.showingExample && _visiblePage != null) ...[
-        const PopupMenuDivider(),
-        ..._imageActions(),
+      if (reader.selected?.book != null && reader.edition == null) ...[
+        const PopupMenuItem(
+          value: _Command.glyphAudit,
+          child: Text('缺字与异体字清单…'),
+        ),
+        const PopupMenuItem(value: _Command.collate, child: Text('两种底本对勘…')),
+        if (reader.collationNotes != null)
+          const PopupMenuItem(value: _Command.notes, child: Text('查看校记…')),
       ],
       if (_textBody) ...[
         const PopupMenuDivider(),
@@ -883,9 +958,14 @@ class _WorkspaceState extends State<Workspace> {
           child: Text(_canEdit ? '选列删除' : '选取一栏'),
         ),
         _copyItem(),
+        ..._edits(),
       ],
-      ..._edits(),
+      if (!reader.showingExample && _visiblePage != null) ...[
+        const PopupMenuDivider(),
+        ..._imageActions(),
+      ],
       const PopupMenuDivider(),
+      const PopupMenuItem(value: _Command.example, child: Text('用示例新建')),
       const PopupMenuItem(value: _Command.help, child: Text('使用说明')),
       const PopupMenuItem(value: _Command.licenses, child: Text('字体及开源许可')),
     ],
@@ -1088,6 +1168,7 @@ class _WorkspaceState extends State<Workspace> {
                         child: Column(
                           children: [
                             LayoutPanel(
+                              selectionAnchor: _selectionAnchor,
                               reader: reader,
                               fonts: widget.fonts,
                               onChange: _configure,
@@ -1112,7 +1193,9 @@ class _WorkspaceState extends State<Workspace> {
       child: Padding(
         padding: EdgeInsets.symmetric(
           horizontal: 24,
-          vertical: MediaQuery.sizeOf(context).height < 700 ? 10 : 20,
+          vertical: MediaQuery.sizeOf(context).height < (mobile ? 700 : 780)
+              ? 10
+              : 20,
         ),
         child: Column(
           children: [
@@ -1125,14 +1208,25 @@ class _WorkspaceState extends State<Workspace> {
                     subtitle: '古籍竖排  ·  本地生成',
                   ),
                 ),
-                TextButton.icon(
-                  style: compactButton(),
-                  icon: const Icon(Icons.edit_outlined, size: 15),
-                  label: Text(reader.selected?.draft == null ? '新建文稿' : '编辑文稿'),
-                  onPressed: reader.busy
-                      ? null
-                      : () => _edit(reader.selected?.draft),
-                ),
+                if (!mobile && MediaQuery.textScalerOf(context).scale(13) > 18)
+                  IconButton(
+                    tooltip: reader.selected?.draft == null ? '新建文稿' : '编辑文稿',
+                    icon: const Icon(Icons.edit_outlined),
+                    onPressed: reader.busy
+                        ? null
+                        : () => _edit(reader.selected?.draft),
+                  )
+                else
+                  TextButton.icon(
+                    style: compactButton(),
+                    icon: const Icon(Icons.edit_outlined, size: 15),
+                    label: Text(
+                      reader.selected?.draft == null ? '新建文稿' : '编辑文稿',
+                    ),
+                    onPressed: reader.busy
+                        ? null
+                        : () => _edit(reader.selected?.draft),
+                  ),
                 _menu(),
               ],
             ),
@@ -1149,6 +1243,7 @@ class _WorkspaceState extends State<Workspace> {
                         maxHeight: box.maxHeight - 114,
                       ),
                       child: LayoutPanel(
+                        selectionAnchor: _selectionAnchor,
                         reader: reader,
                         fonts: widget.fonts,
                         onChange: _configure,
@@ -1234,20 +1329,29 @@ class _WorkspaceState extends State<Workspace> {
     height: touch ? 46 : 32,
     child: Row(
       children: [
-        Expanded(
-          child: Text(
-            reader.showingExample
-                ? '排版示例'
-                : reader.edition == null
-                ? '版面预览'
-                : '保版预览',
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+        if (_proofing && touch)
+          Expanded(child: _proofTools(touch))
+        else
+          Expanded(
+            child: Text(
+              reader.showingExample
+                  ? '排版示例'
+                  : reader.edition == null
+                  ? '版面预览'
+                  : '保版预览',
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
-        ),
         if (_visiblePage != null) ...[
-          _tabs(touch),
+          if (_canEdit && touch && !_proofing)
+            TextButton(
+              style: compactButton(touch: true),
+              onPressed: reader.busy ? null : _toggleProof,
+              child: const Text('校改'),
+            ),
+          if (!touch || !_proofing) _tabs(touch),
           Tooltip(
             message: touch ? '全屏阅读' : '放大预览',
             child: TextButton(
@@ -1272,17 +1376,17 @@ class _WorkspaceState extends State<Workspace> {
         EdgeInsets.symmetric(horizontal: 12),
       ),
     );
-    Widget picker(
-      (String, String) names,
-      bool second,
-      ValueChanged<bool> select,
-    ) => PopupMenuButton<bool>(
+    Widget picker<T extends Object>(
+      Map<T, String> names,
+      T selected,
+      ValueChanged<T> select,
+    ) => PopupMenuButton<T>(
       enabled: !reader.busy,
-      initialValue: second,
+      initialValue: selected,
       onSelected: select,
       itemBuilder: (_) => [
-        PopupMenuItem(value: false, child: Text(names.$1)),
-        PopupMenuItem(value: true, child: Text(names.$2)),
+        for (final entry in names.entries)
+          PopupMenuItem(value: entry.key, child: Text(entry.value)),
       ],
       child: Container(
         height: 25,
@@ -1294,10 +1398,7 @@ class _WorkspaceState extends State<Workspace> {
         child: Row(
           spacing: 4,
           children: [
-            Text(
-              second ? names.$2 : names.$1,
-              style: const TextStyle(fontSize: 13),
-            ),
+            Text(names[selected]!, style: const TextStyle(fontSize: 13)),
             const Icon(Icons.unfold_more, size: 15),
           ],
         ),
@@ -1320,24 +1421,24 @@ class _WorkspaceState extends State<Workspace> {
           const Spacer(),
         if (_textBody) ...[
           picker(
-            ('原有样式', '朱色句读'),
-            options.vermilion,
-            (v) => _configure(options.copyWith(vermilion: v)),
+            Punctuation.labels,
+            options.punctuation,
+            (v) => _configure(options.copyWith(punctuation: v)),
           ),
           picker(
-            ('完整版心', '半边版心'),
+            const {false: '完整版心', true: '半边版心'},
             options.halfRail,
             (v) => _configure(options.copyWith(halfRail: v)),
           ),
         ],
         if (reader.edition == null && reader.page != null) ...[
           picker(
-            ('保留原字', '简转繁'),
+            const {false: '保留原字', true: '简转繁'},
             options.traditional,
             (v) => _configure(options.copyWith(traditional: v)),
           ),
           picker(
-            ('保留版权页', '移除版权页'),
+            const {false: '保留版权页', true: '移除版权页'},
             options.omitCopyright,
             (v) => _configure(options.copyWith(omitCopyright: v)),
           ),
@@ -1437,7 +1538,9 @@ class _WorkspaceState extends State<Workspace> {
       originalImage: leaf == page ? _originalImage : _partnerImage,
       selection: _activeSelection?.columns,
       noteTarget: leaf == page && _body ? reader.noteTarget : null,
-      sampleTarget: leaf == page ? reader.sample?.source : null,
+      sampleTarget: leaf == page
+          ? reader.sample?.source ?? reader.proofTarget
+          : null,
     );
     if (background) {
       return PreviewPaper(
@@ -1469,7 +1572,7 @@ class _WorkspaceState extends State<Workspace> {
             spread != null &&
                 spread == _spread &&
                 reader.activateLeaf(spread, leaf));
-    return PreviewPaper(
+    final paper = PreviewPaper(
       page: page,
       partner: partner,
       child: BookViewport(
@@ -1488,6 +1591,15 @@ class _WorkspaceState extends State<Workspace> {
         links: (leaf) =>
             PageLinks(reader: reader, page: leaf, activate: activate),
       ),
+    );
+    if (!_proofing || !_canEdit) return paper;
+    return ProofSurface(
+      key: _proofSurface,
+      reader: reader,
+      leaves: spread == null ? [page] : [spread.right, ?spread.left],
+      transform: _transform,
+      activate: activate,
+      child: paper,
     );
   }
 
@@ -1546,6 +1658,41 @@ class _WorkspaceState extends State<Workspace> {
     );
   }
 
+  Widget _proofTools(bool touch) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      if (_proofing)
+        Tooltip(
+          message: reader.canUndo
+              ? '${reader.undoLabel}（⌘Z / Ctrl+Z）'
+              : '没有可撤销的操作',
+          child: TextButton.icon(
+            style: compactButton(touch: touch),
+            onPressed: reader.canUndo && !reader.busy ? reader.undo : null,
+            icon: const Icon(Icons.undo, size: 16),
+            label: const Text('撤销'),
+          ),
+        ),
+      Tooltip(
+        message: _proofing ? '结束选字，恢复翻页与注号跳转' : '在正文点字或沿竖栏拖选，可改字、加专名线或复制',
+        child: TextButton.icon(
+          style:
+              compactButton(
+                touch: touch,
+                color: _proofing ? Colors.white : pine,
+              ).copyWith(
+                backgroundColor: WidgetStatePropertyAll(
+                  _proofing ? pine : null,
+                ),
+              ),
+          onPressed: reader.busy ? null : _toggleProof,
+          icon: Icon(_proofing ? Icons.check : Icons.edit_outlined, size: 16),
+          label: Text(_proofing ? '完成校改' : '校改'),
+        ),
+      ),
+    ],
+  );
+
   Widget _pager(bool touch, {bool enlarged = false}) {
     final side = _spread?.left == _visiblePage ? '左' : '右';
     final prefix = enlarged && _spread?.left != null
@@ -1599,7 +1746,9 @@ class _WorkspaceState extends State<Workspace> {
               onPressed: _escape,
               child: const Text('取消选列'),
             )
-          else if (!touch && _canEdit) ...[
+          else if (!touch && _canEdit)
+            _proofTools(touch),
+          if (!touch && _canEdit && !_proofing && _activeSelection == null) ...[
             TextButton(
               style: compactButton(),
               onPressed: reader.busy ? null : _select,
@@ -1720,7 +1869,7 @@ class _WorkspaceState extends State<Workspace> {
       children: [
         Expanded(
           child: Text(
-            reader.sample?.kind.label ?? hint,
+            _proofing ? '点字或沿竖栏拖选 · 只改本稿' : reader.sample?.kind.label ?? hint,
             style: detail,
             textAlign: example ? TextAlign.center : TextAlign.start,
             maxLines: 1,
@@ -1763,7 +1912,7 @@ class _WorkspaceState extends State<Workspace> {
     child: Column(
       children: [
         enlarged ? _enlargedHeader() : _previewHeader(touch),
-        if (touch && reader.edition == null)
+        if (touch && reader.edition == null && !_proofing)
           LayoutSummary(reader: reader, narrow: true),
         SizedBox(height: enlarged ? 8 : 9),
         if ((touch || enlarged) && reader.busy)
@@ -1780,10 +1929,13 @@ class _WorkspaceState extends State<Workspace> {
             maxLines: !mobile && reader.exporting ? 2 : 1,
             overflow: TextOverflow.ellipsis,
           ),
-        if ((touch || enlarged) && !reader.busy && reader.message != null)
+        if ((touch || enlarged) &&
+            !reader.busy &&
+            reader.message != null &&
+            !_proofing)
           _feedback(),
         Expanded(child: _paper(background: _focused && !touch && !enlarged)),
-        if (!touch && _paged) ...[
+        if (!touch && _paged && !(_focused && !enlarged)) ...[
           const SizedBox(height: 3),
           _pager(false, enlarged: enlarged),
         ],
@@ -1847,7 +1999,19 @@ class _WorkspaceState extends State<Workspace> {
         padding: const EdgeInsets.all(4),
         child: Column(
           children: [
-            if (!_body)
+            if (_canEdit)
+              Row(
+                children: [
+                  _proofTools(true),
+                  const Spacer(),
+                  IconButton(
+                    tooltip: '退出全屏',
+                    onPressed: () => _focus(false),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              )
+            else if (!_body)
               Row(
                 children: [
                   _tabs(true),
@@ -1873,68 +2037,74 @@ class _WorkspaceState extends State<Workspace> {
         ),
       );
     }
+    final entering = _proofing && MediaQuery.viewInsetsOf(context).bottom > 0;
     return Column(
       children: [
-        Material(
-          color: surface,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 9, 6, 9),
-            child: DocumentHeader(
-              reader: reader,
-              subtitle: reader.selected?.title ?? '古籍竖排',
-              mobileMenu: _menu(touch: true),
+        if (!entering)
+          Material(
+            color: surface,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 9, 6, 9),
+              child: DocumentHeader(
+                reader: reader,
+                subtitle: reader.selected?.title ?? '古籍竖排',
+                mobileMenu: _menu(touch: true),
+              ),
             ),
           ),
+        const Divider(),
+        Expanded(
+          key: const ValueKey('compact-preview'),
+          child: _preview(touch: true),
         ),
         const Divider(),
-        Expanded(child: _preview(touch: true)),
-        const Divider(),
-        Material(
-          color: surface,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-            children: [
-              IconButton(
-                tooltip: '转换队列',
-                onPressed: () => _openPanel(queue: true),
-                icon: const Icon(Icons.folder_open_outlined),
-              ),
-              Flexible(
-                child: _paged
-                    ? _pager(true)
-                    : TextButton(
-                        onPressed:
-                            _visiblePage == null ||
-                                reader.edition?.canRender == false
-                            ? null
-                            : () => reader.view(BookPart.body),
-                        child: const Text('查看正文'),
-                      ),
-              ),
-              IconButton(
-                tooltip: '排版设置',
-                onPressed: _openPanel,
-                icon: const Icon(Icons.tune),
-              ),
-              if (!mobile && reader.exporting)
+        if (!entering)
+          Material(
+            color: surface,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
                 IconButton(
-                  tooltip: reader.stopping ? '正在停止…' : '停止',
-                  onPressed: reader.stopping ? null : reader.stop,
-                  color: progressColor,
-                  disabledColor: muted,
-                  icon: const Icon(Icons.stop_circle_outlined),
-                )
-              else
-                IconButton(
-                  tooltip: '导出',
-                  onPressed: reader.busy || reader.selected == null
-                      ? null
-                      : () => _export(choose: true),
-                  icon: const Icon(Icons.file_download_outlined),
+                  tooltip: '转换队列',
+                  onPressed: () => _openPanel(queue: true),
+                  icon: const Icon(Icons.folder_open_outlined),
                 ),
-            ],
+                Flexible(
+                  child: _paged
+                      ? _pager(true)
+                      : TextButton(
+                          onPressed:
+                              _visiblePage == null ||
+                                  reader.edition?.canRender == false
+                              ? null
+                              : () => reader.view(BookPart.body),
+                          child: const Text('查看正文'),
+                        ),
+                ),
+                IconButton(
+                  tooltip: '排版设置',
+                  onPressed: _openPanel,
+                  icon: const Icon(Icons.tune),
+                ),
+                if (!mobile && reader.exporting)
+                  IconButton(
+                    tooltip: reader.stopping ? '正在停止…' : '停止',
+                    onPressed: reader.stopping ? null : reader.stop,
+                    color: progressColor,
+                    disabledColor: muted,
+                    icon: const Icon(Icons.stop_circle_outlined),
+                  )
+                else
+                  IconButton(
+                    tooltip: '导出',
+                    onPressed: reader.busy || reader.selected == null
+                        ? null
+                        : () => _export(choose: true),
+                    icon: const Icon(Icons.file_download_outlined),
+                  ),
+              ],
+            ),
           ),
-        ),
       ],
     );
   }
@@ -2040,6 +2210,12 @@ class _WorkspaceState extends State<Workspace> {
       },
       for (final meta in [false, true]) ...{
         SingleActivator(
+          LogicalKeyboardKey.keyZ,
+          control: !meta,
+          meta: meta,
+          includeRepeats: false,
+        ): _undo,
+        SingleActivator(
           LogicalKeyboardKey.keyO,
           control: !meta,
           meta: meta,
@@ -2093,7 +2269,7 @@ class _WorkspaceState extends State<Workspace> {
     child: Focus(
       autofocus: true,
       child: PopScope(
-        canPop: !_focused && _activeSelection == null,
+        canPop: !_focused && _activeSelection == null && !_proofing,
         onPopInvokedWithResult: (didPop, _) {
           if (!didPop) _escape();
         },

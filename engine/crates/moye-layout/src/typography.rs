@@ -6,7 +6,6 @@ use unicode_general_category::{get_general_category, GeneralCategory::*};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) const TOP: f32 = 65.0;
-pub(super) const BOTTOM: f32 = 713.0;
 pub(super) const PITCH: f32 = 1.035;
 pub(super) const BODY: f32 = 29.5;
 pub(super) const TITLE_NOTE: f32 = 0.55;
@@ -22,6 +21,14 @@ pub(super) fn punctuation(c: char) -> bool {
             | FinalPunctuation
             | OtherPunctuation
     )
+}
+
+// Do not erase the separator in e.g. 3.14, 12:30 or an English contraction.
+pub(super) fn plain_stop(text: &str, at: usize, c: char) -> bool {
+    punctuation(c)
+        && !(matches!(c, '.' | ',' | ':' | '-' | '_' | '/' | '\'' | '’')
+            && text[..at].ends_with(|p: char| p.is_ascii_alphanumeric())
+            && text[at + c.len_utf8()..].starts_with(|p: char| p.is_ascii_alphanumeric()))
 }
 
 fn red_width(c: char) -> Option<u16> {
@@ -178,11 +185,10 @@ impl Style {
                 Layer::Cited => 26.5,
                 _ => unreachable!(),
             };
-        let top = if layer == Layer::Summary {
-            TOP + 20.0 * factor
-        } else {
-            TOP
-        };
+        let mut top = f32::from(options.top_margin);
+        if layer == Layer::Summary {
+            top += 20.0 * factor;
+        }
         let first = top
             + if layer.label().is_some() && !continuation {
                 58.0 * factor
@@ -205,7 +211,7 @@ impl Style {
             size,
             first,
             top,
-            limit: BOTTOM,
+            limit: 778.0 - f32::from(options.bottom_margin),
         }
     }
 
@@ -254,23 +260,24 @@ impl Style {
             ),
         };
         let factor = options.font_size / BODY;
-        let mut top = TOP;
+        let mut top = f32::from(options.top_margin);
         let mut first = top;
-        let mut limit = BOTTOM;
+        let mut limit = 778.0 - f32::from(options.bottom_margin);
         let mut size = match kind {
             BlockKind::Heading if layer == Layer::Category => 23.0 * factor,
             BlockKind::Heading => {
                 let nominal = if layer == Layer::Title {
-                    top = 92.0;
                     if index > 0 && layout.blocks[index - 1].layer == Layer::Category {
                         let category = &layout.document.blocks[index - 1].text;
-                        top = (TOP + (units(category) * 24.0 + 16.0) * factor).max(128.0);
+                        top += ((units(category) * 24.0 + 16.0) * factor).max(63.0);
+                    } else {
+                        top += 27.0;
                     }
                     31.0
                 } else if context.level == 1 {
                     30.0
                 } else {
-                    top = 96.0;
+                    top += 31.0;
                     28.0
                 };
                 first = top;
@@ -290,6 +297,9 @@ impl Style {
                 let mut previous = None;
                 let units: f32 = visible()
                     .filter(|(at, _)| marks.imprint.as_ref().is_none_or(|m| m.name.contains(at)))
+                    .filter(|&(at, c)| {
+                        options.punctuation != Punctuation::Plain || !plain_stop(text, at, c)
+                    })
                     .map(|(byte, c)| {
                         let width = if marks.in_note(byte) {
                             title_note(layer) * measure(c, previous, options.punctuation).0
@@ -322,6 +332,9 @@ impl Style {
                     .iter()
                     .any(|r| block.text[r.start..].starts_with(['【', '（']))
                     || visible()
+                        .filter(|&(at, c)| {
+                            options.punctuation != Punctuation::Plain || !plain_stop(text, at, c)
+                        })
                         .filter(|&(byte, c)| !wood || !punctuation(c) || !marks.in_note(byte))
                         .nth(24)
                         .is_some()

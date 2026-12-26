@@ -3,13 +3,15 @@
   const byId = id => document.getElementById(id);
   const stage = byId("stage"), book = byId("book"), toc = byId("toc");
   const seek = byId("seek"), spread = byId("spread"), full = byId("full");
+  const butterfly = byId("butterfly"), thread = byId("thread");
   const count = Number(document.body.dataset.pages);
   const cover = Number(document.body.dataset.cover);
   const fonts = Promise.all(Array.from(document.fonts, face => face.load()));
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   let selected = 1, destination, zoom = 1, serial = 0, single = false;
-  let wide = spread.offsetWidth > 0;
+  let wide = spread.offsetWidth > 0, threaded = false;
   let shown, motion, grip, swiped;
+  const bound = () => wide && !single && threaded;
 
   byId("title").textContent = document.title;
   seek.max = count;
@@ -20,11 +22,12 @@
     byId("notice").hidden = !message;
   }
 
-  // The cover stands alone. A folded rail pairs the first contents leaf
-  // with the next physical page, even if that page starts the body.
+  // The cover is independent. A right-bound book also opens on a lone
+  // recto, then a verso on the right and the following recto on the left.
   function range(n) {
-    if (!wide || single || n <= cover) return [n, n];
-    const first = n - (n - cover - 1) % 2;
+    const start = cover + 1 + Number(threaded);
+    if (!wide || single || n < start) return [n, n];
+    const first = n - (n - start) % 2;
     return [first, Math.min(first + 1, count)];
   }
 
@@ -87,10 +90,14 @@
 
   // The left leaf turns onto the right in a forward spread. Its other
   // face is the *right* page of the next spread, not mirrored front ink.
-  function paper(old, pages, direction, grab) {
+  function paper(current, next, direction, grab) {
+    const old = current.pages, pages = next.pages;
     const bounds = book.getBoundingClientRect();
     const forward = direction > 0;
-    const pair = old.length === 2 || pages.length === 2;
+    // Even a book of just two inner pages turns the actual back of its
+    // only leaf. The cover and ordinary one-page mode use a blank back.
+    const pair = old.length === 2 || pages.length === 2 ||
+      (bound() && current.first > cover && next.first > cover);
     const from = pageWidth(old.length), to = pageWidth(pages.length);
     const w = Math.max(from, to), h = w * 778 / 550;
     const left = pair && !forward ? w : 0;
@@ -156,7 +163,6 @@
     selected = n;
     destination = jump;
     notice("");
-    spread.setAttribute("aria-pressed", !single && wide);
     byId("previous").disabled = first === 1;
     byId("next").disabled = last === count;
     seek.value = n;
@@ -165,11 +171,14 @@
 
   function display(view) {
     if (view !== shown || !book.firstElementChild) {
+      const samePage = shown?.n === selected;
       book.replaceChildren(...view.pages);
       book.classList.toggle("pair", view.pages.length === 2);
+      book.classList.toggle("solo-start", view.first === cover + 1 && view.last === view.first);
+      book.classList.toggle("solo-end", view.first === count && view.first > cover + 1);
       shown = view;
       fit();
-      stage.scrollTop = 0;
+      if (!samePage) stage.scrollTop = 0;
       stage.scrollLeft = selected === view.first ? stage.scrollWidth : 0;
     }
     shown.n = selected;
@@ -217,7 +226,7 @@
     m.frame = requestAnimationFrame(tick);
   }
 
-  async function show(n, jump, drag) {
+  async function show(n, jump, {drag, regroup = false} = {}) {
     if (n < 1 || n > count) return;
     if (!drag) cancelGrip();
     const request = ++serial;
@@ -233,11 +242,12 @@
     const step = shown?.last + 1 === first ? 1 : shown?.first - 1 === last ? -1 : 0;
     try {
       const indices = first === last ? [first] : [first, last];
-      const [, ...pages] = await Promise.all([fonts, ...indices.map(i => leaf(i, request))]);
+      const [, ...pages] = await Promise.all([fonts, ...indices.map(i =>
+        shown?.pages[i - shown.first] || leaf(i, request))]);
       if (request !== serial) return;
       const next = {first, last, pages};
-      if (!step || zoom > 1 || reduced.matches) return display(next);
-      motion = {...paper(shown.pages, pages, step, drag?.grab ?? .86), next, p: drag?.p || 0};
+      if (regroup || !step || zoom > 1 || reduced.matches) return display(next);
+      motion = {...paper(shown, next, step, drag?.grab ?? .86), next, p: drag?.p || 0};
       motion.paint(motion.p);
       if (!drag || grip !== drag) glide(1);
     } catch (error) {
@@ -270,15 +280,26 @@
   byId("scale").onclick = () => magnify(0);
   seek.oninput = () => { byId("folio").value = `${seek.value} / ${count}`; };
   seek.onchange = () => show(Number(seek.value));
-  spread.onclick = () => { settle(); single = !single; show(selected, destination); };
+  function regroup() {
+    settle();
+    const paired = wide && !single;
+    spread.setAttribute("aria-pressed", paired);
+    butterfly.disabled = thread.disabled = !paired;
+    butterfly.setAttribute("aria-pressed", !threaded);
+    thread.setAttribute("aria-pressed", threaded);
+    stage.classList.toggle("threaded", bound());
+    show(selected, destination, {regroup: true});
+  }
+  spread.onclick = () => { single = !single; regroup(); };
+  butterfly.onclick = () => { threaded = false; regroup(); };
+  thread.onclick = () => { threaded = true; regroup(); };
   reduced.addEventListener("change", settle);
   window.addEventListener("resize", () => {
-    settle();
     const available = spread.offsetWidth > 0;
     if (wide !== available) {
       wide = available;
-      show(selected, destination);
-    }
+      regroup();
+    } else settle();
     fit();
   });
 
@@ -332,7 +353,9 @@
     swiped = false;
     if (e.button || zoom > 1 || !shown) return;
     const box = motion?.bounds || book.getBoundingClientRect();
-    const content = e.target.closest("text") || (selected > cover && e.target.closest("a"));
+    // In a thread-bound spread the rail links run along the free edges.
+    // A tap still follows the link; an inward drag must turn the leaf.
+    const content = e.target.closest("text") || (!bound() && selected > cover && e.target.closest("a"));
     const step = content ? 0 : edge(e.clientX, box);
     if (e.pointerType === "mouse") {
       if (!step || !window.getSelection().isCollapsed) return;
@@ -362,7 +385,7 @@
     if (!grip.dragging) {
       if (reduced.matches || motion || shown.n !== selected) return;
       grip.dragging = true;
-      show(grip.n, undefined, grip);
+      show(grip.n, undefined, {drag: grip});
     } else if (motion) {
       motion.p = grip.p;
       motion.paint(motion.p);
@@ -420,5 +443,5 @@
     }
     e.preventDefault();
   });
-  show(1);
+  regroup();
 })();

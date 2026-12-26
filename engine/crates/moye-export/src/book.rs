@@ -51,6 +51,9 @@ impl BodyPaper {
 #[serde(default, deny_unknown_fields)]
 pub struct BookOptions {
     pub face: BodyFace,
+    /// Try the remaining bundled Han faces only after both Kai fonts miss.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub supplement: bool,
     #[serde(skip_serializing_if = "BodyPaper::is_none")]
     pub paper: BodyPaper,
     pub cover: bool,
@@ -66,6 +69,7 @@ impl Default for BookOptions {
     fn default() -> Self {
         Self {
             face: BodyFace::default(),
+            supplement: false,
             paper: BodyPaper::None,
             cover: true,
             scheme: CoverScheme::default(),
@@ -570,7 +574,7 @@ impl BookPlan {
     }
 }
 
-fn number(n: usize) -> String {
+pub(super) fn number(n: usize) -> String {
     const DIGITS: [char; 10] = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
     if (10..100).contains(&n) {
         let mut s = String::new();

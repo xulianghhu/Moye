@@ -1,5 +1,5 @@
 use super::*;
-use moye_model::{Block, Glyph, Lane, Punctuation};
+use moye_model::{Block, Glyph, Lane, Punctuation, SourceRange};
 use unicode_segmentation::UnicodeSegmentation;
 
 fn session(blocks: Vec<Block>, options: LayoutOptions) -> LayoutSession {
@@ -51,6 +51,226 @@ fn original_grid_widths_and_forbidden_edges() {
             near(comma.advance, 9.541406);
         }
     }
+}
+
+#[test]
+fn title_waves_follow_only_the_work_across_columns_and_exclude_note_links() {
+    let long = "江山".repeat(26);
+    for punctuation in [
+        Punctuation::Original,
+        Punctuation::Vermilion,
+        Punctuation::Plain,
+    ] {
+        let options = LayoutOptions {
+            columns: 2,
+            punctuation,
+            ..Default::default()
+        };
+        let mut book = edition(
+            vec![
+                Block::heading(1, "卷一"),
+                Block::heading(2, "卷一-二【山行】李白"),
+                Block::paragraph("清晨發遠途。"),
+                Block::heading(2, format!("{long}【又題】[1]")),
+                Block::paragraph("山行江山。"),
+                Block::paragraph("[1] 此為題注。"),
+            ],
+            options,
+        );
+        let before = book.pages().collect::<Vec<_>>();
+        let outline = book.outline();
+        assert_eq!(book.note_pairs(), 1);
+        assert!(before.iter().flat_map(|p| &p.glyphs).all(|g| !g.wave));
+        book.reconfigure(LayoutOptions {
+            title_wave: true,
+            ..options
+        })
+        .unwrap();
+        let mut after = book.pages().collect::<Vec<_>>();
+        let waves = text(after.iter().flat_map(|p| &p.glyphs).filter(|g| g.wave));
+        assert_eq!(waves, format!("山行{long}"));
+        assert_eq!(book.outline(), outline);
+        for page in &mut after {
+            for g in &mut page.glyphs {
+                g.wave = false;
+            }
+        }
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
+fn explicit_names_survive_conversion_and_never_match_another_occurrence() {
+    let raw = "㓆王維與王維，山\u{e0100}水";
+    let options = LayoutOptions {
+        traditional: true,
+        omit_copyright: true,
+        ..Default::default()
+    };
+    let mut book = LayoutSession::new_with_copyright_ranges(
+        Document {
+            blocks: vec![Block::paragraph("版權"), Block::paragraph(raw)],
+            ..Default::default()
+        },
+        options,
+        true,
+        std::iter::once(0..1).collect(),
+    )
+    .unwrap();
+    let before = book.page(0).unwrap();
+    let anchor = SourceRange {
+        block: 1,
+        start: 3,
+        end: 9,
+    };
+    let range = |start, end| SourceRange {
+        block: 1,
+        start,
+        end,
+    };
+    book.set_name(anchor, true).unwrap();
+    for invalid in [range(4, 9), range(3, 3), range(3, 21), range(21, 24)] {
+        assert!(book.set_name(invalid, true).is_err());
+    }
+    let mut marked = book.page(0).unwrap();
+    let names: Vec<_> = marked.glyphs.iter().filter(|g| g.name_line).collect();
+    assert_eq!(names.len(), 2);
+    assert_eq!(names[0].source.start, 4);
+    assert_eq!(book.source_range(names[0].source).start, 3);
+    for g in &mut marked.glyphs {
+        g.name_line = false;
+    }
+    assert_eq!(marked, before);
+    book.reconfigure(LayoutOptions::default()).unwrap();
+    let plain = book.page(0).unwrap();
+    assert_eq!(text(plain.glyphs.iter().filter(|g| g.name_line)), "王維");
+    assert_eq!(book.source_document().blocks[1].text, raw);
+    book.set_name(anchor, false).unwrap();
+    assert!(book.page(0).unwrap().glyphs.iter().all(|g| !g.name_line));
+}
+
+#[test]
+fn names_move_with_disjoint_page_cuts_and_undo_keeps_later_marks() {
+    let mut book = session(
+        vec![
+            Block::paragraph("甲"),
+            Block::paragraph(format!(
+                "{}京{}洛{}川",
+                "一".repeat(19),
+                "二".repeat(20),
+                "三".repeat(20)
+            )),
+            Block::paragraph("乙丙"),
+        ],
+        LayoutOptions {
+            columns: 1,
+            ..Default::default()
+        },
+    );
+    let at = |block, start| SourceRange {
+        block,
+        start,
+        end: start + 3,
+    };
+    for range in [at(0, 0), at(1, 57), at(1, 120), at(1, 183), at(2, 0)] {
+        book.set_name(range, true).unwrap();
+    }
+    let marked = |book: &mut LayoutSession| {
+        book.pages()
+            .flat_map(|p| p.glyphs)
+            .filter(|g| g.name_line)
+            .map(|g| g.text)
+            .collect::<String>()
+    };
+    assert_eq!(marked(&mut book), "甲京洛川乙");
+    book.remove_pages([0..=1, 3..=3]).unwrap();
+    assert_eq!(marked(&mut book), "洛乙");
+    book.set_name(at(1, 0), false).unwrap();
+    book.set_name(at(1, 3), true).unwrap();
+    book.undo().unwrap();
+    assert_eq!(marked(&mut book), "甲京洛川丙");
+    book.remove(0, Some(0)).unwrap();
+    book.remove(0, Some(0)).unwrap();
+    assert_eq!(marked(&mut book), "洛川丙");
+    book.restore().unwrap();
+    assert_eq!(marked(&mut book), "甲京洛川丙");
+}
+
+#[test]
+fn plain_body_hides_stops_without_losing_markers_or_verse_breaks() {
+    let source = "客曰：「三」【注，見《甲》】值3.14[1]。";
+    let mut book = session(
+        vec![
+            Block::paragraph(source),
+            Block::paragraph("[1]釋文。"),
+            Block::paragraph("山高雲未盡，水遠日初斜。松影落溪上，濤聲入客家。"),
+        ],
+        LayoutOptions {
+            punctuation: Punctuation::Plain,
+            ..Default::default()
+        },
+    );
+    let page = book.page(0).unwrap();
+    let first = || page.glyphs.iter().filter(|g| g.source.block == 0);
+    assert_eq!(text(first()), source);
+    assert_eq!(text(first().filter(|g| !g.hidden)), "客曰三注見甲值3.14[1]");
+    assert!(first()
+        .filter(|g| g.hidden)
+        .all(|g| g.advance == 0.0 && !g.wave));
+    assert_eq!(book.note_links(&page).len(), 2);
+    let verse = page.glyphs.iter().filter(|g| g.source.block == 2);
+    let start = verse.clone().next().unwrap().column;
+    assert_eq!(
+        text(verse.filter(|g| g.column == start)),
+        "山高雲未盡，水遠日初斜。"
+    );
+}
+
+#[test]
+fn custom_margins_follow_type_glosses_and_stamps_not_printed_contents() {
+    let options = LayoutOptions {
+        top_margin: 100,
+        bottom_margin: 95,
+        columns: 3,
+        ..Default::default()
+    };
+    let mut book = edition(
+        vec![
+            Block::heading(1, "首篇"),
+            Block::paragraph(format!("山【{}】{}", "注".repeat(127), "川".repeat(180))),
+            Block::paragraph("注釋：校勘記。"),
+        ],
+        options,
+    );
+    let mut seals = 0;
+    for page in book.pages().collect::<Vec<_>>() {
+        for g in &page.glyphs {
+            assert!(g.y >= 100.0 && g.y + g.advance <= 683.001);
+        }
+        for seal in book.stamps(&page) {
+            near(seal.y, 100.0);
+            seals += 1;
+        }
+    }
+    assert_eq!(seals, 1);
+    let first = book.page(0);
+    assert_eq!(
+        book.reconfigure(LayoutOptions {
+            top_margin: 49,
+            ..options
+        }),
+        Err(LayoutError::InvalidOptions)
+    );
+    assert_eq!(book.page(0), first);
+    let mut contents = LayoutSession::new_contents(
+        Document {
+            blocks: vec![Block::paragraph("目錄")],
+            ..Default::default()
+        },
+        options,
+    )
+    .unwrap();
+    near(contents.page(0).unwrap().glyphs[0].y, 65.0);
 }
 
 #[test]

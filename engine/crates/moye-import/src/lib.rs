@@ -10,8 +10,9 @@
 //! repetition at the articles. EPUB follows the spine and reads XHTML, NCX and EPUB 3
 //! navigation without duplicating linked contents in the body. A visible
 //! superscript (one to three ASCII digits in `[]`, or `①`–`⑳`) can identify a matching note in
-//! the next paragraph, including a locally styled continuation. Restarted
-//! numbers are not linked. A leaf `span.text-1` after prose in a paragraph
+//! the next paragraph, including a locally styled continuation. Explicit
+//! note links retain their manuscript anchors across chapters and restarts.
+//! A leaf `span.text-1` after prose in a paragraph
 //! becomes a `【】` gloss only with a citation cue or a matching commentary
 //! heading, local stylesheet and note container in that section. DOCX uses
 //! paragraph styles and outline levels and inserts footnotes and endnotes in
@@ -49,10 +50,11 @@ mod kindle;
 mod pdf;
 
 pub use pdf::edition::{EditionBookmark, EditionLink, PdfEdition};
+pub use pdf::scan_pdf_pages;
 
 use contents::is_contents_title;
 use copyright::Unit;
-use moye_model::{Block, BlockKind, Document};
+use moye_model::{Block, BlockKind, Document, NoteAnchor};
 use regex_lite::Regex;
 use serde::Serialize;
 use std::fs::File;
@@ -77,6 +79,8 @@ pub struct ImportResult {
     /// True only for verified, already converted Moye SVG text editions.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub s2t_applied: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub note_anchors: Vec<NoteAnchor>,
 }
 
 /// Fixed editions have physical pages, not editable manuscript offsets.
@@ -278,6 +282,7 @@ struct Book {
     bytes: usize,
     units: Vec<(usize, Unit)>,
     s2t_applied: bool,
+    note_anchors: Vec<NoteAnchor>,
 }
 
 fn trim(s: &str) -> &str {
@@ -494,6 +499,7 @@ impl Book {
         Ok(ImportResult {
             copyright_ranges: self.copyright_ranges(),
             s2t_applied: self.s2t_applied,
+            note_anchors: self.note_anchors,
             document: self.document,
             warnings: self.warnings,
         })

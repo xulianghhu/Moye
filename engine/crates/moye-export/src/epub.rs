@@ -1,4 +1,4 @@
-use crate::drawing::{wave, Frame};
+use crate::drawing::{name_line, wave, Frame};
 use crate::fonts::Fonts;
 use crate::{
     title, BookLink, BookPart, Bookmark, ExportControl, ExportError, ExportStage, ImageBook,
@@ -194,12 +194,33 @@ pub(super) fn svg_page(
             }
             write!(out, "\"/>")?;
         }
+        if g.name_line && !g.hidden {
+            let ((x, y), (u, v)) = name_line(g);
+            write!(
+                out,
+                r##"<path fill="none" stroke="#696969" stroke-width="{}" d="M{x} {y} L{u} {v}"/>"##,
+                0.021 * size
+            )?;
+        }
         let (x, y, angle) = if g.upright {
             let (x, y) = crate::upright_origin(g);
             (x, y, 0)
         } else {
             (g.x, g.y, 90)
         };
+        // A reader's fallback font could otherwise display a different IVS
+        // or extra marks. Retain the full cluster in the invisible text layer.
+        let base_only = !letter.invisible
+            && crate::display_form(&g.text).is_some_and(|(_, uncertain)| uncertain);
+        if base_only {
+            let mut path = SvgPen::with_precision(2);
+            fonts.outline(g, sheet.part, &mut path)?;
+            let color = if g.vermilion { 0xb83224 } else { ink };
+            write!(
+                out,
+                r##"<path aria-hidden="true" fill="#{color:06x}" transform="translate({x} {y}) rotate({angle}) scale(1 -1)" d="{path}"/>"##
+            )?;
+        }
         write!(
             out,
             r#"<text transform="translate({x} {y}) rotate({angle})""#
@@ -224,7 +245,7 @@ pub(super) fn svg_page(
         } else if letter.font == "InkWood" {
             write!(out, r##" fill="#696969""##)?;
         }
-        if letter.invisible {
+        if letter.invisible || base_only {
             write!(out, r#" opacity="0""#)?;
         }
         write!(out, ">{}</text>", xml(&g.text)?)?;

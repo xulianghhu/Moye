@@ -45,6 +45,20 @@ fn han(ch: char) -> bool {
         | '\u{20000}'..='\u{2ee5f}' | '\u{2f800}'..='\u{2fa1f}' | '\u{30000}'..='\u{323af}')
 }
 
+/// The scalar embedded for a grapheme, and whether its exact form is uncertain.
+/// Do not NFC-fold a compatibility ideograph carrying a variation selector.
+pub fn display_form(text: &str) -> Option<(char, bool)> {
+    let first = text.chars().next()?;
+    if first.len_utf8() == text.len() {
+        return Some((first, false));
+    }
+    if han(first) {
+        return Some((first, true));
+    }
+    let mut composed = text.nfc();
+    Some((composed.next()?, composed.next().is_some()))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Code {
     pub cid: u16,
@@ -233,6 +247,7 @@ pub(super) struct Fonts {
     fallback: BTreeSet<char>,
     wood: OptionalFace,
     extension: OptionalFace,
+    supplements: Vec<(BodyFace, OptionalFace, BTreeSet<char>)>,
     missing_wood: bool,
     missing: HashSet<char>,
     examples: Vec<String>,
@@ -249,6 +264,7 @@ impl Fonts {
             fallback: BTreeSet::new(),
             wood: OptionalFace::new("InkWood"),
             extension: OptionalFace::new("InkLeafExt"),
+            supplements: Vec::new(),
             missing_wood: false,
             missing: HashSet::new(),
             examples: Vec::new(),
@@ -256,11 +272,25 @@ impl Fonts {
         })
     }
 
+    pub fn enable_supplements(&mut self) {
+        use BodyFace::*;
+        self.supplements = [Ming, Wenkai, Zhuque, Serif, Hei]
+            .into_iter()
+            .filter(|face| *face != self.choice)
+            .map(|face| (face, OptionalFace::new(face.resource().0), BTreeSet::new()))
+            .collect();
+    }
+
     pub fn used(&self) -> impl Iterator<Item = &Face> {
         std::iter::once(&self.main)
             .chain(&self.alternate.face)
             .chain(&self.extension.face)
             .chain(&self.wood.face)
+            .chain(
+                self.supplements
+                    .iter()
+                    .filter_map(|(_, f, _)| f.face.as_ref()),
+            )
             .filter(|face| !face.by_width.is_empty())
     }
 
@@ -279,16 +309,8 @@ impl Fonts {
     }
 
     fn select(&mut self, g: &Glyph, part: BookPart) -> Result<(&mut Face, char, bool)> {
-        let mut ch = g
-            .text
-            .chars()
-            .next()
-            .ok_or(ExportError::Invalid("排版字素为空"))?;
-        if ch.len_utf8() != g.text.len() {
-            let mut composed = g.text.nfc();
-            ch = composed.next().unwrap_or(ch);
-            self.composite |= composed.next().is_some();
-        }
+        let (ch, composite) = display_form(&g.text).ok_or(ExportError::Invalid("排版字素为空"))?;
+        self.composite |= composite && !g.hidden;
         let blank = ch.is_whitespace();
         let selected = if g.wood {
             self.wood.get(&self.dir)?
@@ -314,6 +336,14 @@ impl Fonts {
             }
         };
         let placeholder = !blank && !g.hidden && !face.covers(ch);
+        if placeholder && part != BookPart::Cover && !g.wood && han(ch) {
+            for (_, candidate, used) in &mut self.supplements {
+                if let Some(extra) = candidate.get(&self.dir)?.filter(|f| f.covers(ch)) {
+                    used.insert(ch);
+                    return Ok((extra, ch, false));
+                }
+            }
+        }
         if fallback && !placeholder {
             self.fallback.insert(ch);
         }
@@ -346,7 +376,11 @@ impl Fonts {
     // Select the same face as the text renderer, but don't allocate a CID
     // or a ToUnicode entry for an ornamental glyph.
     pub fn ornament(&mut self, g: &Glyph, pen: &mut impl OutlinePen) -> Result<()> {
-        let (face, ch, placeholder) = self.select(g, BookPart::Body)?;
+        self.outline(g, BookPart::Body, pen)
+    }
+
+    pub fn outline(&mut self, g: &Glyph, part: BookPart, pen: &mut impl OutlinePen) -> Result<()> {
+        let (face, ch, placeholder) = self.select(g, part)?;
         if placeholder {
             let size = g.font_size;
             for side in [0.36, -0.325] {
@@ -391,6 +425,16 @@ impl Fonts {
         if self.missing_wood {
             warnings.push("刻本句读字库不可用或缺字，相关符号改用正文字库。".into());
         }
+        for (face, _, used) in &self.supplements {
+            if !used.is_empty() {
+                warnings.push(format!(
+                    "已用{}按原码点补排 {} 种汉字：{}。",
+                    face.resource().1,
+                    used.len(),
+                    used.iter().take(12).collect::<String>()
+                ));
+            }
+        }
         if !self.missing.is_empty() {
             warnings.push(format!(
                 "字库缺少 {} 种字形，已用方框标示，文字层保留原文：{}。",
@@ -403,6 +447,56 @@ impl Fonts {
         }
         warnings
     }
+}
+
+#[test]
+fn supplements_require_the_same_scalar_after_both_kai_fonts_miss() {
+    use moye_layout::LayoutSession;
+    use moye_model::{Block, Document};
+
+    let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../resources/fonts");
+    let mut fonts = Fonts::new(&resources, BodyFace::Kai).unwrap();
+    let mut session = LayoutSession::new(
+        Document {
+            blocks: vec![Block::paragraph("﨑𠀀🌿神\u{e0100}")],
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let glyphs = session.page(0).unwrap().glyphs;
+    assert!(
+        fonts
+            .letter(&glyphs[0], BookPart::Body)
+            .unwrap()
+            .placeholder
+    );
+    fonts.enable_supplements();
+    assert!(
+        fonts
+            .letter(&glyphs[0], BookPart::Cover)
+            .unwrap()
+            .placeholder
+    );
+    assert_eq!(
+        fonts.letter(&glyphs[0], BookPart::Body).unwrap().font,
+        "InkColumnOne"
+    );
+    assert_eq!(
+        fonts.letter(&glyphs[1], BookPart::Body).unwrap().font,
+        "InkLeafExt"
+    );
+    assert!(
+        fonts
+            .letter(&glyphs[2], BookPart::Body)
+            .unwrap()
+            .placeholder
+    );
+    assert_eq!(display_form(&glyphs[3].text), Some(('神', true)));
+    assert_eq!(
+        fonts.letter(&glyphs[3], BookPart::Contents).unwrap().font,
+        "InkColumnOne"
+    );
 }
 
 #[test]

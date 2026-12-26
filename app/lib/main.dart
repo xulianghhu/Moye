@@ -95,6 +95,9 @@ class _LaunchState extends State<_Launch> {
     }
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
+        if (await _reader?.saveScan?.call() == false) {
+          return AppExitResponse.cancel;
+        }
         if (_reader?.deferClose() == true) {
           return AppExitResponse.cancel;
         }

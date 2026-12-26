@@ -67,8 +67,13 @@ class SheetPainter extends CustomPainter {
   static const _lightInk = Color(0xff696969);
   static const _railEdge = 72.5;
   static const _railCenter = 49.75;
-  Rect get _inner =>
-      Rect.fromLTRB(26.5, 56, page.width - 26.5, page.height - 56);
+  Rect get _inner => Rect.fromLTRB(
+    26.5,
+    page.part == BookPart.body ? options.topMargin - 9.0 : 56,
+    page.width - 26.5,
+    page.height -
+        (page.part == BookPart.body ? options.bottomMargin - 9.0 : 56),
+  );
 
   Rect columnBox(int column) {
     final frame = _inner;
@@ -226,14 +231,41 @@ class SheetPainter extends CustomPainter {
       for (final g in page.printedGlyphs) {
         if (g.hidden) continue;
         if (g.wave) _wave(canvas, g);
+        if (g.nameLine) {
+          final x = g.x + (g.wave ? .53 : -.53) * g.fontSize;
+          canvas.drawLine(
+            Offset(x, g.y),
+            Offset(x, g.y + g.advance),
+            Paint()
+              ..strokeWidth = .021 * g.fontSize
+              ..color = const Color(0xff696861),
+          );
+        }
         // The outline's indent is already in the coordinates, even on hosts
         // with no system font for ideographic space.
-        if (g.text == '\u3000') continue;
-        final family = fonts.faceFor(g.text, wood: g.wood, face: page.face);
+        if (g.text.trim().isEmpty) continue;
+        final family = fonts.familyFor(page, g);
+        if (family == null) {
+          final size = g.fontSize;
+          canvas.drawRect(
+            Rect.fromLTWH(
+              g.x - size * .36,
+              g.y + size * .14,
+              size * .72,
+              size * .72,
+            ),
+            Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = size * .035
+              ..color = coverInk ?? _ink,
+          );
+          continue;
+        }
         final color =
             coverInk ??
             (g.vermilion ? _red : (family == woodFamily ? _lightInk : _ink));
-        final key = (g.text, g.fontSize, family, color);
+        final display = page.displayText(g.text);
+        final key = (display, g.fontSize, family, color);
         final text = shapes.putIfAbsent(key, () {
           final builder =
               ui.ParagraphBuilder(
@@ -250,19 +282,11 @@ class SheetPainter extends CustomPainter {
                     color: color,
                   ),
                 )
-                ..addText(g.text);
+                ..addText(display);
           return builder.build()
             ..layout(ui.ParagraphConstraints(width: page.width));
         });
-        if (family == null) {
-          canvas.drawParagraph(
-            text,
-            Offset(
-              g.x - text.longestLine / 2,
-              g.y + (g.fontSize - text.height) / 2,
-            ),
-          );
-        } else if (g.upright) {
+        if (g.upright) {
           canvas.drawParagraph(
             text,
             Offset(
@@ -323,14 +347,16 @@ class SheetPainter extends CustomPainter {
       ..style = PaintingStyle.stroke
       ..color = _ink;
     final inner = _inner;
-    canvas.drawRect(inner.inflate(5), rules..strokeWidth = 3);
+    if (!options.singleFrame) {
+      canvas.drawRect(inner.inflate(5), rules..strokeWidth = 3);
+    }
     canvas.drawRect(inner, rules..strokeWidth = 1);
     rules.strokeWidth = .45;
     for (var i = 0; i < options.columns; i++) {
       final x = _railEdge + (inner.right - _railEdge) * i / options.columns;
       canvas.drawLine(Offset(x, inner.top), Offset(x, inner.bottom), rules);
     }
-    for (final sign in [-1, 1]) {
+    for (final sign in options.hideFishtails ? const <int>[] : const [-1, 1]) {
       final y = sign > 0 ? 155.5 : page.height - 155.5;
       canvas.drawPath(
         Path()

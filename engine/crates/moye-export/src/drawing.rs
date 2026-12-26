@@ -7,7 +7,7 @@ pub(super) type Point = (f32, f32);
 
 pub(super) struct Frame {
     pub rules: Vec<(Point, Point, f32)>,
-    pub fish: [[Point; 5]; 2],
+    pub fish: Vec<[Point; 5]>,
 }
 
 impl Frame {
@@ -36,7 +36,7 @@ impl Frame {
     }
 }
 
-pub(super) fn frame(page: &Page, options: LayoutOptions, verso: bool) -> Frame {
+pub(super) fn frame(page: &Page, options: LayoutOptions, verso: bool, part: BookPart) -> Frame {
     // Half-rail pages cut the frame on the spine axis. Only rules are reflected.
     let x = |v: f32| match (options.half_rail, verso) {
         (false, _) => v,
@@ -44,8 +44,21 @@ pub(super) fn frame(page: &Page, options: LayoutOptions, verso: bool) -> Frame {
         _ => page.width + 49.75 - v,
     };
     let mut rules = Vec::with_capacity(8 + usize::from(options.columns));
-    for (left, top, weight) in [(21.5, 51.0, 3.0), (26.5, 56.0, 1.0)] {
-        let (a, b, bottom) = (x(left), x(page.width - left), page.height - top);
+    // The printed contents has fixed folio and link rectangles in edition v1.
+    let (top, bottom) = if part == BookPart::Body {
+        (
+            f32::from(options.top_margin) - 9.0,
+            page.height - f32::from(options.bottom_margin) + 9.0,
+        )
+    } else {
+        (56.0, page.height - 56.0)
+    };
+    for (left, outset, weight) in [(21.5, 5.0, 3.0), (26.5, 0.0, 1.0)] {
+        if options.single_frame && outset != 0.0 {
+            continue;
+        }
+        let (a, b) = (x(left), x(page.width - left));
+        let (top, bottom) = (top - outset, bottom + outset);
         rules.extend([
             ((a, top), (b, top), weight),
             ((a, bottom), (b, bottom), weight),
@@ -56,7 +69,7 @@ pub(super) fn frame(page: &Page, options: LayoutOptions, verso: bool) -> Frame {
     let width = (page.width - 99.0) / f32::from(options.columns);
     for i in 0..options.columns {
         let v = x(72.5 + width * f32::from(i));
-        rules.push(((v, 56.0), (v, page.height - 56.0), 0.45));
+        rules.push(((v, top), (v, bottom), 0.45));
     }
     let fish = |y: f32, sign: f32| {
         [
@@ -69,8 +82,18 @@ pub(super) fn frame(page: &Page, options: LayoutOptions, verso: bool) -> Frame {
     };
     Frame {
         rules,
-        fish: [fish(155.5, 1.0), fish(page.height - 155.5, -1.0)],
+        fish: if options.hide_fishtails {
+            Vec::new()
+        } else {
+            vec![fish(155.5, 1.0), fish(page.height - 155.5, -1.0)]
+        },
     }
+}
+
+pub(super) fn name_line(g: &Glyph) -> (Point, Point) {
+    // Leave an existing title or book wave on the left.
+    let x = g.x + if g.wave { 0.53 } else { -0.53 } * g.font_size;
+    ((x, g.y), (x, g.y + g.advance))
 }
 
 pub(super) fn wave(g: &Glyph) -> impl Iterator<Item = [Point; 4]> {

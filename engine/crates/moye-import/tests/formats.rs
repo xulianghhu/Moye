@@ -584,7 +584,19 @@ const OPF: (&str, &str) = (
     <spine><itemref idref="n"/><itemref idref="a"/><itemref idref="b"/></spine></package>"#,
 );
 
-fn opening_epub(label: &str, body: &str, extra_nav: &str) -> moye_model::Document {
+fn imported_layout(input: moye_import::ImportResult, options: LayoutOptions) -> LayoutSession {
+    LayoutSession::new_imported_with_notes(
+        input.document,
+        options,
+        true,
+        input.copyright_ranges,
+        input.s2t_applied,
+        input.note_anchors,
+    )
+    .unwrap()
+}
+
+fn opening_epub(label: &str, body: &str, extra_nav: &str) -> moye_import::ImportResult {
     let dir = tempdir().unwrap();
     let path = dir.path().join("山林集.epub");
     archive(
@@ -611,7 +623,7 @@ fn opening_epub(label: &str, body: &str, extra_nav: &str) -> moye_model::Documen
             ),
         ],
     );
-    import_file(&path).unwrap().document
+    import_file(&path).unwrap()
 }
 
 #[test]
@@ -636,13 +648,13 @@ fn epub_opening_title_notes_stay_in_the_work_and_out_of_the_printed_outline() {
             3,
         ),
     ] {
-        let document = opening_epub(label, body, "");
+        let input = opening_epub(label, body, "");
+        let document = &input.document;
         assert_eq!(document.blocks[0], Block::heading(1, heading));
         if note == 3 {
             assert_eq!(document.blocks[1], Block::paragraph("曉霧"));
         }
-        let mut layout =
-            LayoutSession::new_with_chapter_flow(document, Default::default(), true).unwrap();
+        let mut layout = imported_layout(input, Default::default());
         let outline = layout.outline();
         let entries: Vec<_> = outline
             .iter()
@@ -690,7 +702,7 @@ fn epub_opening_keeps_real_numbers_targets_and_sections() {
             &format!(r#"{head}{next}<aside id="n" role="doc-footnote">[3] 曲名。</aside>"#),
             nav,
         );
-        assert_eq!(book.blocks[1].kind, BlockKind::Heading, "{next}");
+        assert_eq!(book.document.blocks[1].kind, BlockKind::Heading, "{next}");
     }
     for (label, first, rest) in [
         ("山行(2)", "(2)", "<p>(2) 林下。</p>"),
@@ -706,8 +718,8 @@ fn epub_opening_keeps_real_numbers_targets_and_sections() {
         ),
     ] {
         let book = opening_epub(label, &format!("<h2>{first}</h2><h2>山行</h2>{rest}"), "");
-        assert_eq!(book.blocks[0], Block::heading(1, "(2)"));
-        assert_eq!(book.blocks[1], Block::heading(2, "山行"));
+        assert_eq!(book.document.blocks[0], Block::heading(1, "(2)"));
+        assert_eq!(book.document.blocks[1], Block::heading(2, "山行"));
     }
 }
 
@@ -981,6 +993,81 @@ fn epub_omits_whole_line_contents_links_but_keeps_prose_and_same_file_chapters()
             Block::paragraph("另见正文"),
         ]
     );
+}
+
+#[test]
+fn epub_verifies_a_dedicated_long_title_list_without_adding_fragment_headings() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("長題.epub");
+    let long = format!("{}。並記所見", "溪山雨後與友同遊".repeat(13));
+    let opf = r#"<package><manifest><item id="i" href="i"/><item id="a" href="a"/>
+        <item id="b" href="b"/><item id="n" href="n" media-type="application/x-dtbncx+xml"/></manifest>
+        <spine><itemref idref="i"/><itemref idref="a"/><itemref idref="b"/></spine>
+        <guide><reference type="toc" href="i"/></guide></package>"#;
+    let read = |more: &str, label: &str, href: &str| {
+        let index = format!(
+            r#"<html><head><title>目錄</title></head><body>
+            <ul><li><a href="./a#intro">引言</a><ol><li><a href="{href}"><span>{label}</span></a></li>
+            <li><a href="b#post">跋</a></li></ol></li></ul>{more}</body></html>"#
+        );
+        let ncx = format!(
+            r#"<ncx><navPoint><navLabel>目錄</navLabel><content src="i"/></navPoint>
+            <navPoint><navLabel>引言</navLabel><content src="a"/>
+            <navPoint><navLabel>{long}</navLabel><content src="b"/></navPoint>
+            <navPoint><navLabel>跋</navLabel><content src="b#post"/></navPoint></navPoint></ncx>"#
+        );
+        let work = format!(
+            r##"<html><body><h2 id="real">{long}<a id="r" href="#d"><sup>[1]</sup></a></h2>
+            <p>小序：雨霽。</p><p class="note"><a id="d" href="#r">[1]</a>題注。</p>
+            <h2 id="post">跋</h2><p>書末。</p></body></html>"##
+        );
+        archive(
+            &path,
+            &[
+                CONTAINER,
+                (OPF.0, opf),
+                ("OEBPS/n", &ncx),
+                ("OEBPS/i", &index),
+                (
+                    "OEBPS/a",
+                    r#"<html><body><h1 id="intro">引言</h1><p>凡例。</p></body></html>"#,
+                ),
+                ("OEBPS/b", &work),
+            ],
+        );
+        import_file(&path).unwrap()
+    };
+    let input = read("", &long, "b#real");
+    assert!(input.warnings.is_empty(), "{:?}", input.warnings);
+    let blocks = &input.document.blocks;
+    assert_eq!(blocks.len(), 7);
+    assert_eq!(blocks[0], Block::heading(1, "引言"));
+    assert_eq!(blocks[1], Block::paragraph("凡例。"));
+    assert_eq!(blocks[2], Block::heading(2, format!("{long}[1]")));
+    assert_eq!(blocks[3], Block::paragraph("小序：雨霽。"));
+    assert_eq!(blocks[5], Block::heading(2, "跋"));
+    let layout = imported_layout(input, Default::default());
+    assert_eq!(layout.note_pairs(), 1);
+    assert_eq!(layout.outline()[1].title, long);
+
+    for (more, label, href) in [
+        ("<p>同頁序文。</p>", long.as_str(), "b#real"),
+        ("同頁序文。", &long, "b#real"),
+        ("", "一段很長的正文。並不是篇名。", "b#real"),
+        ("", &long, "absent#real"),
+        ("", &long, "b#post"),
+    ] {
+        let mixed = read(more, label, href);
+        assert!(mixed.document.blocks.iter().any(|b| b.text == label));
+        if !more.is_empty() {
+            assert!(mixed.document.blocks.iter().any(|b| b.text == "同頁序文。"));
+        }
+        assert!(mixed
+            .document
+            .blocks
+            .iter()
+            .any(|b| b.text == format!("{long}[1]")));
+    }
 }
 
 #[test]
@@ -1275,13 +1362,12 @@ fn epub_keeps_verse_and_fixed_source_blocks_even_if_the_lines_recur_as_headings(
 #[test]
 fn epub_sentence_superscripts_pair_with_separate_footnotes() {
     let input = annotated_epub(
-        r##"<h1>溪橋記</h1><p>霧散。<a id="a" href="#x"><sup>[27]</sup></a>舟行。
-        「渡乎？」<sup><a id="b" href="#y">[28]</a></sup>答曰可。</p>"##,
-        r##"<p class="note"><a id="x" href="#a">[27]</a> ，舊渡。</p>
-        <aside role="doc-footnote"><p><a id="y" href="#b">[28]</a>異文。</p></aside>"##,
+        r#"<h1>溪橋記</h1><p>霧散。<a id="a" href="b#x"><sup>[27]</sup></a>舟行。
+        「渡乎？」<sup><a id="b" href="b#y">[28]</a></sup>答曰可。</p>"#,
+        r#"<p class="note"><a id="x" href="a#a">[27]</a> ，舊渡。</p>
+        <aside role="doc-footnote"><p><a id="y" href="a#b">[28]</a>異文。</p></aside>"#,
     );
-    let mut layout =
-        LayoutSession::new_with_chapter_flow(input.document, Default::default(), true).unwrap();
+    let mut layout = imported_layout(input, Default::default());
     let page = layout.page(0).unwrap();
     let links = layout.note_links(&page);
     assert_eq!(
@@ -1290,6 +1376,235 @@ fn epub_sentence_superscripts_pair_with_separate_footnotes() {
             .map(|l| (l.source.block, l.target.block, l.definition))
             .collect::<Vec<_>>(),
         [(1, 2, false), (1, 3, false), (2, 1, true), (3, 1, true)]
+    );
+}
+
+#[test]
+fn epub_reused_fragments_follow_each_spine_path_not_nearby_numbers() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("重號.epub");
+    archive(
+        &path,
+        &[
+            CONTAINER,
+            (
+                OPF.0,
+                r#"<package><manifest>
+        <item id="a" href="A/body%201"/><item id="b" href="B/body%201"/>
+        <item id="c" href="B/end"/><item id="d" href="A/end"/>
+        </manifest><spine><itemref idref="a"/><itemref idref="b"/>
+        <itemref idref="c"/><itemref idref="d"/></spine></package>"#,
+            ),
+            (
+                "OEBPS/A/body 1",
+                r#"<html><body><h1>㓆[9]<a id="ref"/> <a href="./end#n%31"><sup>[26]</sup></a></h1>
+        <p>[26]只是例句。</p></body></html>"#,
+            ),
+            (
+                "OEBPS/B/body 1",
+                r#"<html><body><h1>秋集</h1><p>　溪<span class="text-1">見《山志》</span>。
+        <sup><a id="ref" href="../B/end#n1">[26]</a></sup>雨。</p></body></html>"#,
+            ),
+            (
+                "OEBPS/B/end",
+                r#"<html><body><h1>附錄乙</h1>
+        <aside id="n1" role="doc-endnote"><p><a href="body%201#ref">[26]</a>乙說。</p></aside></body></html>"#,
+            ),
+            (
+                "OEBPS/A/end",
+                r#"<html><body><h1>附錄甲</h1>
+        <p class="note"><a name="n1"/><a href="body%201#ref">[26]</a>甲說。</p></body></html>"#,
+            ),
+        ],
+    );
+    let options = LayoutOptions {
+        traditional: true,
+        columns: 1,
+        punctuation: Punctuation::Vermilion,
+        ..Default::default()
+    };
+    let mut layout = imported_layout(import_file(&path).unwrap(), options);
+    assert_eq!(layout.source_document().blocks[0].text, "㓆[9] [26]");
+    assert_eq!(layout.note_pairs(), 2);
+    assert_eq!(layout.outline()[0].title, "𠗣[9]");
+    let first = layout.page(0).unwrap();
+    assert_eq!(layout.progress().ready_pages, 1);
+    assert_eq!(layout.rail(&first).0, "𠗣[9]");
+    assert_eq!(layout.note_links(&first)[0].target.block, 7);
+    let pages: Vec<_> = layout.pages().collect();
+    let mut positions = Vec::new();
+    for page in pages {
+        for link in layout.note_links(&page) {
+            let s = layout.source_range(link.source);
+            let t = layout.source_position(link.target);
+            positions.push((s.block, s.start, t.block, t.byte));
+            let glyphs: Vec<_> = page
+                .glyphs
+                .iter()
+                .filter(|g| {
+                    g.source.block == link.source.block
+                        && g.source.start >= link.source.start
+                        && g.source.end <= link.source.end
+                })
+                .collect();
+            assert_eq!(glyphs.len(), 4);
+            assert!(glyphs
+                .iter()
+                .all(|g| g.vermilion && !g.hidden && g.font_size < 15.0 && g.y == link.y));
+            assert!(glyphs.windows(2).all(|w| w[0].x < w[1].x));
+        }
+    }
+    let a = "㓆[9] ".len();
+    let b = "溪【見《山志》】。".len();
+    assert_eq!(
+        positions,
+        [(0, a, 7, 0), (3, b, 5, 0), (5, 0, 3, b), (7, 0, 0, a)]
+    );
+    layout
+        .reconfigure(LayoutOptions {
+            smart: false,
+            ..options
+        })
+        .unwrap();
+    assert_eq!(layout.note_pairs(), 0);
+    assert_eq!(layout.outline()[0].title, "𠗣[9] [26]");
+    layout.reconfigure(options).unwrap();
+    let last = layout
+        .locate_source(SourcePosition { block: 7, byte: 0 })
+        .unwrap();
+    layout.remove(last, None).unwrap();
+    assert_eq!(layout.note_pairs(), 1);
+    assert!(layout.outline()[0].title.ends_with("[26]"));
+    layout.undo().unwrap();
+    assert_eq!(layout.page(0).unwrap(), first);
+    assert_eq!(layout.note_pairs(), 2);
+}
+
+#[test]
+fn epub_semantics_and_local_text_can_coexist_but_bad_links_never_guess() {
+    let input = annotated_epub(
+        r##"<h1>行記[99]<a href="#d" role="doc-noteref">[1]</a></h1>
+        <aside role="doc-footnote" id="d">[1]異文。</aside>
+        <p>風起(1)。</p><p>(1)舊說。</p>
+        <h2>山<a id="r" href="#n"><sup>[2]</sup></a></h2>
+        <p class="note"><a id="n" href="#r">[2]</a>山名。</p>
+        <h2>圖<a href="https://example.invalid/#[3]">[3]</a><a href="#gone"><sup>[4]</sup></a>
+        <a id="u" href="#v">[5]</a><a href="#two" role="doc-noteref">[6]</a>
+        <a id="s" href="#z"><sup>[7]</sup></a><a href="#p"><sup>[08]</sup></a></h2>
+        <p>[3]索引。</p><p>[4]失效。</p><p><a id="v" href="#u">[5]</a>互見。</p>
+        <aside id="two" role="doc-footnote">[6]重號。</aside><span id="two"/>
+        <p class="note"><a id="z" href="#wrong">[7]</a>回鏈不符。</p>
+        <p class="note" id="p">[8]前導零不同。</p>
+        <p>甲<a href="#shared" role="doc-noteref">[9]</a>乙<a href="#shared" role="doc-noteref">[9]</a></p>
+        <aside id="shared" role="doc-footnote">[9]多引。</aside>"##,
+        "<p>尾聲。</p>",
+    );
+    let layout = imported_layout(input, Default::default());
+    let titles: Vec<_> = layout
+        .outline()
+        .into_iter()
+        .filter(|e| !e.bookmark_only)
+        .map(|e| e.title)
+        .collect();
+    assert_eq!(titles, ["行記[99]", "山", "圖[3][4][5][6][7][08]"]);
+    assert_eq!(layout.note_pairs(), 3);
+}
+
+#[test]
+fn epub_link_offsets_follow_hidden_blocks_partial_cuts_and_restore() {
+    let input = annotated_epub(
+        &format!(
+            r#"<p>留。</p><p>{}㓆<a id="r" href="b#n"><sup>[3]</sup></a>。</p>"#,
+            "山".repeat(42)
+        ),
+        r#"<h1>補記</h1><p class="note"><a id="n" href="a#r">[3]</a>字義。</p>"#,
+    );
+    let options = LayoutOptions {
+        columns: 1,
+        traditional: true,
+        omit_copyright: true,
+        ..Default::default()
+    };
+    let mut layout = LayoutSession::new_imported_with_notes(
+        input.document,
+        options,
+        true,
+        std::iter::once(0..1).collect(),
+        false,
+        input.note_anchors,
+    )
+    .unwrap();
+    let verify = |layout: &mut LayoutSession| {
+        let byte = layout.source_document().blocks[1].text.find("[3]").unwrap();
+        let original = SourcePosition { block: 1, byte };
+        let at = layout.locate_source(original).unwrap();
+        let page = layout.page(at).unwrap();
+        let link = layout.note_links(&page)[0];
+        assert_eq!(layout.source_range(link.source).start, byte);
+        assert_eq!(
+            layout.source_position(link.target),
+            SourcePosition { block: 3, byte: 0 }
+        );
+        let at = layout.locate(link.target).unwrap();
+        let end = layout.page(at).unwrap();
+        assert_eq!(
+            layout.source_position(layout.note_links(&end)[0].target),
+            original
+        );
+    };
+    verify(&mut layout);
+    layout.remove(0, Some(0)).unwrap();
+    verify(&mut layout);
+    layout
+        .reconfigure(LayoutOptions {
+            omit_copyright: false,
+            ..options
+        })
+        .unwrap();
+    layout.remove(0, None).unwrap();
+    assert_eq!(layout.note_pairs(), 1);
+    layout.restore().unwrap();
+    verify(&mut layout);
+}
+
+#[test]
+fn epub_reciprocal_labels_must_disambiguate_both_ends_after_contents_removal() {
+    let mut input = annotated_epub(
+        r##"<h1>目錄</h1><p>溪上</p><p>秋日</p>
+        <h1>溪上</h1><p>甲<sup><a id="r" href="#d">[1]</a></sup>。
+        乙<sup><a id="r" href="#d">[2]</a></sup>。</p>
+        <aside id="d" role="doc-footnote"><a href="#r">[2]</a>乙說。</aside>
+        <aside id="d" role="doc-footnote"><a href="#r">[1]</a>甲說。</aside>
+        <h1>秋日</h1><p>丙<a href="#dup" id="r3"><sup>[3]</sup></a>。</p>
+        <p class="note"><a id="dup" href="#r3">[3]</a>重。</p>
+        <p class="note"><a id="dup" href="#r3">[3]</a>重。</p>"##,
+        "<p>末。</p>",
+    );
+    assert_eq!(input.document.blocks[0].text, "溪上");
+    input.copyright_ranges.push(2..3);
+    let mut layout = imported_layout(input, Default::default());
+    let first = layout.page(0).unwrap();
+    let targets = layout
+        .note_links(&first)
+        .into_iter()
+        .filter(|l| !l.definition)
+        .map(|l| l.target.block)
+        .collect::<Vec<_>>();
+    assert_eq!(targets, [3, 2]);
+    assert_eq!(layout.note_pairs(), 2);
+    layout
+        .reconfigure(LayoutOptions {
+            omit_copyright: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(layout.note_pairs(), 1);
+    let first = layout.page(0).unwrap();
+    assert_eq!(
+        layout
+            .source_position(layout.note_links(&first)[0].target)
+            .block,
+        3
     );
 }
 
@@ -1347,8 +1662,7 @@ fn epub_restarted_superscripts_identify_notes_without_inventing_links() {
             Block::paragraph("另见正文。"),
         ]
     );
-    let mut layout =
-        LayoutSession::new_with_chapter_flow(input.document, Default::default(), true).unwrap();
+    let mut layout = imported_layout(input, Default::default());
     assert_eq!(layout.note_pairs(), 0);
     assert_eq!(layout.sample_pages().notes.unwrap().source.block, 2);
     assert_eq!(layout.outline()[1].block, 2);

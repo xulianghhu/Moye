@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show PointerDeviceKind;
 
@@ -16,6 +17,10 @@ import 'package:moye/src/panels.dart'
     show muted, noticeColor, progressColor, savedColor, seal;
 import 'package:moye/src/preferences.dart';
 import 'package:moye/src/reader.dart';
+import 'package:moye/src/scan.dart';
+import 'package:moye/src/scan_draft.dart';
+import 'package:moye/src/scan_image.dart';
+import 'package:moye/src/scan_zones.dart';
 import 'package:moye/src/sheet.dart';
 import 'package:moye/src/workbench.dart';
 import 'package:moye/src/workspace.dart';
@@ -142,6 +147,14 @@ Finder swatch(String label) => find.byWidgetPredicate(
   description: '样片 $label',
 );
 
+Future<void> openGroup(WidgetTester tester, String title) async {
+  final header = find.text(title);
+  await tester.ensureVisible(header);
+  await tester.pumpAndSettle();
+  await tester.tap(header);
+  await tester.pumpAndSettle();
+}
+
 Future<void> chooseFormat(WidgetTester tester, BookFormat format) async {
   await tester.tap(find.byType(PopupMenuButton<BookFormat>));
   await tester.pumpAndSettle();
@@ -150,6 +163,530 @@ Future<void> chooseFormat(WidgetTester tester, BookFormat format) async {
 }
 
 void main() {
+  test('分区按指定正文顺序归入双行夹注，遮罩不入稿，旧稿可恢复', () {
+    final gloss = ScanZone(
+      3,
+      const Rect.fromLTWH(.4, .2, .2, .6),
+      ZoneKind.gloss,
+      parentId: 1,
+    );
+    final plan = ScanPlan([
+      ScanZone(2, const Rect.fromLTWH(.2, .1, .1, .6), ZoneKind.body),
+      gloss,
+      ScanZone(1, const Rect.fromLTWH(.7, .1, .1, .6), ZoneKind.body),
+      ScanZone(4, const Rect.fromLTWH(.8, .1, .1, .6), ZoneKind.rail),
+      ScanZone(5, const Rect.fromLTWH(.1, .8, .3, .1), ZoneKind.figure),
+    ]);
+    expect(plan.gloss, [false, false, true, true]);
+    expect(plan.lanes[2].left, greaterThan(plan.lanes[3].left));
+    expect(plan.masks, hasLength(2));
+    final page = plan.compose(8, [
+      for (final s in ['先', '文', '右', '左'])
+        {'text': s, 'cells': 1, 'confidence': .5},
+    ]);
+    expect(page.text, '先\n文【右左】');
+    expect(page.at(4)!.parentId, 1);
+    expect(page.at(5)!.kind, ZoneKind.gloss);
+    page.previous = ScanPage(8)..text = '原先人工修订';
+    final restored = ScanPage.read(jsonDecode(jsonEncode(page)), 8);
+    expect(restored.previous!.text, '原先人工修订');
+    expect(restored.plan[1].parentId, 1);
+    gloss.parentId = 7;
+    expect(plan.validate, throwsFormatException);
+  });
+
+  testWidgets('手动画框并重画，分区识别预览不改旧稿', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(930, 665);
+    addTearDown(tester.view.reset);
+    final page = ScanPage(0)..text = '人工校正';
+    final png = await tester.runAsync(
+      () => rootBundle.load('assets/papers/xuan.png'),
+    );
+    ScanPlan? seen;
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Scaffold(
+          body: ZoneDialog(
+            page: page,
+            image: MemoryImage(Uint8List.sublistView(png!)),
+            size: const Size(1800, 1200),
+            read: (plan) async {
+              seen = plan;
+              return plan.compose(0, [
+                {'text': '重识结果', 'cells': 4, 'confidence': .75},
+              ]);
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final rect = tester.getRect(find.byType(InteractiveViewer));
+    Future<void> draw(String name, double x) async {
+      await tester.tap(find.text(name));
+      await tester.pump();
+      await tester.dragFrom(
+        rect.topLeft + Offset(x * rect.width, rect.height * .1),
+        Offset(rect.width * .12, rect.height * .7),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await draw('＋正文', .6);
+    await draw('重画', .5);
+    await draw('＋版心', .3);
+    await tester.tap(find.text('预览识别'));
+    await tester.pumpAndSettle();
+    expect(seen!.lanes.single.left, closeTo(.5, .01));
+    expect(seen!.masks.single.left, closeTo(.3, .01));
+    expect(find.text('替换本页并保留旧稿'), findsOneWidget);
+    expect(page.text, '人工校正');
+  });
+
+  test('疑栏成稿只映射保留文字，跳过空行和标题前缀并按 UTF-8 分段', () {
+    final skipped = ScanPage(1)
+      ..omitted = true
+      ..text = '不排';
+    final page = ScanPage(5)
+      ..recognize([
+        {
+          'text': '# 篇首',
+          'cells': 4,
+          'box': [.6, .1, .2, .8],
+          'confidence': 1.0,
+        },
+        {
+          'text': '𠀀甲乙',
+          'cells': 3,
+          'box': [.2, .1, .2, .8],
+          'confidence': .4,
+        },
+      ]);
+    page.edit('# 篇首𠀀甲乙');
+    page.edit('# 篇首𠀀甲\n\n乙');
+    final draft = ScanManuscript('试', [skipped, page]);
+    expect(draft.suspectColumns, [
+      (start: (block: 0, byte: 6), end: (block: 0, byte: 13)),
+      (start: (block: 1, byte: 0), end: (block: 1, byte: 3)),
+    ]);
+    page.columns.last.checked = true;
+    expect(ScanManuscript('试', [page]).suspectColumns, isEmpty);
+    page.edit('跨栏重写');
+    expect(ScanManuscript('试', [page]).suspectColumns, isEmpty);
+  });
+
+  test('书影锚点跟随段内增删换行，跨栏覆盖不猜位置', () {
+    final page = ScanPage(2)
+      ..recognize([
+        {
+          'text': '書𠀀',
+          'cells': 2,
+          'box': [.6, .1, .2, .8],
+          'confidence': .95,
+        },
+        {
+          'text': '左閒',
+          'cells': 3,
+          'box': [.2, .1, .2, .8],
+          'confidence': .5,
+        },
+      ]);
+    final first = page.columns.first;
+    final last = page.columns.last;
+    expect(first.suspect, isFalse);
+    expect(last.suspect, isTrue);
+    page.edit('書\n𠀀\n左閒');
+    expect(page.at(3), first);
+    expect(page.at(5), last);
+    page.edit('書\n𠀀左閒');
+    expect(page.at(4), last);
+    page.edit('書\n𠀀左欄');
+    final restored = ScanPage.read(jsonDecode(jsonEncode(page)), 2);
+    expect(restored.at(4)!.box, last.box);
+    expect(restored.at(4)!.original, '左閒');
+    restored.edit('新句');
+    expect(restored.at(0), isNull);
+    expect(restored.columns.every((c) => !c.linked && c.suspect), isTrue);
+  });
+
+  test('复读确认只改所选栏，增删补字后恢复坐标，拒绝过期或已确认的校稿', () {
+    final page = ScanPage(0)
+      ..recognize([
+        {
+          'text': '甲',
+          'cells': 1,
+          'box': [.6, .1, .2, .8],
+        },
+        {
+          'text': '甲',
+          'cells': 1,
+          'box': [.2, .1, .2, .8],
+        },
+      ]);
+    final first = page.columns.first..checked = true;
+    final last = page.columns.last;
+    page.edit('甲甲', active: first);
+    page.replaceReading(first, '甲', '甲𠀀');
+    expect(first.checked, isFalse);
+    expect(page.at(3), last);
+    expect(page.text, '甲𠀀甲');
+    expect(() => page.replaceReading(first, '甲', '丙'), throwsFormatException);
+    page.replaceReading(first, '甲𠀀', '甲');
+    expect(page.at(1), last);
+    page.reviewed = true;
+    expect(() => page.replaceReading(first, '甲', '乙'), throwsFormatException);
+    expect(page.text, '甲甲');
+  });
+
+  testWidgets('从队列选两份底本，按处取舍，另排副本并重开校记', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1080, 820);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(
+        const Manuscript(title: '溪記乙本', text: '# 溪記\n山青水遠，舟過橋。'),
+      );
+      await reader.openDraft(
+        const Manuscript(title: '溪記甲本', text: '# 溪記\n山清水遠，舟初過橋。'),
+      );
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    Future<void> menu(String item) async {
+      await tester.tap(find.byTooltip('更多操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(item));
+      await tester.pumpAndSettle();
+    }
+
+    await menu('两种底本对勘…');
+    await tester.tap(find.widgetWithText(ListTile, '溪記乙本'));
+    await settleReader(tester, reader);
+    expect(find.textContaining('第 1 / 2 处'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '排印校订副本'))
+          .onPressed,
+      isNull,
+    );
+    await tester.tap(find.text('取乙'));
+    await tester.enterText(find.byType(TextFormField), '从乙作青');
+    await tester.tap(find.byTooltip('下一处'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('甲多'), findsOneWidget);
+    await tester.tap(find.text('取甲'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('排印校订副本'));
+    await settleReader(tester, reader);
+    expect(reader.queue, hasLength(3));
+    expect(reader.draft!.text, '# 溪記\n山青水遠，舟初過橋。');
+    expect(reader.options.traditional, isFalse);
+    expect(reader.queue[1].draft!.text, contains('山清'));
+    expect(reader.collationNotes, contains('从乙作青'));
+    await menu('查看校记…');
+    expect(find.textContaining('按：从乙作青'), findsOneWidget);
+    expect(find.text('复制全部校记'), findsOneWidget);
+  });
+
+  testWidgets('从更多操作核查当前稿、按码点补排、定位第二处并高亮', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1000, 780);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(
+        const Manuscript(title: '石記', text: '山﨑。石﨑。□'),
+        preserveCharacters: true,
+      );
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('缺字与异体字清单…'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.runAsync(() async => reader.proofPage(reader.book!, 0));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('无可靠 OCR'), findsOneWidget);
+    expect(find.text('缺字 2 · 可补 2'), findsOneWidget);
+    await tester.tap(find.text('用其他内置字体补字'));
+    await settleReader(tester, reader);
+    expect(reader.publication.supplement, isTrue);
+    expect(find.text('已补 2 · 仍缺 0'), findsOneWidget);
+    await tester.tap(find.byTooltip('下一处').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('已补排'));
+    await settleReader(tester, reader);
+    expect(reader.part, BookPart.body);
+    expect(reader.proofTarget, (block: 0, byte: 12));
+    expect(reader.page!.supplement, isTrue);
+    expect(reader.draft!.text, '山﨑。石﨑。□');
+  });
+
+  testWidgets('书影按选页顺序校对：停止后续读不覆盖修改，失败页须手录或明确跳过', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(930, 665);
+    addTearDown(tester.view.reset);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final first = Completer<List<Json>>();
+    final reads = <int>[];
+    var closed = false;
+    late Directory library;
+    ScanDraft? resume;
+    var digest = 'original';
+    Future<void> waitFor(bool Function() ready) async {
+      for (var i = 0; i < 250; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        if (ready()) return;
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+      }
+      fail('等待校稿读写超时');
+    }
+
+    late Reader reader;
+    late Uint8List preview;
+    await tester.runAsync(() async {
+      reader = Reader(await startNativeEngine());
+      library = await Directory.systemTemp.createTemp('moye-scan-test-');
+      preview = Uint8List.sublistView(
+        await rootBundle.load('assets/papers/xuan.png'),
+      );
+    });
+    addTearDown(reader.dispose);
+    addTearDown(() => library.delete(recursive: true));
+    messenger.setMockMethodCallHandler(macDocuments, (call) async {
+      switch (call.method) {
+        case 'scanOpen':
+        case 'scanResume':
+          return {
+            'count': 6,
+            'digest': digest,
+            'bookmark': Uint8List.fromList([42]),
+          };
+        case 'scanPreview':
+          return {'data': preview, 'width': 90, 'height': 60};
+        case 'scanCompare':
+          final args = call.arguments as Map;
+          expect(args['index'], 1);
+          final right = args['column'] == 0;
+          expect(args['box'], [right ? .6 : .2, .1, closeTo(.2, .00001), .8]);
+          return {'data': preview, 'text': right ? '又𠀀' : '左邊欄'};
+        case 'scanRead':
+          reads.add(call.arguments as int);
+          if (reads.length == 1) return first.future;
+          if (reads.length == 2) {
+            throw PlatformException(code: 'scan', message: '未检出竖栏');
+          }
+          return <String>[];
+        case 'scanClose':
+          closed = true;
+          return null;
+        default:
+          throw MissingPluginException(call.method);
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(macDocuments, null));
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showDialog<void>(
+                context: context,
+                builder: (_) => ScanDialog(
+                  reader: reader,
+                  path: '/book/書影.pdf',
+                  library: library,
+                  draft: resume,
+                ),
+              ),
+              child: const Text('打开书影'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('打开书影'));
+    await tester.pumpAndSettle();
+    final input = find.byType(TextField).last;
+    await tester.enterText(input, '7');
+    await tester.tap(find.text('开始识别'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('页码超出范围'), findsOneWidget);
+    expect(reads, isEmpty);
+    await tester.enterText(input, '6,2-3,3');
+    await tester.tap(find.text('开始识别'));
+    await waitFor(() => reads.isNotEmpty);
+    await tester.tap(find.text('停止'));
+    first.complete([
+      {
+        'text': '右欄',
+        'cells': 2,
+        'box': [.6, .1, .2, .8],
+        'confidence': .95,
+      },
+      {
+        'text': '左閒',
+        'cells': 3,
+        'box': [.2, .1, .2, .8],
+        'confidence': .5,
+      },
+    ]);
+    await waitFor(() => find.text('继续识别').evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    expect(reads, [1]);
+    expect(tester.widget<TextField>(input).controller!.text, '右欄\n左閒');
+    await tester.tap(find.text('下一疑栏 · 1'));
+    await tester.pump();
+    expect(
+      tester
+          .widget<TextField>(input)
+          .controller!
+          .selection
+          .textInside('右欄\n左閒'),
+      '左閒',
+    );
+    final image = find.byType(ScanImage);
+    expect(tester.widget<ScanImage>(image).active!.original, '左閒');
+    final rect = tester.getRect(image);
+    await tester.tapAt(rect.center + Offset(rect.width * .2, 0));
+    await tester.pump();
+    expect(
+      tester
+          .widget<TextField>(input)
+          .controller!
+          .selection
+          .textInside('右欄\n左閒'),
+      '右欄',
+    );
+    final body = tester.widget<TextField>(input).controller!;
+    await tester.tap(find.text('原图复读'));
+    await tester.pumpAndSettle();
+    expect(body.text, '右欄\n左閒');
+    await tester.tap(find.text('2 · 欄 → 𠀀'));
+    await tester.pump();
+    expect(body.text, '右欄\n左閒');
+    await tester.tap(find.text('替换所选字'));
+    await tester.pumpAndSettle();
+    expect(body.text, '右𠀀\n左閒');
+    expect(body.selection.textInside(body.text), '右𠀀');
+    await tester.tap(find.text('撤回复读'));
+    await tester.pumpAndSettle();
+    expect(body.text, '右欄\n左閒');
+    tester.widget<TextField>(input).controller!.selection =
+        const TextSelection.collapsed(offset: 4);
+    await tester.pump();
+    expect(tester.widget<ScanImage>(image).active!.original, '左閒');
+    await tester.enterText(input, '右欄\n左欄');
+    await tester.pump();
+    await tester.tap(find.text('原图复读'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('不覆盖手改'), findsOneWidget);
+    expect(find.text('替换整栏'), findsNothing);
+    await tester.tap(find.text('保留校稿'));
+    await tester.pumpAndSettle();
+    expect(body.text, '右欄\n左欄');
+    await tester.tap(find.byTooltip('保存并关闭'));
+    await waitFor(() => closed);
+    await tester.pumpAndSettle();
+    resume = await tester.runAsync(
+      () async => ScanDraft.read((await ScanDraft.list(library)).single),
+    );
+    expect(resume!.processed, 1);
+    expect(resume.selection.label, '2-3, 6');
+    digest = 'changed';
+    await tester.tap(find.text('打开书影'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('原书已变动'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭校对'));
+    await tester.pumpAndSettle();
+    digest = 'original';
+    closed = false;
+    await tester.tap(find.text('打开书影'));
+    await waitFor(() => find.text('继续识别').evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(input).controller!.text, '右欄\n左欄');
+    await tester.tap(find.text('继续识别'));
+    await waitFor(() => find.text('加入排印队列').evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    expect(reads, [1, 2, 5]);
+    expect(tester.widget<TextField>(input).controller!.text, '右欄\n左欄');
+    await tester.enterText(input, '右𠀀欄\n左欄');
+    await tester.enterText(input, '右𠀀欄左欄');
+    await tester.tap(find.text('确认本页'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第 3 页：未检出竖栏'), findsOneWidget);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '加入排印队列'))
+          .onPressed,
+      isNull,
+    );
+    await tester.enterText(input, '手录万里');
+    await tester.pump();
+    await tester.tap(find.text('确认本页'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第 6 页：没有读到文字'), findsOneWidget);
+    await tester.tap(find.text('跳过失败页'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('加入排印队列'));
+    await waitFor(() => closed);
+    await settleReader(tester, reader);
+    expect(closed, isTrue);
+    expect(reader.draft!.text, '右𠀀欄左欄\n手录万里');
+    expect(reader.options.traditional, isFalse);
+    expect(reader.page!.sourceText, contains('手录万里'));
+    expect(reader.suspectColumns, [
+      (start: (block: 0, byte: 10), end: (block: 0, byte: 16)),
+    ]);
+    final fonts = await tester.runAsync(BookFonts.load);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts!),
+      ),
+    );
+    await settleReader(tester, reader);
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('缺字与异体字清单…'));
+    await waitFor(() => find.textContaining('仅定位栏首').evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('仅定位栏首'));
+    await settleReader(tester, reader);
+    expect(reader.proofTarget, (block: 0, byte: 10));
+    expect(
+      reader.page!.glyphs
+          .firstWhere((g) => g.source == reader.proofTarget)
+          .text,
+      '左',
+    );
+    await tester.runAsync(() => reader.remove(0));
+    expect(reader.failed, isFalse, reason: reader.message);
+    expect(reader.suspectColumns, isNull);
+  });
+
   testWidgets('左栏原地展开配置，键盘可改格式；全稿被过滤时能关闭过滤并重试', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(900, 610);
@@ -195,12 +732,25 @@ void main() {
       tester.getSize(queue).height,
       inInclusiveRange(100, size.height - 1),
     );
+    expect(find.text('古籍版式模板…'), findsOneWidget);
+    expect(find.text('专名直线…'), findsNothing);
+    await openGroup(tester, '篇题与标记');
+    expect(find.text('专名直线…').hitTestable(), findsOneWidget);
+    expect(find.text('宋刻疏朗'), findsNothing);
+    await openGroup(tester, '篇题与标记');
+    expect(find.text('篇题波浪线'), findsNothing);
+    await openGroup(tester, '文稿处理');
     expect(tester.widgetList<Switch>(find.byType(Switch)).map((s) => s.value), [
       true,
       true,
       true,
-      true,
     ]);
+    await activateByTab(tester, find.text('无背景'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+    expect(swatch('青山笺').hitTestable(), findsOneWidget);
+    expect(swatch('自定义').hitTestable(), findsOneWidget);
+    expect(find.text('智能排版'), findsNothing);
     await tester.ensureVisible(find.text('恢复默认排版'));
     await tester.pumpAndSettle();
     expect(find.text('恢复默认排版').hitTestable(), findsOneWidget);
@@ -395,6 +945,7 @@ void main() {
     }
 
     await tap(find.text('更多配置'));
+    await openGroup(tester, '文稿处理');
     final toggle = find.descendant(
       of: find.byWidgetPredicate(
         (w) => w is Semantics && w.properties.label == '简转繁',
@@ -474,6 +1025,7 @@ void main() {
     }
 
     await tap(find.text('更多配置'));
+    await openGroup(tester, '文稿处理');
     final toggle = find.descendant(
       of: find.byWidgetPredicate(
         (w) => w is Semantics && w.properties.label == '移除版权页',
@@ -562,7 +1114,10 @@ void main() {
 
     final more = find.text('更多配置');
     summary('玄金', '无背景');
-    await tap(more);
+    await tap(find.byType(PaletteChip).first);
+    expect(swatch('松墨').hitTestable(), findsOneWidget);
+    expect(swatch('青山笺').hitTestable(), findsOneWidget);
+    expect(find.text('古籍版式模板…'), findsNothing);
     expect(
       find.descendant(
         of: find.byType(PaletteSwatch),
@@ -604,8 +1159,215 @@ void main() {
     await tap(more);
     await tap(find.byType(Switch).last);
     summary('无封面', '青山笺');
+    expect(find.text('封面配色'), findsNothing);
+    await tap(more);
+    await tap(find.text('青山笺'));
+    expect(swatch('玉版宣').hitTestable(), findsOneWidget);
+    await tap(swatch('玉版宣'));
+    summary('无封面', '玉版宣');
+    await tester.runAsync(() => reader.select(reader.queue.first));
+    await settleReader(tester, reader);
+    summary('玄金', '无背景');
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+    await tester.runAsync(() => reader.select(reader.queue.last));
+    await settleReader(tester, reader);
+    summary('无封面', '玉版宣');
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
     await tap(find.text('恢复默认排版'));
     summary('玄金', '无背景');
+    final ordinary = reader.selected!;
+    await tester.runAsync(() async {
+      final root = await Directory.systemTemp.createTemp('moye-sidebar-book-');
+      addTearDown(() => root.delete(recursive: true));
+      final file = await writeTestEdition(
+        File.fromUri(root.uri.resolve('原版.pdf')),
+      );
+      await reader.openFile(file.path);
+    });
+    await settleReader(tester, reader);
+    expect(find.text('书页背景'), findsNothing);
+    expect(find.text('文字排版'), findsNothing);
+    expect(swatch('玄金').hitTestable(), findsOneWidget);
+    await tester.runAsync(() => reader.select(ordinary));
+    await settleReader(tester, reader);
+    expect(find.text('封面与纸张'), findsOneWidget);
+    expect(swatch('无背景').hitTestable(), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('文字排版小样只套本稿，反映微调和换书；默认小样不重置题签及文字处理', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1034, 745);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(const Manuscript(title: '甲', text: '原稿。'));
+      await reader.openDraft(const Manuscript(title: '乙', text: '# 秋夜\n云桥。'));
+      await reader.configure(
+        const LayoutOptions(traditional: false, omitCopyright: false),
+      );
+      await reader.setStyle(defaultStyle.withColor(CoverScheme.indigo));
+      await reader.setSlip(title: '校本', author: '');
+      reader.setFormat(BookFormat.epub);
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    Future<void> tap(Finder finder) async {
+      await tester.ensureVisible(finder);
+      await tester.pumpAndSettle();
+      await tester.tap(finder);
+      await settleReader(tester, reader);
+    }
+
+    const samples = ['默认排版', '宋刻疏朗', '明刻密行', '诗词别集'];
+    void selected(String? label) {
+      for (final name in samples) {
+        expect(
+          tester.getSemantics(find.text(name)),
+          isSemantics(
+            isButton: true,
+            isSelected: name == label,
+            hasTapAction: true,
+          ),
+          reason: name,
+        );
+      }
+    }
+
+    expect(find.text('默认排版'), findsNothing);
+    await tap(find.text('更多配置'));
+    selected('默认排版');
+    await activateByTab(tester, find.text('宋刻疏朗'));
+    await settleReader(tester, reader);
+    selected('宋刻疏朗');
+    expect(reader.part, BookPart.body);
+    expect(reader.page!.face, BodyFace.serif);
+    expect(reader.page!.paper, BodyPaper.xuan);
+    expect(reader.options.columns, 9);
+    await tap(find.byTooltip('减小正文字号'));
+    selected(null);
+    await tap(find.text('明刻密行'));
+    expect(reader.options.columns, 14);
+    expect(find.text('白文无标点'), findsNothing);
+    final dense = reader.options;
+    final publication = reader.publication;
+    await tap(find.text('白文'));
+    expect(
+      reader.options.toJson(),
+      dense.copyWith(punctuation: Punctuation.plain).toJson(),
+    );
+    expect(reader.publication.toJson(), publication.toJson());
+    expect(reader.page!.glyphs.last.hidden, isTrue);
+    expect(reader.page!.sourceText, '秋夜\n云桥。');
+    expect(
+      tester.getSemantics(find.text('白文')),
+      isSemantics(label: '白文无标点', isSelected: true, isButton: true),
+    );
+    await tap(find.byTooltip('放大预览'));
+    await tap(find.byType(PopupMenuButton<Punctuation>));
+    await tap(find.text('朱色句读').last);
+    expect(reader.options.toJson(), dense.toJson());
+    expect(reader.page!.glyphs.last.hidden, isFalse);
+    await tap(find.byType(PopupMenuButton<Punctuation>));
+    await tap(find.text('白文无标点').last);
+    await tap(find.text('完成'));
+    expect(reader.options.punctuation, Punctuation.plain);
+    expect(reader.publication.toJson(), publication.toJson());
+    await tap(find.text('诗词别集'));
+    expect(reader.page!.paper, BodyPaper.qingshan);
+    await tester.runAsync(() => reader.select(reader.queue.first));
+    await settleReader(tester, reader);
+    selected('默认排版');
+    await tester.runAsync(() => reader.select(reader.queue.last));
+    await settleReader(tester, reader);
+    selected('诗词别集');
+    await tap(find.text('默认排版'));
+    selected('默认排版');
+    expect(reader.options.columns, 11);
+    expect(reader.options.fontSize, 29.5);
+    expect(reader.options.traditional, isFalse);
+    expect(reader.options.omitCopyright, isFalse);
+    expect(reader.page!.sourceText, '秋夜\n云桥。');
+    expect(reader.publication.title, '校本');
+    expect(reader.publication.style.scheme, CoverScheme.indigo);
+    expect(reader.format, BookFormat.epub);
+    await tap(find.text('古籍版式模板…'));
+    expect(find.text('保存为我的模板…'), findsOneWidget);
+    await tap(find.text('关闭'));
+    await openGroup(tester, '篇题与标记');
+    await tap(find.text('篇题波浪线'));
+    expect(reader.page!.glyphs.first.wave, isTrue);
+    expect(find.text('篇题波浪线已开'), findsOneWidget);
+    expect(find.text('默认排版'), findsNothing);
+    await openGroup(tester, '文字排版');
+    selected(null);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('紧凑桌面长队列和放大文字下，组合直达小样，不挤掉当前稿和生成按钮', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 610);
+    addTearDown(tester.view.reset);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      for (var i = 1; i <= 12; i++) {
+        await reader.openDraft(Manuscript(title: '讀本第$i冊', text: '校樣。'));
+      }
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    final save = find.text(reader.generateLabel);
+    final frame = tester.getRect(save);
+    await tester.tap(find.text('更多配置'));
+    await tester.pumpAndSettle();
+    expect(find.text('文字排版').hitTestable(), findsOneWidget);
+    const samples = ['默认排版', '宋刻疏朗', '明刻密行', '诗词别集'];
+    for (final name in samples) {
+      final label = find.text(name);
+      expect(label.hitTestable(), findsOneWidget);
+      expect(
+        tester.renderObject<RenderParagraph>(label).didExceedMaxLines,
+        isFalse,
+      );
+    }
+    await tester.ensureVisible(find.text('恢复默认排版'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('无背景'));
+    await tester.pumpAndSettle();
+    expect(find.text('默认排版'), findsNothing);
+    expect(find.text('封面与纸张').hitTestable(), findsOneWidget);
+    expect(swatch('玄金').hitTestable(), findsOneWidget);
+    expect(swatch('青山笺').hitTestable(), findsOneWidget);
+    await tester.tap(swatch('青山笺'));
+    await settleReader(tester, reader);
+    expect(reader.page!.paper, BodyPaper.qingshan);
+    expect(find.text('讀本第12冊').hitTestable(), findsWidgets);
+    expect(
+      tester.getSize(find.byType(DocumentQueue)).height,
+      greaterThanOrEqualTo(100),
+    );
+    expect(save.hitTestable(), findsOneWidget);
+    expect(tester.getRect(save), frame);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(reader.shutdown);
   });
@@ -644,7 +1406,11 @@ void main() {
     );
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer();
-    for (final (short, full) in [('原样', '原有样式'), ('朱点', '朱色句读')]) {
+    for (final (short, full) in [
+      ('原样', '原有样式'),
+      ('朱点', '朱色句读'),
+      ('白文', '白文无标点'),
+    ]) {
       final option = find.text(short);
       expect(
         tester.getSemantics(option),
@@ -677,6 +1443,7 @@ void main() {
     void checkStackedChoices() {
       expect(find.text('朱点'), findsNothing);
       expect(find.text('朱色句读'), findsOneWidget);
+      expect(find.text('白文无标点'), findsOneWidget);
       expect(
         tester.getRect(find.text('完整版心')).top,
         greaterThan(tester.getRect(find.text('原有样式')).bottom),
@@ -753,6 +1520,8 @@ void main() {
       expect(rows, hasLength(8 ~/ columns));
     }
 
+    await tester.tap(find.text('玄金'));
+    await tester.pumpAndSettle();
     await checkLabels(8);
 
     Future<void> choose(
@@ -794,6 +1563,14 @@ void main() {
     await tester.tap(find.byTooltip('排版设置'));
     await tester.pumpAndSettle();
     checkStackedChoices();
+    await tester.ensureVisible(find.text('白文无标点'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('白文无标点'));
+    await settleReader(tester, reader);
+    expect(reader.options.punctuation, Punctuation.plain);
+    expect(reader.page!.paper, BodyPaper.sajin);
+    await tester.tap(find.text('朱色句读'));
+    await settleReader(tester, reader);
     expect(
       tester.getSize(find.widgetWithText(TextButton, '半边版心')).height,
       greaterThanOrEqualTo(44),
@@ -946,7 +1723,7 @@ void main() {
       await settleReader(tester, reader);
     }
 
-    await tap(find.text('更多配置'));
+    await tap(find.text('无背景'));
     for (final choice in CoverScheme.values) {
       await tap(swatch(choice.label));
       final cover = reader.visiblePage!.cover!;
@@ -1066,7 +1843,11 @@ void main() {
     }
 
     expect(find.text('墨叶成书 · 仅调整封面'), findsOneWidget);
-    await tap(find.text('更多配置'));
+    await tap(find.text('玄金'));
+    expect(find.text('文字排版'), findsNothing);
+    expect(find.text('篇题与标记'), findsNothing);
+    expect(find.text('文稿处理'), findsNothing);
+    expect(find.text('恢复默认封面'), findsOneWidget);
     expect(find.text('封面配色'), findsOneWidget);
     expect(find.text('书页背景'), findsNothing);
     expect(swatch('玉版宣'), findsNothing);
@@ -1424,6 +2205,78 @@ void main() {
     await settleReader(tester, reader);
     expect(view().partner, isNull);
     expect(view().painter.page.index, 2);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('窄窗独立设置线装叶数和牌记，打印只用当前文稿并保留预览', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 680);
+    addTearDown(tester.view.reset);
+    late Directory folder;
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      folder = await Directory.systemTemp.createTemp('moye-binding-');
+      addTearDown(() => folder.delete(recursive: true));
+      reader = Reader(await startNativeEngine());
+      fonts = await BookFonts.load();
+      await reader.openDraft(
+        const Manuscript(title: '試印', text: '# 卷上\n松風﨑。\n# 卷下\n潮聲。'),
+        preserveCharacters: true,
+      );
+      await reader.setSupplement(true);
+      await reader.chooseOutput(folder);
+      await reader.export(fonts, BookFormat.epub, Rect.zero);
+      await File.fromUri(folder.uri.resolve('試印 · 线装 A3.pdf'))
+          .writeAsString('旧成品');
+    });
+    addTearDown(reader.dispose);
+    final page = reader.visiblePage;
+    final saved = reader.selected!.lastSaved;
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    Future<void> tap(String text) async {
+      final label = find.text(text);
+      await tester.ensureVisible(label);
+      await tester.pumpAndSettle();
+      await tester.tap(label);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tap('分册与线装打印…');
+    await tap('A3 → A4');
+    await tap('按厚度');
+    await tap('每册末附牌记（另占一叶）');
+    final field = find.byType(TextFormField);
+    await tester.enterText(field, '3');
+    await tester.pumpAndSettle();
+    final save = find.widgetWithText(FilledButton, '生成线装 PDF');
+    expect(tester.widget<FilledButton>(save).onPressed, isNull);
+    await tester.enterText(field, '4');
+    await tester.pumpAndSettle();
+    await tester.tap(save);
+    await settleReader(tester, reader);
+    expect(reader.message, contains('2 册，共 8 叶'));
+    expect(reader.message, contains('按原码点补排 1 种汉字：﨑'));
+    expect(reader.visiblePage, same(page));
+    expect(reader.format, BookFormat.epub);
+    expect(reader.selected!.lastSaved, saved);
+    expect(reader.remaining, 0);
+    await tester.runAsync(() async {
+      expect(
+        await File.fromUri(folder.uri.resolve('試印 · 线装 A3.pdf')).readAsString(),
+        '旧成品',
+      );
+      final pdf = File.fromUri(folder.uri.resolve('試印 · 线装 A3 (2).pdf'));
+      expect(await pdf.length(), greaterThan(0));
+    });
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(reader.shutdown);
   });
@@ -1868,12 +2721,23 @@ void main() {
     expect(reader.page, isNull);
     expect(find.byType(BookViewport), findsNothing);
     expect(find.text('确认删除…'), findsNothing);
-    for (final target in [find.text('原样'), find.text('完整'), swatch('青山笺')]) {
+    for (final target in [
+      find.text('原样'),
+      find.text('完整'),
+      find.text('宋刻疏朗'),
+    ]) {
       expect(
         tester.getSemantics(target),
         isSemantics(isEnabled: false, hasTapAction: false),
       );
     }
+    await tester.tap(find.text('无背景'));
+    await tester.pump();
+    await tester.pump();
+    expect(
+      tester.getSemantics(swatch('青山笺')),
+      isSemantics(isEnabled: false, hasTapAction: false),
+    );
     engine.resume.complete();
     await settleReader(tester, reader);
     expect(reader.page!.sourceText, '卷首\n校樣二');
@@ -2615,7 +3479,7 @@ void main() {
         .widget<SelectableText>(find.byType(SelectableText))
         .data!;
     expect(details, contains('U+1F33F'));
-    expect(details, contains('本页有 1 种'));
+    expect(details, contains('本页字库缺少 1 种字形，已用方框标示'));
     await tester.tap(find.text('好'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('目录'));

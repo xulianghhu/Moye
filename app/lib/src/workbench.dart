@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'files.dart';
 import 'panels.dart';
 import 'reader.dart';
+import 'scan.dart';
 
 class DocumentHeader extends StatelessWidget {
   const DocumentHeader({
@@ -53,13 +54,17 @@ class DocumentHeader extends StatelessWidget {
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(height: 3),
-              Text(
-                subtitle,
-                style: detail,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
+              if (touch ||
+                  mobile ||
+                  MediaQuery.textScalerOf(context).scale(13) <= 16) ...[
+                const SizedBox(height: 3),
+                Text(
+                  subtitle,
+                  style: detail,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
             ],
           ),
         ),
@@ -331,6 +336,13 @@ class _DocumentQueueState extends State<DocumentQueue> {
 
   Widget _queuePanel(BuildContext context, BoxConstraints box) {
     final queue = reader.queue;
+    final compactFolder =
+        !inSheet && MediaQuery.textScalerOf(context).scale(13) > 16;
+    void addFolder() {
+      if (inSheet) Navigator.pop(context);
+      reader.openFolder();
+    }
+
     if (!reader.exporting || reader.running != null) {
       _follow(reader.running ?? reader.selected, box.maxHeight);
     }
@@ -349,18 +361,33 @@ class _DocumentQueueState extends State<DocumentQueue> {
               child: Text('${queue.length}', style: detail),
             ),
             const Spacer(),
-            if (!mobile)
+            if (Platform.isMacOS && !inSheet)
               TextButton.icon(
-                style: compactButton(touch: inSheet),
-                onPressed: reader.busy
-                    ? null
-                    : () {
-                        if (inSheet) Navigator.pop(context);
-                        reader.openFolder();
-                      },
-                icon: const Icon(Icons.create_new_folder_outlined, size: 16),
-                label: const Text('添加文件夹'),
+                style: compactButton(),
+                onPressed: reader.busy ? null : () => openScan(context, reader),
+                icon: const Icon(Icons.document_scanner_outlined, size: 16),
+                label: const Text('古籍 OCR'),
               ),
+            if (!mobile)
+              if (compactFolder)
+                Tooltip(
+                  message: '添加文件夹',
+                  child: TextButton(
+                    style: compactButton(),
+                    onPressed: reader.busy ? null : addFolder,
+                    child: const Icon(
+                      Icons.create_new_folder_outlined,
+                      size: 18,
+                    ),
+                  ),
+                )
+              else
+                TextButton.icon(
+                  style: compactButton(touch: inSheet),
+                  onPressed: reader.busy ? null : addFolder,
+                  icon: const Icon(Icons.create_new_folder_outlined, size: 16),
+                  label: const Text('添加文件夹'),
+                ),
             const SizedBox(width: 8),
             TextButton(
               style: compactButton(color: muted, touch: inSheet),
@@ -615,7 +642,16 @@ class OutputDestination extends StatelessWidget {
       height: 32,
       child: Row(
         children: [
-          const SizedBox(width: 50, child: Text('保存到', style: fieldLabel)),
+          if (mobile)
+            const SizedBox(width: 50, child: Text('保存到', style: fieldLabel))
+          else
+            ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 50),
+              child: const Padding(
+                padding: EdgeInsets.only(right: 8),
+                child: Text('保存到', style: fieldLabel),
+              ),
+            ),
           if (folder == null) ...[
             const Icon(Icons.folder_outlined, size: 16, color: pine),
             const SizedBox(width: 8),
@@ -661,8 +697,10 @@ class OutputPanel extends StatelessWidget {
       children: [
         const Divider(),
         OutputDestination(reader: reader),
-        SizedBox(
-          height: 42,
+        ConstrainedBox(
+          constraints: mobile
+              ? const BoxConstraints.tightFor(height: 42)
+              : const BoxConstraints(minHeight: 42),
           child: Row(
             children: [
               Expanded(

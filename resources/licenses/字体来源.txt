@@ -1,4 +1,4 @@
-墨叶 1.6.1 字体来源和授权
+墨叶 1.6.2 字体来源和授权
 
 源码仓库中，应用字库位于 resources/fonts/，许可及本说明位于 resources/licenses/，制备脚本位于 tools/。
 InkStops 为墨叶自绘的三个竖排句读符号（句号、逗号、顿号），仅用于字体回退测试，见 tests/fixtures/InkStops.ttf 和 tools/stops.py。

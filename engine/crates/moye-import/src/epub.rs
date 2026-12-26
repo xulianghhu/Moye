@@ -1,3 +1,5 @@
+mod notes;
+
 use crate::archive::{attr, parse, text, Archive};
 use crate::{contents, copyright, is_contents_title, trim, Book, ImportError, Result, Unit};
 use flate2::Crc;
@@ -305,10 +307,46 @@ fn looks_like_prose(s: &str) -> bool {
     s.contains(['。', '！', '？', '；']) || s.chars().nth(48).is_some()
 }
 
+// A dedicated list can contain titles as long as prose. Require independent
+// navigation for every row; never relax the prose guard on a mixed page.
+fn verified_list<'a, 'input: 'a>(
+    body: Node<'a, 'input>,
+    rows: impl Iterator<Item = Node<'a, 'input>>,
+    mut skip: HashSet<NodeId>,
+    path: &str,
+    spine: &HashMap<&str, usize>,
+    toc: &Navigation,
+) -> Option<HashSet<NodeId>> {
+    let mut seen = HashSet::new();
+    for row in rows {
+        let link = whole_link(row)?;
+        let (file, fragment) = resolve(path, attr(link, "href")?).ok()?;
+        if file == path || !spine.contains_key(file.as_str()) {
+            return None;
+        }
+        let targets = toc.get(&file)?;
+        // NCX may name the entire chapter while the printed list names its
+        // opening anchor. Reuse that entry, including its original depth.
+        let (key, heading) = targets
+            .get_key_value(&fragment)
+            .or_else(|| targets.get_key_value(""))?;
+        if trim(&text(link)) != heading.title || !seen.insert((file, key)) {
+            return None;
+        }
+        skip.insert(link.id());
+    }
+    let pure = seen.len() >= 2
+        && body.descendants().filter(|n| n.is_text()).all(|n| {
+            trim(n.text().unwrap_or_default()).is_empty()
+                || n.ancestors().take(97).any(|p| skip.contains(&p.id()))
+        });
+    pure.then_some(skip)
+}
+
 fn linked_contents(
     body: Node<'_, '_>,
     path: &str,
-    spine: &HashSet<&str>,
+    spine: &HashMap<&str, usize>,
     guide: bool,
     toc: &mut Navigation,
     book_title: &str,
@@ -345,6 +383,12 @@ fn linked_contents(
     while let Some(row) = rows.next_if(|n| captioned(&text(*n))) {
         skip.insert(row.id());
     }
+    if let Some(verified) = verified_list(body, rows.clone(), skip.clone(), path, spine, toc) {
+        if let Some(targets) = toc.get_mut(path) {
+            targets.retain(|key, heading| !key.is_empty() || !captioned(&heading.title));
+        }
+        return verified;
+    }
     let mut anchors = None;
     let mut links = Vec::new();
     let mut level = 1;
@@ -365,7 +409,7 @@ fn linked_contents(
         };
         let label = text(link);
         let title = trim(&label);
-        if !spine.contains(file.as_str())
+        if !spine.contains_key(file.as_str())
             || title.is_empty()
             || looks_like_prose(title)
             || title.ends_with(['.', '!', '?', ';'])
@@ -495,19 +539,7 @@ fn opening_title(body: Node<'_, '_>, label: &str, blocks: &mut Vec<Block>, start
     {
         return;
     }
-    let marker = |s: &str| {
-        let Some((first, last)) = s.chars().next().zip(s.chars().last()) else {
-            return false;
-        };
-        if !matches!(
-            (first, last),
-            ('(', ')') | ('（', '）') | ('[', ']') | ('［', '］') | ('〔', '〕') | ('【', '】')
-        ) {
-            return false;
-        }
-        let digits = &s[first.len_utf8()..s.len() - last.len_utf8()];
-        (1..=3).contains(&digits.len()) && digits.bytes().all(|c| c.is_ascii_digit())
-    };
+    let marker = |s: &str| moye_model::note_markers(s).next() == Some(0..s.len());
     let definition = |s: &str| {
         let mut hits = rest
             .iter()
@@ -726,7 +758,7 @@ impl InlineReferences {
         }
     }
 
-    fn finish(&mut self, book: &mut Book) -> Result<()> {
+    fn finish(&mut self, book: &mut Book, links: &mut notes::ChapterLinks<'_>) -> Result<()> {
         if !self.confirmed {
             self.pending.retain(|(_, _, explicit)| *explicit);
         }
@@ -748,6 +780,7 @@ impl InlineReferences {
             }
             marked.push_str(&text[copied..]);
             book.document.blocks[block].text = marked;
+            links.glosses(block, spans);
         }
         self.pending.clear();
         self.confirmed = false;
@@ -773,6 +806,7 @@ struct Chapter<'a> {
     next: Option<Heading>,
     line: String,
     notes: NoteRun,
+    links: notes::ChapterLinks<'a>,
     references: InlineReferences,
     stylesheet: bool,
     commentary: bool,
@@ -813,7 +847,7 @@ impl Chapter<'_> {
         let blocks = &mut self.book.document.blocks[first..];
         let name = node.tag_name().name();
         if blocks.iter().any(|b| b.level != 0) || matches!(name, "section" | "article" | "hr") {
-            self.references.finish(self.book)?;
+            self.references.finish(self.book, &mut self.links)?;
             self.commentary = matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
                 && attr(node, "class").is_some_and(|c| c.starts_with("heading-0"));
         } else if self.commentary && commentary_container(node) {
@@ -888,7 +922,7 @@ impl Chapter<'_> {
             let mut level = style.level;
             if let Some(target) = self.next.take() {
                 if level == 0 && !s.starts_with(&target.title) && looks_like_prose(s) {
-                    self.references.finish(self.book)?;
+                    self.references.finish(self.book, &mut self.links)?;
                     self.book
                         .append(&target.title, target.level, BlockKind::Paragraph)?;
                 } else {
@@ -898,6 +932,7 @@ impl Chapter<'_> {
             let first = self.book.document.blocks.len();
             self.book.append(s, level, style.kind)?;
             let added = &self.book.document.blocks[first..];
+            self.links.flush(&self.line, first, added);
             if !self.references.line.is_empty()
                 && matches!(added, [b] if b.kind == BlockKind::Paragraph && b.text == s)
             {
@@ -1056,6 +1091,9 @@ impl Chapter<'_> {
         for child in node.children() {
             self.walk(child, style, depth + 1)?;
         }
+        if name == "a" && before == self.book.document.blocks.len() {
+            self.links.link(node, &self.line, start)?;
+        }
         if (name == "sup" || (name == "span" && has(node, "class", "sup")))
             && before == self.book.document.blocks.len()
         {
@@ -1078,6 +1116,10 @@ impl Chapter<'_> {
                 self.work_paragraph(node, &mut style, before);
             }
             self.flush(style)?;
+            if style.kind == BlockKind::Note {
+                self.links
+                    .footnote(node, before, &self.book.document.blocks);
+            }
             if let Some(previous) = previous {
                 self.notes
                     .finish(node, previous, &mut self.book.document.blocks[before..]);
@@ -1109,7 +1151,13 @@ pub(super) fn read(book: &mut Book, mut archive: Archive) -> Result<()> {
     let mut unmatched = 0;
     let mut work_heads = Vec::new();
     let mut only_s2t = package.s2t.is_some();
-    let spine: HashSet<_> = package.spine.iter().map(String::as_str).collect();
+    let spine = package
+        .spine
+        .iter()
+        .enumerate()
+        .map(|(i, path)| (path.as_str(), i))
+        .collect();
+    let mut links = notes::Links::default();
     for path in &package.spine {
         let mut data = archive.read(path)?;
         if let Some((check, _)) = &mut package.s2t {
@@ -1176,13 +1224,16 @@ pub(super) fn read(book: &mut Book, mut archive: Archive) -> Result<()> {
             targets,
             line: String::new(),
             notes: NoteRun::default(),
+            links: notes::ChapterLinks::new(path, &spine, links.marks_remaining()),
             references: InlineReferences::default(),
             stylesheet,
             commentary: false,
         };
         chapter.walk(body, Style::default(), 0)?;
         chapter.flush(Style::default())?;
-        chapter.references.finish(chapter.book)?;
+        chapter
+            .references
+            .finish(chapter.book, &mut chapter.links)?;
         if let Some(label) = opening {
             // Do not shift existing unit boundaries or pending work indices.
             if chapter
@@ -1192,10 +1243,16 @@ pub(super) fn read(book: &mut Book, mut archive: Archive) -> Result<()> {
                 .is_none_or(|&(end, _)| end <= start)
                 && chapter.work_heads.last().is_none_or(|&i| i < start)
             {
-                opening_title(body, &label, &mut chapter.book.document.blocks, start);
+                let blocks = &mut chapter.book.document.blocks;
+                let before = blocks.len();
+                opening_title(body, &label, blocks, start);
+                if blocks.len() < before {
+                    chapter.links.joined_opening(start);
+                }
             }
         }
         chapter.book.end_unit(unit(body, labelled));
+        chapter.links.finish(body, &mut links);
         only_s2t = chapter.only_s2t;
         archive.account_svg_positions(chapter.svg_positions);
         unmatched += chapter.targets.len() + usize::from(chapter.next.is_some());
@@ -1213,6 +1270,7 @@ pub(super) fn read(book: &mut Book, mut archive: Archive) -> Result<()> {
             "有 {unmatched} 个目录目标未匹配，将按正文标题重建。"
         ));
     }
+    book.note_anchors = links.resolve(&book.document.blocks);
     book.join_work_titles(work_heads);
     Ok(())
 }

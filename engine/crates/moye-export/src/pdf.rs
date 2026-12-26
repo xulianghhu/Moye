@@ -1,4 +1,4 @@
-use crate::drawing::wave;
+use crate::drawing::{name_line, wave};
 use crate::fonts::{Face, Fonts, TextAdvance};
 use crate::{
     title, BodyFace, BodyPaper, BookPart, Bookmark, Cover, ExportControl, ExportError, ExportStage,
@@ -19,6 +19,7 @@ use std::io::Write;
 use std::path::Path;
 
 mod markers;
+pub(super) mod thread_bound;
 
 // pdf_writer::Pdf retains every stream. Instead emit one indirect object at
 // a time, retaining only the byte offsets required by the final cross-reference.
@@ -175,8 +176,13 @@ fn fill_path(c: &mut Content, path: &[PathElement]) {
 }
 
 fn content(sheet: &Sheet, fonts: &mut Fonts) -> Result<Content> {
-    let h = sheet.page.height;
     let mut c = Content::new();
+    draw(&mut c, sheet, fonts)?;
+    Ok(c)
+}
+
+fn draw(c: &mut Content, sheet: &Sheet, fonts: &mut Fonts) -> Result<()> {
+    let h = sheet.page.height;
     if !sheet.paper.is_none() {
         c.save_state()
             .transform([sheet.page.width, 0., 0., h, 0., 0.])
@@ -269,6 +275,14 @@ fn content(sheet: &Sheet, fonts: &mut Fonts) -> Result<Content> {
             }
             c.stroke();
         }
+        if g.name_line && !g.hidden {
+            let ((x, y), (u, v)) = name_line(g);
+            c.set_stroke_gray(0.41)
+                .set_line_width(0.021 * size)
+                .move_to(x, h - y)
+                .line_to(u, h - v)
+                .stroke();
+        }
         if g.vermilion {
             c.set_fill_rgb(0.722, 0.196, 0.141);
         } else if letter.font == "InkWood" {
@@ -320,12 +334,12 @@ fn content(sheet: &Sheet, fonts: &mut Fonts) -> Result<Content> {
             path.clear();
             fonts.ornament(g, &mut path)?;
             c.save_state().transform([0., -1., 1., 0., g.x, h - g.y]);
-            fill_path(&mut c, &path);
+            fill_path(c, &path);
             c.restore_state();
         }
         c.end_marked_content();
     }
-    Ok(c)
+    Ok(())
 }
 
 #[test]

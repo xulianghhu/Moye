@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'book.dart';
 import 'files.dart' show macDocuments;
+import 'templates.dart';
 
 // Only reusable settings cross launches. Neither a book's slip edits nor a
 // path granted for this run belongs in the preferences file.
@@ -15,11 +16,13 @@ class Preferences {
     this.layout = const LayoutOptions(),
     this.style = defaultStyle,
     this.format = BookFormat.pdf,
+    this.templates = const {},
   });
 
   final LayoutOptions layout;
   final BookStyle style;
   final BookFormat format;
+  final Map<String, BodyTemplate> templates;
 
   static Future<File> location() async {
     final root = await getApplicationSupportDirectory();
@@ -28,7 +31,34 @@ class Preferences {
 
   static Future<Preferences> read(File file) async {
     if (!await file.exists()) return const Preferences();
-    final data = jsonDecode(await file.readAsString());
+    return Preferences.fromJson(jsonDecode(await file.readAsString()));
+  }
+
+  factory Preferences.fromJson(Object? data) {
+    if (data is! Json) throw const FormatException('排版偏好格式或数值无效。');
+    final templates = <String, BodyTemplate>{};
+    if (data.containsKey('templates')) {
+      final saved = data['templates'];
+      if (saved is! Json) throw const FormatException('版式模板格式无效。');
+      for (final entry in saved.entries) {
+        if (entry.key.trim().isEmpty || bodyTemplates.containsKey(entry.key)) {
+          throw const FormatException('版式模板名称无效。');
+        }
+        final item = _decode(entry.value);
+        templates[entry.key] = BodyTemplate(
+          item.layout,
+          item.style.face,
+          item.style.paper,
+        );
+      }
+    }
+    return _decode(data, templates: Map.unmodifiable(templates));
+  }
+
+  static Preferences _decode(
+    Object? data, {
+    Map<String, BodyTemplate> templates = const {},
+  }) {
     const invalid = FormatException('排版偏好格式或数值无效。');
     if (data is! Json) throw invalid;
     const defaults = Preferences();
@@ -37,7 +67,7 @@ class Preferences {
     // Reject damaged records before filling fields missing from older layouts.
     if (layout is! Json || !layout.keys.any(base.containsKey)) throw invalid;
     final saved = {
-      ...defaults._toJson(),
+      ...defaults.toJson(),
       'paper': BodyPaper.none.name,
       ...data,
       'layout': {...base, ...layout},
@@ -51,6 +81,11 @@ class Preferences {
         'smart': final bool smart,
         'traditional': final bool traditional,
         'omit_copyright': final bool omitCopyright,
+        'top_margin': final int top,
+        'bottom_margin': final int bottom,
+        'single_frame': final bool single,
+        'hide_fishtails': final bool hideFish,
+        'title_wave': final bool titleWave,
       },
       'cover': final bool cover,
       'scheme': final String scheme,
@@ -72,6 +107,7 @@ class Preferences {
         _ => BodyFace.values.asNameMap()[faceName],
       };
       final output = BookFormat.values.asNameMap()[format];
+      final stops = Punctuation.values.asNameMap()[punctuation];
       if (color != null &&
           paper != null &&
           face != null &&
@@ -82,16 +118,25 @@ class Preferences {
           size >= 12 &&
           size <= 36 &&
           columns * size <= 451 &&
-          (punctuation == 'original' || punctuation == 'vermilion')) {
+          top >= 50 &&
+          top <= 100 &&
+          bottom >= 50 &&
+          bottom <= 100 &&
+          stops != null) {
         return Preferences(
           layout: LayoutOptions(
             columns: columns,
             fontSize: size.toDouble(),
-            vermilion: punctuation == 'vermilion',
+            punctuation: stops,
             halfRail: halfRail,
             smart: smart,
             traditional: traditional,
             omitCopyright: omitCopyright,
+            topMargin: top,
+            bottomMargin: bottom,
+            singleFrame: single,
+            hideFishtails: hideFish,
+            titleWave: titleWave,
           ),
           style: (
             cover: cover,
@@ -101,23 +146,28 @@ class Preferences {
             paper: paper,
           ),
           format: output,
+          templates: templates,
         );
       }
     }
     throw invalid;
   }
 
-  Json _toJson() => {
+  Json toJson() => {
     'layout': layout.toJson(),
     ...style.toJson(),
     'format': format.name,
+    if (templates.isNotEmpty)
+      'templates': templates.map(
+        (name, template) => MapEntry(name, template.toJson()),
+      ),
   };
 
   Future<void> write(File file) =>
-      _writeSetting(file, utf8.encode(jsonEncode(_toJson())));
+      writeSetting(file, utf8.encode(jsonEncode(toJson())));
 }
 
-Future<void> _writeSetting(File file, Uint8List bytes) async {
+Future<void> writeSetting(File file, Uint8List bytes) async {
   await file.parent.create(recursive: true);
   final temp = await file.parent.createTemp('.settings-');
   try {
@@ -167,7 +217,7 @@ class OutputFolder {
             : utf8.encode(directory.path));
     if (grant == null || grant.isEmpty) throw unavailable;
     return _access(grant, directory, (folder) async {
-      await _writeSetting(file, grant);
+      await writeSetting(file, grant);
       return OutputFolder._(folder, grant);
     });
   }
