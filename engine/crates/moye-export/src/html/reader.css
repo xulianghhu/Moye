@@ -62,6 +62,8 @@ button svg {
 button[aria-pressed=true], button:enabled:active { background: var(--ink); color: white; }
 button:disabled { cursor: default; opacity: .32; }
 #smaller, #larger, #close { font-size: 21px; }
+#annotations { margin-right: 6px; }
+.hide-annotations .moye-annotation { display: none; }
 #spread { margin-right: 9px; }
 #binding {
   display: flex;
@@ -259,6 +261,7 @@ footer {
   .title { gap: 6px; }
   h1 { font-size: 16px; letter-spacing: 0; }
   .tools { padding: 0; border: 0; }
+  #annotations { margin-right: 0; }
   #contents svg, footer span { display: none; }
   #full { margin-left: 0; }
   #scale { width: 44px; padding: 0; }

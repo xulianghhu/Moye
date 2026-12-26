@@ -7,6 +7,7 @@ import 'package:moye/src/book.dart';
 import 'package:moye/src/engine.dart';
 import 'package:moye/src/example.dart';
 import 'package:moye/src/fonts.dart';
+import 'package:moye/src/layout_details.dart';
 import 'package:moye/src/panels.dart';
 import 'package:moye/src/preferences.dart';
 import 'package:moye/src/reader.dart';
@@ -83,6 +84,10 @@ Finder _sample(String name) =>
 
 Future<SheetPainter> _proof(WidgetTester tester) async {
   await _until(tester, () => find.text('正在试排…').evaluate().isEmpty);
+  return _sheet(tester);
+}
+
+SheetPainter _sheet(WidgetTester tester) {
   final paint = find.descendant(
     of: find.byType(PreviewPaper),
     matching: find.byWidgetPredicate(
@@ -92,13 +97,73 @@ Future<SheetPainter> _proof(WidgetTester tester) async {
   return tester.widget<CustomPaint>(paint).painter! as SheetPainter;
 }
 
+Future<Reader> _details(WidgetTester tester, Size size) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = size;
+  addTearDown(tester.view.reset);
+  late Reader reader;
+  late BookFonts fonts;
+  await tester.runAsync(() async {
+    reader = Reader(await startNativeEngine());
+    fonts = await BookFonts.load();
+    await reader.openDraft(
+      Manuscript(title: '試印本', text: '# 冬夜\n${'星移月落，窗外疏梅。' * 110}'),
+      preserveCharacters: true,
+    );
+    await reader.view(BookPart.body);
+  });
+  addTearDown(reader.dispose);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async {
+              final result = await showDialog<LayoutResult>(
+                context: context,
+                builder: (_) => LayoutDetails(reader: reader, fonts: fonts),
+              );
+              if (result != null) {
+                await reader.applyLayout(result.layout, result.book);
+              }
+            },
+            child: const Text('打开详细排版'),
+          ),
+        ),
+      ),
+    ),
+  );
+  await _layoutTap(tester, find.text('打开详细排版'));
+  return reader;
+}
+
+Future<void> _layoutTap(WidgetTester tester, Finder finder) async {
+  if (finder.hitTestable().evaluate().isEmpty) {
+    await tester.ensureVisible(finder);
+    await tester.pumpAndSettle();
+  }
+  await tester.tap(finder);
+  await tester.pump();
+  await _until(
+    tester,
+    () =>
+        find.byType(CircularProgressIndicator).evaluate().isEmpty &&
+        find.byType(LinearProgressIndicator).evaluate().isEmpty,
+  );
+}
+
 Widget _panel(Reader reader, BookFonts fonts) => MaterialApp(
   home: Scaffold(
-    body: SingleChildScrollView(
-      child: LayoutPanel(
-        reader: reader,
-        fonts: fonts,
-        onChange: reader.configure,
+    body: Builder(
+      builder: (context) => TextButton(
+        onPressed: () async {
+          final choice = await showDialog<BodyTemplate>(
+            context: context,
+            builder: (_) => TemplateDialog(reader: reader, fonts: fonts),
+          );
+          if (choice != null) await reader.applyTemplate(choice);
+        },
+        child: const Text('古籍版式模板…'),
       ),
     ),
   ),
@@ -233,6 +298,66 @@ void main() {
       expect(painter.columnBox(1).bottom, 778 - options.bottomMargin + 9);
       await engine.close(opened.session);
     }
+  });
+
+  testWidgets('刻本实排十行二十字，切换含注示例与保存不动当前稿，应用后按格换页', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1100, 810);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      reader = Reader(await startNativeEngine());
+      fonts = await BookFonts.load();
+      await reader.openDraft(Manuscript(title: '校樣', text: '${'春，秋。' * 100}末'));
+      await reader.view(BookPart.body);
+    });
+    addTearDown(reader.dispose);
+    final original = reader.page;
+    await tester.pumpWidget(_panel(reader, fonts));
+    await _tap(tester, find.text('古籍版式模板…'));
+    Future<void> tap(String label) => _tap(
+      tester,
+      find.descendant(
+        of: find.byType(TemplateDialog),
+        matching: find.text(label),
+      ),
+    );
+    await tap('刻本行格');
+    await _tap(tester, find.byTooltip('减小半叶行数'));
+    await tap('白文');
+    await tap('左右双边');
+    await tap('黑口');
+    final sample = await _proof(tester);
+    expect(find.textContaining('实排半叶 10 行 · 每行 20 字'), findsOneWidget);
+    expect(sample.page.glyphs.length, 200);
+    expect(sample.options.blackMouth && sample.options.sideDouble, isTrue);
+    await tap('含注示例');
+    final gloss = (await _proof(tester)).page;
+    expect(
+      gloss.glyphs.map((g) => g.lane),
+      containsAll(['gloss_left', 'gloss_right']),
+    );
+    await tap('保存为我的模板…');
+    await tester.enterText(find.byType(TextFormField), '刻本十行');
+    await _tap(tester, find.text('保存'));
+    expect(reader.page, same(original));
+    final restored = Preferences.fromJson(
+      Preferences(templates: reader.templates).toJson(),
+    );
+    expect(
+      restored.templates['刻本十行']!.layout.toJson(),
+      sample.options.toJson(),
+    );
+    await tap('应用版式');
+    await _until(tester, () => !reader.busy);
+    expect(reader.options.toJson(), sample.options.toJson());
+    expect(reader.page!.glyphs.where((g) => !g.hidden), hasLength(200));
+    await tester.runAsync(() async {
+      await reader.goTo(1);
+      expect(reader.page!.sourceText, '末');
+      await reader.shutdown();
+    });
   });
 
   testWidgets('四版试排只取示例首叶，恢复和关闭不改变当前稿，应用与样页一致', (tester) async {
@@ -543,6 +668,178 @@ void main() {
       expect(tester.takeException(), isNull);
     }
     await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('详细排版翻阅本稿副本、切换两种校样，取消只保留主动保存的模板', (tester) async {
+    final reader = await _details(tester, const Size(1280, 900));
+    final original = reader.page;
+    final originalBook = reader.publication;
+    final originalOptions = reader.options;
+    Future<void> tap(String text) => _layoutTap(tester, find.text(text).first);
+    expect(_sheet(tester).page.sourceText, contains('星移月落'));
+    expect(
+      tester.getSize(find.byType(InteractiveViewer)).height,
+      greaterThan(570),
+    );
+    await _layoutTap(tester, find.byTooltip('下一张样页'));
+    expect(_sheet(tester).page.index, 1);
+    await _layoutTap(tester, find.byTooltip('放大样页'));
+    expect(find.text('125%'), findsOneWidget);
+    await tap('125%');
+    await tap('刻本行格');
+    await _layoutTap(tester, find.byTooltip('减小半叶行数'));
+    await tap('左右双边');
+    await tap('黑口');
+    await tap('满行校样');
+    expect(find.text('实排半叶 10 行 · 每行 20 字'), findsOneWidget);
+    expect(_sheet(tester).page.glyphs, hasLength(200));
+    await tap('含注示例');
+    expect(
+      _sheet(tester).page.glyphs.map((g) => g.lane),
+      contains('gloss_left'),
+    );
+    await tap('返回当前稿');
+    expect(_sheet(tester).page.sourceText, contains('星移月落'));
+    await tap('版心与鱼尾');
+    await tap('完整');
+    await tap('显示鱼尾');
+    await tap('保存为模板…');
+    await tester.enterText(find.byType(TextFormField), '十行黑口');
+    await tap('保存');
+    final saved = reader.templates['十行黑口']!.layout;
+    expect(saved.gridRows, 20);
+    expect(saved.columns, 10);
+    expect(saved.blackMouth && saved.sideDouble && saved.hideFishtails, isTrue);
+    expect(saved.halfRail, isFalse);
+    await tap('恢复默认');
+    expect(_sheet(tester).options.toJson(), const LayoutOptions().toJson());
+    await tap('取消');
+    expect(reader.page, same(original));
+    expect(reader.publication, same(originalBook));
+    expect(reader.options, same(originalOptions));
+    await tap('打开详细排版');
+    await tap('默认排版');
+    await tap('十行黑口');
+    expect(_sheet(tester).options.gridRows, 20);
+    await _layoutTap(tester, find.byTooltip('删除模板「十行黑口」'));
+    await tap('删除');
+    expect(reader.templates, isEmpty);
+    await tap('应用版式');
+    await _until(tester, () => !reader.busy);
+    expect(reader.options.traditional, isFalse);
+    expect(reader.options.gridRows, 20);
+    expect(reader.page!.sourceText, contains('星移月落'));
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('窄屏样页与参数同屏，分组修改、恢复原版、保存和应用不串写', (tester) async {
+    final reader = await _details(tester, const Size(390, 844));
+    final original = reader.page;
+    Future<void> tap(String label) =>
+        _layoutTap(tester, find.text(label).first);
+    final leaf = tester.getRect(find.byType(InteractiveViewer));
+    expect(leaf.height, greaterThan(310));
+    expect(leaf.bottom, lessThan(tester.getTopLeft(find.text('详细排版')).dy));
+    await _layoutTap(tester, _sample('宋刻疏朗'));
+    expect(_sheet(tester).page.face, BodyFace.serif);
+    await tap('打开时的正文版式');
+    expect(_sheet(tester).page.face, original!.face);
+    await tap('边距');
+    await _layoutTap(tester, find.byTooltip('增大天头'));
+    await tap('字体');
+    await _layoutTap(tester, find.byTooltip('减小正文字号'));
+    await _layoutTap(tester, find.byTooltip('切换排版分类'));
+    await _layoutTap(
+      tester,
+      find.ancestor(
+        of: find.text('句读与标记'),
+        matching: find.byWidgetPredicate((w) => w is CheckedPopupMenuItem),
+      ),
+    );
+    await tap('白文');
+    await tap('纸样');
+    await tap('烟青笺');
+    expect(_sheet(tester).page.paper, BodyPaper.yanqing);
+    await tap('封面');
+    await tap('藏青绫');
+    expect(_sheet(tester).page.part, BookPart.cover);
+    expect(_sheet(tester).page.cover!.texture, CoverScheme.cangqing);
+    await tap('编辑题签');
+    await tester.enterText(find.byType(TextFormField).first, '重訂冬夜');
+    await tap('应用题签');
+    await tap('自动封面');
+    expect(_sheet(tester).page.part, BookPart.body);
+    expect(_sheet(tester).page.paper, BodyPaper.yanqing);
+    await tap('自动封面');
+    expect(_sheet(tester).page.part, BookPart.cover);
+    await tap('行格');
+    expect(_sheet(tester).page.part, BookPart.body);
+    await tap('实时预览');
+    expect(
+      tester.getSize(find.byType(InteractiveViewer)).height,
+      greaterThan(leaf.height),
+    );
+    await tap('继续调整');
+    await _layoutTap(tester, find.byTooltip('保存为模板…'));
+    tester.view.viewInsets = const FakeViewPadding(bottom: 310);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField), '烟青白文');
+    await tap('保存');
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expect(reader.templates['烟青白文']!.paper, BodyPaper.yanqing);
+    expect(reader.templates['烟青白文']!.toJson(), isNot(contains('scheme')));
+    expect(reader.page, same(original));
+    expect(reader.publication.title, isNull);
+    final proof = _sheet(tester);
+    await tap('应用');
+    await _until(tester, () => !reader.busy);
+    expect(reader.options.topMargin, 70);
+    expect(reader.options.fontSize, 29);
+    expect(reader.options.punctuation, Punctuation.plain);
+    expect(reader.options.toJson(), proof.options.toJson());
+    expect(reader.page!.paper, proof.page.paper);
+    expect(reader.publication.title, '重訂冬夜');
+    expect(reader.publication.style.scheme, CoverScheme.cangqing);
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('详细排版在 360 宽、矮窗和大字下可切组，预览与操作区不溢出', (tester) async {
+    final reader = await _details(tester, const Size(360, 700));
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _layoutTap(tester, find.text('行格'));
+    await _layoutTap(tester, find.text('刻本行格'));
+    expect(_sheet(tester).options.gridRows, 20);
+    for (final (size, scale) in [
+      (const Size(360, 700), 1.0),
+      (const Size(360, 600), 2.0),
+      (const Size(390, 360), 1.3),
+      (const Size(570, 340), 1.6),
+      (const Size(900, 385), 1.6),
+      (const Size(1024, 520), 1.5),
+    ]) {
+      tester.view.physicalSize = size;
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('取消').hitTestable(), findsOneWidget);
+      expect(find.textContaining('应用').hitTestable(), findsOneWidget);
+      expect(
+        tester.getSize(find.byType(InteractiveViewer)).height,
+        greaterThan(50),
+      );
+      final increase = find.byTooltip('增大每行字数');
+      if (increase.evaluate().isEmpty) {
+        await tester.drag(find.byType(ListView).last, const Offset(0, 320));
+        await tester.pumpAndSettle();
+      }
+      await _layoutTap(tester, increase);
+      expect(tester.takeException(), isNull);
+    }
+    expect(_sheet(tester).options.gridRows, 26);
+    await _layoutTap(tester, find.text('取消'));
+    expect(reader.options.gridRows, 0);
     await tester.runAsync(reader.shutdown);
   });
 }

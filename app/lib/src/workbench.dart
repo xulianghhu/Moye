@@ -8,82 +8,16 @@ import 'panels.dart';
 import 'reader.dart';
 import 'scan.dart';
 
-class DocumentHeader extends StatelessWidget {
-  const DocumentHeader({
+class DocumentQueue extends StatefulWidget {
+  const DocumentQueue({
     super.key,
     required this.reader,
-    required this.subtitle,
-    this.mobileMenu,
+    this.inSheet = false,
+    this.onDraft,
   });
   final Reader reader;
-  final String subtitle;
-  final Widget? mobileMenu;
-
-  @override
-  Widget build(BuildContext context) {
-    final touch = mobileMenu != null;
-    final size = touch ? 38.0 : 42.0;
-    return Row(
-      children: [
-        Padding(
-          padding: EdgeInsets.all(touch ? 1 : 5),
-          child: Image.asset(
-            'assets/book/InkLeaf.png',
-            width: size,
-            height: size,
-          ),
-        ),
-        SizedBox(width: touch ? 7 : 11),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '墨叶',
-                style: TextStyle(
-                  fontFamily: 'Songti SC',
-                  fontFamilyFallback: const [
-                    'SimSun',
-                    'Noto Serif CJK SC',
-                    'serif',
-                  ],
-                  color: pine,
-                  fontSize: touch ? 21 : 25,
-                  height: 1.2,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              if (touch ||
-                  mobile ||
-                  MediaQuery.textScalerOf(context).scale(13) <= 16) ...[
-                const SizedBox(height: 3),
-                Text(
-                  subtitle,
-                  style: detail,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
-            ],
-          ),
-        ),
-        OutlinedButton.icon(
-          style: outlineButton(touch: touch),
-          onPressed: reader.busy ? null : reader.openFile,
-          icon: const Icon(Icons.add, size: 18),
-          label: const Text('添加文档'),
-        ),
-        ?mobileMenu,
-      ],
-    );
-  }
-}
-
-class DocumentQueue extends StatefulWidget {
-  const DocumentQueue({super.key, required this.reader, this.inSheet = false});
-  final Reader reader;
   final bool inSheet;
+  final VoidCallback? onDraft;
 
   @override
   State<DocumentQueue> createState() => _DocumentQueueState();
@@ -95,11 +29,20 @@ class DocumentQueue extends StatefulWidget {
     bool inSheet = false,
   }) async {
     if (reader.busy) return;
+    final unsaved = entry == null
+        ? reader.unsavedCount
+        : entry.unsaved
+        ? 1
+        : 0;
     final approved = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(entry == null ? '清空转换队列？' : '移除《${entry.title}》？'),
-        content: const Text('未导出的编辑将丢失。原件和已生成的文件不会删除。'),
+        content: Text(
+          unsaved == 0
+              ? '原件、已保存的书稿和成品不会删除。'
+              : '有 $unsaved 份书稿尚未保存，继续将丢失修改。生成成品不能代替保存书稿。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context),
@@ -132,7 +75,11 @@ class _DocumentQueueState extends State<DocumentQueue> {
   final _scroll = ScrollController();
   QueueEntry? _following;
   double? _queueHeight;
-  double get _extent => inSheet ? 68 : 61;
+  double get _extent => inSheet
+      ? 68
+      : MediaQuery.sizeOf(context).height >= 820
+      ? 76
+      : 62;
 
   @override
   void dispose() {
@@ -161,6 +108,38 @@ class _DocumentQueueState extends State<DocumentQueue> {
     });
   }
 
+  Future<void> _applyToQueue(BuildContext context) async {
+    final entry = reader.selected;
+    if (entry == null || entry.book == null || reader.busy) return;
+    final changes = entry.isEdition
+        ? '只将《${entry.title}》的“自动封面”和“封面配色”用于整个队列，不改各书的排版和书页背景。'
+        : '将《${entry.title}》的排版、书页背景和封面样式用于普通文稿，'
+              '${reader.options.traditional ? '开启简转繁，请核对专名与多义字' : '关闭简转繁'}。'
+              '${reader.options.omitCopyright ? '移除版权页：仅跳过明确识别的独立页或章节，不改原件' : '保留版权页'}。'
+              '墨叶成书只采用“自动封面”和“封面配色”。';
+    final apply = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('统一 ${reader.queue.length} 份文稿的样式？'),
+        content: Text('$changes\n\n各书题签文字、阅读位置和校改分别保留；样式改变的文稿需重新生成，不覆盖旧成品。'),
+        scrollable: true,
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('应用到全部'),
+          ),
+        ],
+      ),
+    );
+    if (apply == true && context.mounted && entry == reader.selected) {
+      await reader.applyStyleToQueue();
+    }
+  }
+
   Future<void> _close([QueueEntry? entry]) => DocumentQueue.confirmRemoval(
     context,
     reader,
@@ -172,13 +151,17 @@ class _DocumentQueueState extends State<DocumentQueue> {
     final active = reader.selected == entry;
     final path = entry.path;
     final author = entry.book?.author ?? '';
-    final subtitle = author.isNotEmpty
+    final origin = author.isNotEmpty
         ? author
         : path == null
         ? '手编文稿'
         : mobile
         ? '本地文档'
         : p.basename(p.dirname(path));
+    final subtitle = [
+      if (entry.bodyPages case final n?) '正文 $n 页',
+      origin,
+    ].join(' · ');
     final running = reader.running == entry;
     final error = running ? null : entry.error;
     final saved = entry.lastSaved;
@@ -191,13 +174,18 @@ class _DocumentQueueState extends State<DocumentQueue> {
       _ when error != null => ('失败', seal),
       _ when entry.viaShare => ('已调起分享', noticeColor),
       final format? => ('已生成 ${format.label}', savedColor),
-      _ when entry.canRestore => ('已编辑', muted),
+      _ when entry.canRestore => (entry.unsaved ? '已编辑' : '已存稿', muted),
       _ => ('待生成', muted),
     };
     final statusText = Text(status, style: detail.copyWith(color: color));
     final actions = !mobile && !reader.busy;
     return MenuAnchor(
       menuChildren: [
+        if (active && reader.queue.length > 1 && entry.book != null)
+          MenuItemButton(
+            onPressed: () => _applyToQueue(context),
+            child: const Text('统一队列样式…'),
+          ),
         if (path != null)
           MenuItemButton(
             onPressed: () => reader.openLocation(path, folder: true),
@@ -221,7 +209,7 @@ class _DocumentQueueState extends State<DocumentQueue> {
       ],
       builder: (context, menu, _) => Material(
         borderRadius: BorderRadius.circular(7),
-        color: active ? pine.withValues(alpha: .09) : surface,
+        color: active ? const Color(0xffe7efeb) : surface,
         child: InkWell(
           borderRadius: BorderRadius.circular(7),
           onTap: reader.busy
@@ -243,29 +231,12 @@ class _DocumentQueueState extends State<DocumentQueue> {
               child: Row(
                 children: [
                   const SizedBox(width: 12),
-                  Container(
-                    width: 43,
-                    height: 31,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: pine.withValues(alpha: .08),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      entry.isEdition
-                          ? '保版'
-                          : path == null
-                          ? '手编'
-                          : p
-                                .extension(path)
-                                .replaceFirst('.', '')
-                                .toUpperCase(),
-                      style: const TextStyle(
-                        color: pine,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 10,
-                      ),
-                    ),
+                  _DocumentBadge(
+                    label: entry.isEdition
+                        ? '保版'
+                        : path == null
+                        ? '手编'
+                        : p.extension(path).replaceFirst('.', '').toUpperCase(),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
@@ -279,13 +250,19 @@ class _DocumentQueueState extends State<DocumentQueue> {
                             entry.name,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w500,
+                            style: TextStyle(
+                              fontSize: 15,
+                              color: active ? pine : ink,
+                              fontWeight: active
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
                             ),
                           ),
                           Text(
-                            error ?? subtitle,
+                            error ??
+                                (entry.unsaved
+                                    ? '书稿未保存 · $subtitle'
+                                    : subtitle),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -306,7 +283,8 @@ class _DocumentQueueState extends State<DocumentQueue> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           statusText,
-                          const Icon(Icons.expand_more, size: 14),
+                          const SizedBox(width: 5),
+                          const Icon(Icons.more_horiz, size: 16),
                         ],
                       ),
                     )
@@ -350,7 +328,10 @@ class _DocumentQueueState extends State<DocumentQueue> {
       children: [
         Row(
           children: [
-            const Text('转换队列', style: fieldLabel),
+            Text(
+              '转换队列',
+              style: fieldLabel.copyWith(fontSize: inSheet ? 14 : 17),
+            ),
             const SizedBox(width: 9),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
@@ -361,14 +342,69 @@ class _DocumentQueueState extends State<DocumentQueue> {
               child: Text('${queue.length}', style: detail),
             ),
             const Spacer(),
-            if (Platform.isMacOS && !inSheet)
-              TextButton.icon(
-                style: compactButton(),
-                onPressed: reader.busy ? null : () => openScan(context, reader),
-                icon: const Icon(Icons.document_scanner_outlined, size: 16),
-                label: const Text('古籍 OCR'),
-              ),
-            if (!mobile)
+            if (!inSheet)
+              Expanded(
+                flex: 5,
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        border: Border.all(color: const Color(0xffd4dcd7)),
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          TextButton.icon(
+                            style: compactButton().copyWith(
+                              minimumSize: const WidgetStatePropertyAll(
+                                Size(100, 36),
+                              ),
+                            ),
+                            icon: const Icon(Icons.add, size: 18),
+                            onPressed: reader.busy ? null : reader.openFile,
+                            label: const Text('添加文档'),
+                          ),
+                          const SizedBox(
+                            height: 17,
+                            child: VerticalDivider(width: 1),
+                          ),
+                          PopupMenuButton<VoidCallback>(
+                            tooltip: '更多添加方式',
+                            enabled: !reader.busy,
+                            onSelected: (action) => action(),
+                            itemBuilder: (_) => [
+                              if (widget.onDraft != null)
+                                PopupMenuItem(
+                                  value: widget.onDraft,
+                                  child: const Text('新建文稿'),
+                                ),
+                              if (!mobile)
+                                PopupMenuItem(
+                                  value: addFolder,
+                                  child: const Text('添加文件夹'),
+                                ),
+                              if (Platform.isMacOS)
+                                PopupMenuItem(
+                                  value: () => openScan(context, reader),
+                                  child: const Text('古籍 OCR…'),
+                                ),
+                            ],
+                            child: const SizedBox(
+                              width: 30,
+                              height: 36,
+                              child: Icon(Icons.keyboard_arrow_down, size: 17),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else if (!mobile)
               if (compactFolder)
                 Tooltip(
                   message: '添加文件夹',
@@ -388,12 +424,14 @@ class _DocumentQueueState extends State<DocumentQueue> {
                   icon: const Icon(Icons.create_new_folder_outlined, size: 16),
                   label: const Text('添加文件夹'),
                 ),
-            const SizedBox(width: 8),
-            TextButton(
-              style: compactButton(color: muted, touch: inSheet),
-              onPressed: reader.busy || queue.isEmpty ? null : _close,
-              child: const Text('清空'),
-            ),
+            if (queue.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              TextButton(
+                style: compactButton(color: muted, touch: inSheet),
+                onPressed: reader.busy ? null : _close,
+                child: const Text('清空'),
+              ),
+            ],
           ],
         ),
         const SizedBox(height: 5),
@@ -410,12 +448,12 @@ class _DocumentQueueState extends State<DocumentQueue> {
               : DecoratedBox(
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: border),
+                    border: inSheet ? Border.all(color: border) : null,
                   ),
                   child: ListView.builder(
                     controller: _scroll,
                     itemExtent: _extent,
-                    padding: const EdgeInsets.all(5),
+                    padding: const EdgeInsets.symmetric(vertical: 5),
                     itemCount: queue.length,
                     itemBuilder: (context, i) => Padding(
                       padding: const EdgeInsets.only(bottom: 4),
@@ -425,6 +463,54 @@ class _DocumentQueueState extends State<DocumentQueue> {
                 ),
         ),
       ],
+    );
+  }
+}
+
+class _DocumentBadge extends StatelessWidget {
+  const _DocumentBadge({required this.label});
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = switch (label) {
+      'DOCX' => const Color(0xff54789e),
+      'PDF' => seal,
+      _ => const Color(0xff407969),
+    };
+    return SizedBox(
+      width: 35,
+      height: 42,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Icon(
+            Icons.description_outlined,
+            size: 35,
+            color: color.withValues(alpha: .63),
+          ),
+          Positioned(
+            bottom: 4,
+            left: 0,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+              decoration: BoxDecoration(
+                color: color,
+                borderRadius: BorderRadius.circular(3),
+              ),
+              child: Text(
+                label,
+                textScaler: TextScaler.noScaling,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w600,
+                  fontSize: 9,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -692,22 +778,63 @@ class OutputPanel extends StatelessWidget {
     final unavailable = reader.format.unavailableReason(reader.edition) != null;
     final stopping = !mobile && reader.exporting;
     final feedback = !reader.busy && reader.message != null;
+    final tight = MediaQuery.sizeOf(context).height < 750;
     return Column(
-      spacing: 10,
+      spacing: tight ? 6 : 11,
       children: [
-        const Divider(),
+        const Divider(height: 1, color: border),
         OutputDestination(reader: reader),
+        SizedBox(
+          width: double.infinity,
+          height: tight ? 40 : 49,
+          child: FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: stopping ? progressColor : pine,
+              foregroundColor: Colors.white,
+              disabledBackgroundColor: stopping
+                  ? muted
+                  : pine.withValues(alpha: .38),
+              disabledForegroundColor: stopping ? Colors.white : Colors.white70,
+              textStyle: const TextStyle(
+                fontFamily: 'Roboto',
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+              ),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: stopping
+                ? reader.stopping
+                      ? null
+                      : reader.stop
+                : reader.busy ||
+                      reader.selected == null ||
+                      unavailable && !batch
+                ? null
+                : onGenerate,
+            icon: Icon(
+              stopping ? Icons.stop_circle_outlined : Icons.print_outlined,
+              size: 19,
+            ),
+            label: Text(
+              stopping
+                  ? reader.stopping
+                        ? '正在停止…'
+                        : '停止'
+                  : reader.generateLabel,
+            ),
+          ),
+        ),
         ConstrainedBox(
           constraints: mobile
               ? const BoxConstraints.tightFor(height: 42)
-              : const BoxConstraints(minHeight: 42),
+              : const BoxConstraints(minHeight: 24),
           child: Row(
             children: [
               Expanded(
                 child: InkWell(
                   onTap: feedback ? onDetails : null,
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    crossAxisAlignment: CrossAxisAlignment.center,
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       if (feedback)
@@ -741,38 +868,6 @@ class OutputPanel extends StatelessWidget {
                   onPressed: unavailable ? null : onSelected,
                   child: const Text('仅生成选中稿'),
                 ),
-              const SizedBox(width: 8),
-              FilledButton(
-                style: FilledButton.styleFrom(
-                  backgroundColor: stopping ? progressColor : pine,
-                  foregroundColor: Colors.white,
-                  disabledBackgroundColor: stopping
-                      ? muted
-                      : pine.withValues(alpha: .38),
-                  disabledForegroundColor: stopping
-                      ? Colors.white
-                      : Colors.white70,
-                  minimumSize: const Size(99, 40),
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                onPressed: stopping
-                    ? reader.stopping
-                          ? null
-                          : reader.stop
-                    : reader.busy ||
-                          reader.selected == null ||
-                          unavailable && !batch
-                    ? null
-                    : onGenerate,
-                child: Text(
-                  stopping
-                      ? reader.stopping
-                            ? '正在停止…'
-                            : '停止'
-                      : reader.generateLabel,
-                ),
-              ),
             ],
           ),
         ),

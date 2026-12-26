@@ -86,6 +86,7 @@ class _LaunchState extends State<_Launch> {
   late final AppLifecycleListener _lifecycle;
   final _incoming = <String>[];
   bool _visible = false;
+  bool _exiting = false;
 
   @override
   void initState() {
@@ -95,14 +96,24 @@ class _LaunchState extends State<_Launch> {
     }
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
-        if (await _reader?.saveScan?.call() == false) {
-          return AppExitResponse.cancel;
+        if (_exiting) return AppExitResponse.cancel;
+        _exiting = true;
+        try {
+          final reader = _reader;
+          if (await reader?.saveScan?.call() == false ||
+              reader?.deferClose() == true) {
+            return AppExitResponse.cancel;
+          }
+          if (reader != null &&
+              mounted &&
+              !await Workspace.confirmExit(context, reader)) {
+            return AppExitResponse.cancel;
+          }
+          await reader?.shutdown();
+          return AppExitResponse.exit;
+        } finally {
+          _exiting = false;
         }
-        if (_reader?.deferClose() == true) {
-          return AppExitResponse.cancel;
-        }
-        await _reader?.shutdown();
-        return AppExitResponse.exit;
       },
       onDetach: () => unawaited(_reader?.shutdown()),
     );
@@ -115,7 +126,7 @@ class _LaunchState extends State<_Launch> {
     if (_visible) scheduleMicrotask(_openIncoming);
   }
 
-  void _openIncoming() {
+  Future<void> _openIncoming() async {
     final reader = _reader;
     if (!mounted ||
         !_visible ||
@@ -126,7 +137,10 @@ class _LaunchState extends State<_Launch> {
     }
     final paths = _incoming.toList();
     _incoming.clear();
-    unawaited(reader.openPaths(paths));
+    if (reader.confirmCollation case final leave?) {
+      if (!await leave() || !mounted) return;
+    }
+    await reader.openPaths(paths);
   }
 
   Future<BookFonts> _load() async {

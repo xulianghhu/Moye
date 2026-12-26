@@ -115,6 +115,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
+name = "byteorder-lite"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
+
+[[package]]
 name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -380,6 +386,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "image"
+version = "0.25.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6506c6c10786659413faa717ceebcb8f70731c0a60cbae39795fdf114519c1a"
+dependencies = [
+ "bytemuck",
+ "byteorder-lite",
+ "moxcms",
+ "num-traits",
+ "png",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -533,9 +554,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "moye-bridge"
-version = "1.6.2"
+name = "moxcms"
+version = "0.7.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac9557c559cd6fc9867e122e20d2cbefc9ca29d80d027a8e39310920ed2f0a97"
 dependencies = [
+ "num-traits",
+ "pxfm",
+]
+
+[[package]]
+name = "moye-bridge"
+version = "1.7.0"
+dependencies = [
+ "base64",
+ "crc32fast",
  "moye-edition",
  "moye-export",
  "moye-import",
@@ -548,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "moye-cli"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "lopdf",
  "moye-edition",
@@ -562,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "moye-edition"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "base64",
  "lopdf",
@@ -581,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "moye-export"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "base64",
  "chrono",
@@ -608,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "moye-import"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -629,9 +662,11 @@ dependencies = [
 
 [[package]]
 name = "moye-layout"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
+ "image",
  "moye-model",
+ "sha2",
  "unicode-general-category",
  "unicode-segmentation",
  "zhhz",
@@ -639,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "moye-model"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "serde",
 ]
@@ -771,6 +806,12 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "pxfm"
+version = "0.1.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quick-xml"
@@ -1258,3 +1299,18 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zune-core"
+version = "0.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a0c9618cb48dd637f299644aee840956c4e0a4c758e53740bed4f0a780c595a"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e39092388c778273591853da532df6a144145767ed5e4f7ab7c909e1bd59ca15"
+dependencies = [
+ "zune-core",
+]

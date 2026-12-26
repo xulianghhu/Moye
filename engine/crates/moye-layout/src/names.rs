@@ -8,6 +8,34 @@ use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 pub(super) struct Names(pub(super) BTreeSet<SourcePosition>);
 
 impl LayoutSession {
+    pub fn name_positions(&self) -> impl Iterator<Item = SourcePosition> + '_ {
+        self.names.0.iter().copied()
+    }
+
+    pub fn load_names(&mut self, positions: Vec<SourcePosition>) -> Result<(), LayoutError> {
+        let mut names = Names::default();
+        for pos in positions {
+            let text = &self
+                .source_document()
+                .blocks
+                .get(pos.block)
+                .ok_or(LayoutError::InvalidSource)?
+                .text;
+            let glyph = text
+                .get(pos.byte..)
+                .and_then(|tail| tail.graphemes(true).next())
+                .ok_or(LayoutError::InvalidSource)?;
+            if !Self::valid_name(glyph)
+                || GraphemeCursor::new(pos.byte, text.len(), true).is_boundary(text, 0) != Ok(true)
+                || !names.0.insert(pos)
+            {
+                return Err(LayoutError::InvalidName);
+            }
+        }
+        self.names = names;
+        Ok(())
+    }
+
     /// Mark or clear complete graphemes in one source block. This is an ink
     /// change only: anchors, page boundaries and note pairs remain valid.
     pub fn set_name(&mut self, range: SourceRange, enabled: bool) -> Result<(), LayoutError> {
@@ -24,10 +52,7 @@ impl LayoutSession {
         if selected.is_empty()
             || !boundary(start)
             || !boundary(end)
-            || enabled
-                && !selected
-                    .graphemes(true)
-                    .all(|g| g.chars().next().unwrap().is_alphabetic() || matches!(g, "·" | "・"))
+            || enabled && !selected.graphemes(true).all(Self::valid_name)
         {
             return Err(LayoutError::InvalidName);
         }
@@ -46,6 +71,10 @@ impl LayoutSession {
             }
         }
         Ok(())
+    }
+
+    fn valid_name(glyph: &str) -> bool {
+        glyph.chars().next().is_some_and(char::is_alphabetic) || matches!(glyph, "·" | "・")
     }
 
     pub(super) fn mark_names(&self, page: &mut Page) {

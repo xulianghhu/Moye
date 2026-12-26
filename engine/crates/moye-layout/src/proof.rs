@@ -1,21 +1,52 @@
 //! In-place corrections are addressed in the unconverted, edited manuscript.
-use crate::{LayoutError, LayoutSession};
-use moye_model::{SourcePosition, SourceRange};
+use crate::{typography::proof_stop, LayoutError, LayoutSession};
+use moye_model::{FlowChoice, Lane, Page, Punctuation, SourcePosition, SourceRange};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-pub(super) struct Correction {
-    // Range in the revised text. None means that only the ink changed.
-    range: SourceRange,
-    original: Option<String>,
-    marks: Vec<usize>,
+pub(super) enum Correction {
+    Proof {
+        range: SourceRange,
+        original: Option<String>,
+        marks: Vec<usize>,
+        annotations: Vec<(usize, SourceRange)>,
+        illustration: Option<crate::illustrations::Change>,
+    },
+    Flow(SourceRange, FlowChoice),
+    Annotation(crate::annotation::Change),
+    Illustration(SourceRange, crate::illustrations::Change),
 }
 
-fn boundary(text: &str, byte: usize) -> bool {
+pub(super) fn boundary(text: &str, byte: usize) -> bool {
     GraphemeCursor::new(byte, text.len(), true).is_boundary(text, 0) == Ok(true)
 }
 
 impl LayoutSession {
-    fn check_selection(&self, range: SourceRange, expected: &str) -> Result<(), LayoutError> {
+    /// Indices in the printed page, before source ranges are mapped back to
+    /// the manuscript. A hidden lyric break is not a punctuation mark.
+    pub fn proof_stops(&self, page: &Page) -> Vec<usize> {
+        let style = self.options.punctuation;
+        if self.contents || style == Punctuation::Original {
+            return Vec::new();
+        }
+        page.glyphs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.hidden && g.advance == 0.0)
+            .filter(|(_, g)| style == Punctuation::Plain || g.lane != Lane::Main)
+            .filter_map(|(i, g)| {
+                let SourceRange { block, start, end } = g.source;
+                let text = &self.document.blocks.get(block)?.text;
+                let c = text.get(start..end)?.chars().next()?;
+                proof_stop(text, start, c).then_some(i)
+            })
+            .collect()
+    }
+
+    pub(super) fn check_selection(
+        &self,
+        range: SourceRange,
+        expected: &str,
+    ) -> Result<(), LayoutError> {
         let SourceRange { block, start, end } = range;
         let text = &self
             .source_document()
@@ -29,7 +60,9 @@ impl LayoutSession {
         if self.contents || expected.is_empty() || !boundary(text, start) || !boundary(text, end) {
             return Err(LayoutError::InvalidCorrection);
         }
-        if self.options.omit_copyright && self.copyright_units.get(block).is_some_and(|&id| id != 0)
+        if self.flow.hidden(block)
+            || self.options.omit_copyright
+                && self.copyright_units.get(block).is_some_and(|&id| id != 0)
         {
             return Err(LayoutError::HiddenSource);
         }
@@ -58,10 +91,12 @@ impl LayoutSession {
         let marks = self.marked_bytes(range);
         self.set_name(range, enabled)?;
         if marks != self.marked_bytes(range) {
-            self.edits.corrections.push(Correction {
+            self.edits.corrections.push(Correction::Proof {
                 range,
                 original: None,
                 marks,
+                annotations: Vec::new(),
+                illustration: None,
             });
         }
         Ok(())
@@ -123,11 +158,37 @@ impl LayoutSession {
             text.replace_range(start..revised.end, expected);
             return Err(LayoutError::InvalidCorrection);
         }
+        let mut annotations = self
+            .revised_annotations(range, expected, replacement)
+            .inspect_err(|_| {
+                self.source_blocks_mut().0[block]
+                    .text
+                    .replace_range(start..revised.end, expected);
+            })?;
+        if let Err(error) =
+            crate::rules::replace_starts(&mut self.flow, range, expected, replacement)
+        {
+            self.source_blocks_mut().0[block]
+                .text
+                .replace_range(start..revised.end, expected);
+            return Err(error);
+        }
+        if let Err(error) = self.validate_block_starts(block) {
+            crate::rules::replace_starts(&mut self.flow, revised, replacement, expected)
+                .expect("validated forward correction has an inverse");
+            self.source_blocks_mut().0[block]
+                .text
+                .replace_range(start..revised.end, expected);
+            return Err(error);
+        }
+        self.annotations.shift(range, revised.end, &mut annotations);
         self.shift_annotations(range, revised.end, next);
-        self.edits.corrections.push(Correction {
+        self.edits.corrections.push(Correction::Proof {
             range: revised,
             original: Some(expected.to_owned()),
             marks,
+            annotations,
+            illustration: self.illustrations.replace(range, revised.end),
         });
         self.refresh_document();
         Ok(())
@@ -166,25 +227,75 @@ impl LayoutSession {
 
     /// Only the inverse patch, not the whole book, is needed by the draft editor.
     pub fn pending_correction(&self) -> Option<(SourceRange, Option<&str>)> {
-        self.edits
-            .corrections
-            .last()
-            .map(|c| (c.range, c.original.as_deref()))
+        self.edits.corrections.last().map(|c| match c {
+            Correction::Proof {
+                range, original, ..
+            } => (*range, original.as_deref()),
+            Correction::Flow(range, _) | Correction::Illustration(range, _) => (*range, None),
+            Correction::Annotation(change) => (change.range, None),
+        })
+    }
+
+    pub fn pending_annotation(&self) -> bool {
+        matches!(
+            self.edits.corrections.last(),
+            Some(Correction::Annotation(_))
+        )
+    }
+
+    pub fn pending_flow(&self) -> bool {
+        matches!(self.edits.corrections.last(), Some(Correction::Flow(..)))
+    }
+
+    pub fn pending_illustration(&self) -> Option<&'static str> {
+        match self.edits.corrections.last()? {
+            Correction::Illustration(_, change) => Some(change.kind()),
+            _ => None,
+        }
     }
 }
 
 impl Correction {
     pub fn revert(self, layout: &mut LayoutSession) -> bool {
-        let SourceRange { block, start, end } = self.range;
+        let (range, original, marks, mut annotations, illustration) = match self {
+            Correction::Illustration(_, change) => {
+                layout.illustrations.revert(change);
+                layout.reset_pagination();
+                return false;
+            }
+            Correction::Flow(range, choice) => {
+                layout.put_flow(range, choice);
+                return true;
+            }
+            Correction::Annotation(change) => {
+                change.revert(layout);
+                return false;
+            }
+            Correction::Proof {
+                range,
+                original,
+                marks,
+                annotations,
+                illustration,
+            } => (range, original, marks, annotations, illustration),
+        };
+        let SourceRange { block, start, end } = range;
+        if let Some(change) = illustration {
+            layout.illustrations.revert(change);
+        }
         let mut new_end = end;
-        if let Some(old) = &self.original {
+        if let Some(old) = &original {
+            let revised = layout.source_document().blocks[block].text[start..end].to_owned();
+            crate::rules::replace_starts(&mut layout.flow, range, &revised, old)
+                .expect("validated forward correction has an inverse");
             layout.source_blocks_mut().0[block]
                 .text
                 .replace_range(start..end, old);
             new_end = start + old.len();
+            layout.annotations.shift(range, new_end, &mut annotations);
         }
-        layout.shift_annotations(self.range, new_end, self.marks);
-        self.original.is_some()
+        layout.shift_annotations(range, new_end, marks);
+        original.is_some()
     }
 }
 

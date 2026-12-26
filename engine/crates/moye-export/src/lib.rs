@@ -40,6 +40,7 @@
 //! fall back to InkLeaf then InkLeafExt with a warning. Damaged or restricted
 //! files are errors. `wood` selects InkWood independently of `vermilion`.
 
+mod annotation;
 mod book;
 mod control;
 mod cover;
@@ -296,7 +297,20 @@ struct Sheet {
     links: Vec<BookLink>,
     notes: Vec<NoteLink>,
     stamps: Vec<Stamp>,
+    annotations: moye_model::AnnotationLayer,
     landmarks: Vec<usize>,
+}
+
+fn plate_captions(page: &Page) -> impl Iterator<Item = Glyph> + '_ {
+    page.plates.iter().flat_map(|p| {
+        cover::letters(
+            &p.plate.caption,
+            0,
+            p.caption_x,
+            p.caption_y,
+            p.caption_size,
+        )
+    })
 }
 
 struct Publication<'a> {
@@ -313,6 +327,10 @@ impl<'a> Publication<'a> {
         self.plan.as_ref().map_or(BodyPaper::None, |p| p.paper)
     }
 
+    fn cover_texture(&self) -> Option<&'static [u8]> {
+        self.plan.as_ref()?.cover.as_ref()?.texture?.jpeg()
+    }
+
     fn new(
         session: &'a mut LayoutSession,
         options: Option<&BookOptions>,
@@ -325,6 +343,9 @@ impl<'a> Publication<'a> {
                 Some(book) => book.contents_pages(control)?,
                 None => 0,
             };
+        if plan.is_some() && session.has_leaf_breaks() {
+            session.set_first_verso((body_start - contents_start) % 2 == 1);
+        }
         Ok(Self {
             session,
             control,
@@ -392,6 +413,7 @@ impl<'a> Publication<'a> {
                 let frame = (part != BookPart::Cover)
                     .then(|| drawing::frame(&page, layout, view.verso, part));
                 if self.plan.is_none() {
+                    view.decorations.extend(plate_captions(&page));
                     let has_next = view.progress.total_pages != Some(index + 1);
                     view.links = frame.as_ref().unwrap().neighbors(&page, has_next);
                 }
@@ -409,6 +431,7 @@ impl<'a> Publication<'a> {
                         index: count,
                         part,
                         paper: view.paper,
+                        annotations: annotation::layer(self.session, part, &page),
                         page,
                         frame,
                         cover: view.cover,
@@ -441,9 +464,12 @@ impl<'a> Publication<'a> {
                 .push(Bookmark::front("目錄", self.contents_start));
         }
         if placed.is_empty() {
+            // Like the printed contents, the fallback bookmark must skip a
+            // leading blank verso or full-page plate and land on the text.
+            let first = self.session.locate(SourcePosition::default())?;
             self.bookmarks.push(Bookmark {
                 title: title(self.session).to_owned(),
-                page: self.body_start,
+                page: self.body_start + first,
                 bookmark_only: false,
                 source: Some(SourcePosition::default()),
                 spot: None,

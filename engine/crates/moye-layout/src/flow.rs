@@ -4,7 +4,9 @@ use crate::typography::{
     genre, legal_break, measure, plain_stop, punctuation, title_note, Ink, Style, BODY, PITCH,
 };
 use crate::{LayoutSession, SamplePage, SamplePages};
-use moye_model::{BlockKind, Glyph, Lane, LayoutOptions, Punctuation, SourcePosition, SourceRange};
+use moye_model::{
+    BlockKind, Glyph, Lane, LayoutOptions, Punctuation, ReadingLayer, SourcePosition, SourceRange,
+};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -116,7 +118,9 @@ impl Plan {
         let options = layout.options;
         let layer = layout.blocks[index].layer;
         let wood = options.punctuation == Punctuation::Vermilion;
-        let glosses = !layout.contents
+        let reading = layout.blocks[index].reading;
+        let glosses = reading == ReadingLayer::Auto
+            && !layout.contents
             && block.kind != BlockKind::Note
             && layer.label().is_none()
             && layer != Layer::Source;
@@ -127,6 +131,20 @@ impl Plan {
             layout.chapter_flow,
             glosses,
         );
+        if reading == ReadingLayer::Gloss {
+            let marks = marks.get_or_insert_with(Box::default);
+            // Preserve linked markers as indivisible horizontal runs.
+            let mut at = 0;
+            for marker in &marks.markers {
+                if at < marker.start {
+                    marks.notes.push(at..marker.start);
+                }
+                at = marker.end;
+            }
+            if at < block.text.len() {
+                marks.notes.push(at..block.text.len());
+            }
+        }
         if layer == Layer::Work && wood {
             marks.get_or_insert_with(Box::default).imprint =
                 Some(Imprint::new(&block.text, options.font_size / BODY));
@@ -163,11 +181,13 @@ impl Plan {
         text: &str,
         span: Range<usize>,
         y: f32,
-        font_size: f32,
+        style: Style,
         cells: &mut Vec<Cell>,
     ) -> f32 {
-        let scale = self.options.font_size / BODY;
-        let height = (17.0 * scale).max(font_size * 0.68);
+        let scale = style.grid.map_or(self.options.font_size, |_| style.size) / BODY;
+        let height = style
+            .grid
+            .map_or((17.0 * scale).max(style.size * 0.68), |g| g.pitch);
         // Snap the small red type to the shared PDF/SVG half-point grid,
         // taking the inset out of the box, not the following line's pitch.
         let top = (y * 2.0).ceil() * 0.5;
@@ -200,15 +220,26 @@ impl Plan {
         height
     }
 
-    fn gloss(&self, text: &str, range: Range<usize>, y: f32, cells: &mut Vec<Cell>) -> f32 {
+    fn gloss(
+        &self,
+        text: &str,
+        range: Range<usize>,
+        y: f32,
+        style: Style,
+        cells: &mut Vec<Cell>,
+    ) -> f32 {
         let wood = self.options.punctuation == Punctuation::Vermilion;
-        let scale =
-            (self.options.font_size / BODY).min(451.0 / f32::from(self.options.columns) / 30.2);
+        let grid = style.grid;
+        let body_size = grid.map_or(self.options.font_size, |_| style.size);
+        let scale = (body_size / BODY).min(451.0 / f32::from(self.options.columns) / 30.2);
         let size = 14.0 * scale;
         let pad = if wood { 2.0 } else { 1.0 } * scale;
-        let capacity = (((self.style.limit - self.style.first - pad) / (size * PITCH)).floor()
-            as usize)
-            .min(36);
+        let available = style.limit - style.first;
+        let capacity = match grid {
+            Some(grid) => 2 * (available / grid.pitch).round() as usize,
+            None => ((available - pad) / (size * PITCH)).floor() as usize,
+        }
+        .min(36);
         let limit = (capacity * 2).min(60);
         let begin = cells.len();
         let mut visible = Vec::with_capacity(limit + 1);
@@ -232,6 +263,8 @@ impl Plan {
                 size,
                 advance: if hidden {
                     0.0
+                } else if let Some(grid) = grid {
+                    grid.pitch * 0.5
                 } else {
                     measure(c, None, self.options.punctuation).0 * size * PITCH
                 },
@@ -284,7 +317,8 @@ impl Plan {
         };
         let right = place(right, Lane::GlossRight, shift);
         let left = place(left, Lane::GlossLeft, -shift);
-        right.max(left) + pad
+        let height = right.max(left);
+        grid.map_or(height + pad, |g| g.gloss_height(height))
     }
 
     /// Return the exclusive UTF-8 end. A gloss pair is a single break unit:
@@ -326,11 +360,11 @@ impl Plan {
             let (height, symbol) = if let Some(span) = marker {
                 marker_index += 1;
                 (
-                    self.marker(text, span.clone(), y, style.size, cells),
+                    self.marker(text, span.clone(), y, style, cells),
                     Some('\u{fffc}'),
                 )
             } else if let Some(range) = note.filter(|_| style.kind != BlockKind::Heading) {
-                let height = self.gloss(text, at..range.end, y, cells);
+                let height = self.gloss(text, at..range.end.min(text.len()), y, style, cells);
                 (height, (height > 0.0).then_some('\u{fffc}'))
             } else {
                 let cluster = text[at..].graphemes(true).next().unwrap();
@@ -341,7 +375,7 @@ impl Plan {
                     .as_ref()
                     .filter(|m| layer == Layer::Work && !m.name.contains(&at));
                 let removed = stanza || wood && marks.hidden_mark(text, at, c);
-                // Unlike quotation marks, the invisible ends of a book line
+                // In proportional flow the invisible ends of a book line
                 // retain their measured widths and participate in kinsoku.
                 let plain =
                     self.options.punctuation == Punctuation::Plain && plain_stop(text, at, c);
@@ -368,7 +402,13 @@ impl Plan {
                 };
                 let (width, ink) = measure(c, previous, stops);
                 // A hidden stop still delimits a verse or a couplet.
-                let advance = if removed || plain {
+                let advance = if let Some(grid) = style.grid {
+                    if hidden {
+                        0.0
+                    } else {
+                        grid.pitch
+                    }
+                } else if removed || plain {
                     0.0
                 } else {
                     width * PITCH * size
@@ -402,7 +442,8 @@ impl Plan {
                 if stanza && previous.is_some() {
                     end_phrase = true;
                 }
-                (advance, (!removed).then_some(c))
+                let skip_break = removed || hidden && style.grid.is_some();
+                (advance, (!skip_break).then_some(c))
             };
             if let (Some(left), Some(right)) = (previous, symbol) {
                 if marker.is_none() && legal_break(left, right) {
@@ -440,6 +481,9 @@ impl Plan {
                 }
             }
             y += height;
+            if let Some(grid) = style.grid {
+                y = grid.snap(y);
+            }
             at = cells.last().unwrap().end;
             while marks.notes.get(note_index).is_some_and(|r| at >= r.end) {
                 note_index += 1;

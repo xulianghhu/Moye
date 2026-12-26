@@ -9,12 +9,58 @@ import 'panels.dart';
 import 'reader.dart';
 import 'sheet.dart';
 import 'templates.dart';
+import 'woodblock.dart';
+
+String gridProofCount(BookPage page, LayoutOptions options) {
+  final counts = <int, int>{};
+  for (final g in page.glyphs) {
+    if (!g.hidden) counts[g.column] = (counts[g.column] ?? 0) + 1;
+  }
+  if (counts.length != options.columns ||
+      counts.values.any((n) => n != options.gridRows)) {
+    return '校样未排满，请核对行格';
+  }
+  return '实排半叶 ${counts.length} 行 · 每行 ${counts.values.first} 字';
+}
 
 class TemplateDialog extends StatefulWidget {
   const TemplateDialog({super.key, required this.reader, required this.fonts});
 
   final Reader reader;
   final BookFonts fonts;
+  static Future<String?> save(
+    BuildContext context,
+    Reader reader,
+    BodyTemplate draft,
+  ) => _TemplateDialogState.saveTemplate(context, reader, draft);
+
+  static Future<bool> delete(
+    BuildContext context,
+    Reader reader,
+    String name,
+  ) async {
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('删除模板？'),
+        content: Text('「$name」将从我的模板中移除，已应用的书页不变。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (yes != true || !context.mounted) return false;
+    reader.saveTemplates({...reader.templates}..remove(name));
+    return true;
+  }
 
   @override
   State<TemplateDialog> createState() => _TemplateDialogState();
@@ -30,6 +76,8 @@ class _TemplateDialogState extends State<TemplateDialog> {
   late BodyTemplate draft = current;
   String? _savedName;
   bool? _showSample;
+  bool _checkGrid = true;
+  bool get _fullGrid => _checkGrid && draft.layout.gridRows > 0;
   bool _rendering = false;
   ({BookPage page, LayoutOptions options, List<String> warnings})? _proof;
   String? _error;
@@ -46,15 +94,17 @@ class _TemplateDialogState extends State<TemplateDialog> {
     _rendering = true;
     while (mounted) {
       final next = draft;
+      final fullGrid = _fullGrid;
+      bool stale() => !mounted || next != draft || fullGrid != _fullGrid;
       try {
-        final page = await reader.previewTemplate(next);
-        if (!mounted || next != draft) continue;
+        final page = await reader.previewTemplate(next, fullGrid: fullGrid);
+        if (stale()) continue;
         final fonts = widget.fonts.preparePreview(page);
         await fonts.loading;
-        if (!mounted || next != draft) continue;
+        if (stale()) continue;
         _proof = (page: page, options: next.layout, warnings: fonts.warnings);
       } on Exception catch (error) {
-        if (!mounted || next != draft) continue;
+        if (stale()) continue;
         _error = '示例排版失败：$error';
       }
       setState(() => _rendering = false);
@@ -75,6 +125,15 @@ class _TemplateDialogState extends State<TemplateDialog> {
       _choose(BodyTemplate(next, draft.face, draft.paper));
 
   Future<void> _save() async {
+    final result = await saveTemplate(context, reader, draft);
+    if (result != null && mounted) setState(() => _savedName = result);
+  }
+
+  static Future<String?> saveTemplate(
+    BuildContext context,
+    Reader reader,
+    BodyTemplate draft,
+  ) async {
     final form = GlobalKey<FormState>();
     var name = '';
     final result = await showDialog<String>(
@@ -114,32 +173,13 @@ class _TemplateDialogState extends State<TemplateDialog> {
         ],
       ),
     );
-    if (result == null || !mounted) return;
+    if (result == null || !context.mounted) return null;
     reader.saveTemplates({result: draft, ...reader.templates});
-    setState(() => _savedName = result);
+    return result;
   }
 
   Future<void> _delete(String name) async {
-    final yes = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        scrollable: true,
-        title: const Text('删除模板？'),
-        content: Text('「$name」将从我的模板中移除，已应用的书页不变。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (yes != true || !mounted) return;
-    reader.saveTemplates({...reader.templates}..remove(name));
+    if (!await TemplateDialog.delete(context, reader, name) || !mounted) return;
     setState(() {
       if (_savedName == name) _savedName = null;
     });
@@ -220,8 +260,41 @@ class _TemplateDialogState extends State<TemplateDialog> {
         ),
       );
 
+  Widget _swatches(String label, List<Widget> choices) => Row(
+    spacing: 10,
+    children: [
+      Text(label, style: fieldLabel),
+      Expanded(child: Wrap(spacing: 6, runSpacing: 4, children: choices)),
+    ],
+  );
+
+  Widget _swatch(
+    String label,
+    WoodblockSwatch sample,
+    bool selected,
+    LayoutOptions options,
+  ) => Semantics(
+    selected: selected,
+    child: TextButton.icon(
+      style: TextButton.styleFrom(
+        backgroundColor: selected ? pine.withValues(alpha: .09) : surface,
+        foregroundColor: pine,
+        side: BorderSide(color: selected ? pine : border),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+        padding: const EdgeInsets.symmetric(horizontal: 7),
+        minimumSize: const Size(0, 40),
+      ),
+      icon: CustomPaint(painter: sample, size: const Size.square(22)),
+      label: Text(label),
+      onPressed: () {
+        if (!selected) _adjust(options);
+      },
+    ),
+  );
+
   Widget _controls(bool narrow) {
     final o = draft.layout;
+    final grid = o.gridRows > 0;
     final large = MediaQuery.textScalerOf(context).scale(13) > 16;
     final heading = fieldLabel.copyWith(fontSize: 15, color: pine);
     final fish = _toggle(
@@ -289,14 +362,25 @@ class _TemplateDialogState extends State<TemplateDialog> {
             minHeight: narrow ? 44 : 32,
           ),
           const SizedBox(height: 10),
-          ChoiceRow<bool>(
-            label: '版框',
-            choices: const {true: '单线', false: '双线'},
-            selected: o.singleFrame,
-            onChanged: (v) => _adjust(o.copyWith(singleFrame: v)),
-            touch: narrow,
-            minHeight: narrow ? 44 : 32,
-          ),
+          _swatches('版框', [
+            for (final edges in FrameEdges.values)
+              _swatch(
+                edges.label,
+                WoodblockSwatch.edges(edges),
+                o.edges == edges,
+                o.withEdges(edges),
+              ),
+          ]),
+          const SizedBox(height: 4),
+          _swatches('版口', [
+            for (final black in [false, true])
+              _swatch(
+                black ? '黑口' : '白口',
+                WoodblockSwatch.mouth(black),
+                o.blackMouth == black,
+                o.copyWith(blackMouth: black),
+              ),
+          ]),
           const SizedBox(height: 8),
           if (large) ...[
             fish,
@@ -317,11 +401,57 @@ class _TemplateDialogState extends State<TemplateDialog> {
             children: [
               Text('留白与字密', style: heading),
               Text(
-                '每页 ${o.columns} 栏 · 字号 ${o.fontSize.toStringAsFixed(1)} pt',
+                grid
+                    ? '小字双行 · 字号上限 ${o.fontSize.toStringAsFixed(1)} pt'
+                    : '每页 ${o.columns} 栏 · 字号 ${o.fontSize.toStringAsFixed(1)} pt',
                 style: detail,
               ),
             ],
           ),
+          _toggle(
+            '刻本行格',
+            grid,
+            (enabled) => _adjust(o.copyWith(gridRows: enabled ? 20 : 0)),
+          ),
+          if (grid) ...[
+            _step(
+              '半叶行数',
+              '右起竖栏',
+              '${o.columns} 行',
+              o.fitColumns(o.columns - 1),
+              o.fitColumns(o.columns + 1),
+              narrow,
+            ),
+            const SizedBox(height: 8),
+          ],
+          _step(
+            grid ? '每行字数' : '每栏字数',
+            grid ? '固定字格' : '换算字号',
+            '${o.fullCells} 字',
+            o.fitCells(o.fullCells - 1),
+            o.fitCells(o.fullCells + 1),
+            narrow,
+          ),
+          const SizedBox(height: 8),
+          if (grid) ...[
+            ChoiceRow<bool>(
+              label: '试排',
+              choices: const {true: '满行校样', false: '含注示例'},
+              selected: _checkGrid,
+              onChanged: (v) {
+                setState(() {
+                  _checkGrid = v;
+                  _error = null;
+                });
+                unawaited(_render());
+              },
+              touch: narrow,
+              minHeight: narrow ? 44 : 32,
+            ),
+            const SizedBox(height: 8),
+            const Text('正文顶格，夹注后从下一整格接排。题名、诗词和注释段另排。', style: detail),
+          ] else
+            const Text('按满栏汉字换算字号，夹注、标点和诗行另计。', style: detail),
           const SizedBox(height: 12),
           _step(
             '正文天头',
@@ -348,17 +478,6 @@ class _TemplateDialogState extends State<TemplateDialog> {
                 : null,
             narrow,
           ),
-          const SizedBox(height: 8),
-          _step(
-            '每栏字数',
-            '换算字号',
-            '${o.fullCells} 字',
-            o.fitCells(o.fullCells - 1),
-            o.fitCells(o.fullCells + 1),
-            narrow,
-          ),
-          const SizedBox(height: 10),
-          const Text('按满栏汉字换算字号，夹注、标点和诗行另计。', style: detail),
         ],
       ),
     );
@@ -427,6 +546,8 @@ class _TemplateDialogState extends State<TemplateDialog> {
       ],
     );
     final caption = [
+      if (_fullGrid && !_rendering && _error == null && _proof != null)
+        gridProofCount(_proof!.page, _proof!.options),
       if (widget.fonts.available(draft.face)) draft.face.label else '回退全字齊楷',
       draft.paper.label,
       o.halfRail ? '半边版心' : '完整版心',

@@ -523,7 +523,7 @@ impl<'a> Targets<'a> {
         self.check_page_box(dict)?;
         let content = dict.get_deref(b"Contents", self.pdf)?;
         if let Some(book) = &mut manifest {
-            book.page(page, dict, content.as_stream()?)?;
+            book.page(self.pdf, page, dict, content.as_stream()?)?;
         }
         match content {
             Object::Stream(s) if !s.content.is_empty() => {}

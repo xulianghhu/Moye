@@ -22,7 +22,7 @@ String _message(Exception error) => switch (error) {
   _ => '无法处理书影：$error',
 };
 
-Future<String?> _pickSource() async {
+Future<String?> pickScanSource() async {
   final file = await FilePicker.pickFile(
     dialogTitle: '选择竖排古籍扫描 PDF 或书页照片',
     type: FileType.custom,
@@ -49,7 +49,7 @@ Future<void> openScan(BuildContext context, Reader reader) async {
       if (selected == null) return;
       draft = selected.draft;
     }
-    final path = draft?.name ?? await _pickSource();
+    final path = draft?.name ?? await pickScanSource();
     if (!context.mounted || path == null) return;
     await showDialog<void>(
       context: context,
@@ -402,7 +402,7 @@ class _ScanDialogState extends State<ScanDialog> {
   Future<void> _open({bool locate = false}) async {
     final book = widget.draft;
     try {
-      final path = locate ? await _pickSource() : widget.path;
+      final path = locate ? await pickScanSource() : widget.path;
       if (!mounted || path == null) return;
       setState(() => _error = null);
       final restore = book != null && !locate;
@@ -821,7 +821,12 @@ class _ScanDialogState extends State<ScanDialog> {
   }
 
   Future<void> _submit() async {
-    final draft = ScanManuscript(_title.text, _pages);
+    final draft = ScanManuscript(
+      _title.text,
+      _pages,
+      digest: _digest,
+      bookmark: _bookmark,
+    );
     setState(() => _submitting = true);
     if (!await _flush() || !mounted) {
       if (mounted) setState(() => _submitting = false);

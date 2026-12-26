@@ -11,29 +11,49 @@ import sys
 from urllib.parse import unquote
 from zipfile import ZipFile
 
+TEXTURES = {
+    "covers": ("cangqing", "yuebai", "jiangyun", "zhuye"),
+    "papers": ("xuan", "bamboo", "aged", "qingshan", "sajin", "xuetao", "songhua",
+               "suzhu", "yanqing", "bailuo", "zhusu"),
+}
+
 
 def require_file(path):
     if not path.is_file() or not path.stat().st_size:
         raise SystemExit(f"Missing or empty file: {path}")
 
 
+def verify_textures(binary, name, copies=1):
+    # Full-size JPEGs live in Rust, not flutter_assets. A cached bridge with
+    # new Flutter swatches is not a complete bundle.
+    for folder, labels in TEXTURES.items():
+        for label in labels:
+            path = Path("resources") / folder / f"{label}.jpg"
+            require_file(path)
+            if binary.count(path.read_bytes()) != copies:
+                raise SystemExit(f"Expected {copies} embedded copies of {path} in {name}")
+    print(f"Verified {sum(map(len, TEXTURES.values()))} embedded textures in {name}")
+
+
 def verify_assets(names, read):
     # Flutter percent-encodes non-ASCII asset keys on some platforms.
     assets = {}
-    papers = {}
+    samples = {}
     for name in names:
         if "/flutter_assets/assets/book/" in name:
             assets[unquote(name.split("/")[-1])] = name
-        elif "/flutter_assets/assets/papers/" in name and not name.endswith("/"):
-            papers[name.split("/")[-1]] = name
-    thumbnails = {p.with_suffix(".png").name for p in Path("resources/papers").glob("*.jpg")}
-    if not thumbnails or set(papers) != thumbnails:
-        raise SystemExit(f"Missing or unexpected paper thumbnails: {sorted(set(papers) ^ thumbnails)}")
-    for name, path in papers.items():
-        source = Path("app/assets/papers") / name
+        elif "/flutter_assets/assets/" in name and not name.endswith("/"):
+            key = name.split("/flutter_assets/assets/")[-1]
+            if key.split("/")[0] in TEXTURES:
+                samples[key] = name
+    thumbnails = {f"{folder}/{label}.png" for folder, labels in TEXTURES.items() for label in labels}
+    if set(samples) != thumbnails:
+        raise SystemExit(f"Missing or unexpected texture thumbnails: {sorted(set(samples) ^ thumbnails)}")
+    for name, path in samples.items():
+        source = Path("app/assets") / name
         require_file(source)
         if read(path) != source.read_bytes():
-            raise SystemExit(f"Different paper thumbnail: {name}")
+            raise SystemExit(f"Different texture thumbnail: {name}")
     prepared = Path("app/assets/book")
     fonts = list(Path("resources/fonts").glob("*.ttf"))
     expected = [*fonts, *Path("resources/licenses").glob("*.txt"),
@@ -48,7 +68,7 @@ def verify_assets(names, read):
         require_file(source)
         if source.name not in assets or read(assets[source.name]) != source.read_bytes():
             raise SystemExit(f"Missing or different asset: {source.name}")
-    print(f"Verified {len(fonts)} fonts, {len(papers)} paper thumbnails and {len(expected) - len(fonts)} other assets")
+    print(f"Verified {len(fonts)} fonts, {len(samples)} texture thumbnails and {len(expected) - len(fonts)} other assets")
 
 
 def verify_zip(path, platform, root):
@@ -107,24 +127,31 @@ def main(platform):
                 for lib in ("libmoye_bridge.so", "libapp.so"):
                     if not apk.getinfo(f"lib/{abi}/{lib}").file_size:
                         raise SystemExit(f"Empty {abi}/{lib}")
+                bridge = f"lib/{abi}/libmoye_bridge.so"
+                verify_textures(apk.read(bridge), bridge)
             verify_assets(apk.namelist(), apk.read)
         with ZipFile(out, "x") as archive:
             archive.write(root, out.with_suffix(".apk").name)
     else:
         verify_assets((p.as_posix() for p in root.rglob("*") if p.is_file()),
                       lambda name: Path(name).read_bytes())
+        bridge = root / {
+            "linux": "lib/libmoye_bridge.so",
+            "windows": "moye_bridge.dll",
+            "macos": "Contents/Frameworks/libmoye_bridge.dylib",
+            "ios": "Runner",
+        }[platform]
+        require_file(bridge)
+        verify_textures(bridge.read_bytes(), bridge, 2 if platform == "macos" else 1)
         if platform == "linux":
             require_file(root / "moye")
-            require_file(root / "lib/libmoye_bridge.so")
             subprocess.run(["zip", "-qry", out.resolve(), root.name], cwd=root.parent, check=True)
         elif platform == "windows":
             require_file(root / "moye.exe")
-            require_file(root / "moye_bridge.dll")
             shutil.make_archive(str(out.with_suffix("")), "zip", root)
         else:
             if platform == "macos":
                 require_file(root / "Contents/MacOS/moye")
-                require_file(root / "Contents/Frameworks/libmoye_bridge.dylib")
                 for binary in ("MacOS/moye", "Frameworks/libmoye_bridge.dylib", "Frameworks/App.framework/App"):
                     subprocess.run(["xcrun", "lipo", root / "Contents" / binary,
                                     "-verify_arch", "arm64", "x86_64"], check=True)

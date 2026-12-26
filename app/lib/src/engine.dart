@@ -4,12 +4,16 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:ffi/ffi.dart';
 import 'package:path/path.dart' as p;
 
 import 'book.dart';
+import 'files.dart' show isManuscript;
+import 'preferences.dart';
+import 'scan_draft.dart';
 
 class Engine {
   Engine._();
@@ -18,8 +22,8 @@ class Engine {
   final _ready = Completer<SendPort>();
   final _exited = Completer<void>();
   final _pending = Queue<Completer<Object>>();
-  final _papers = <BodyPaper, ui.Image>{};
-  final _loadingPapers = <BodyPaper, Future<ui.Image>>{};
+  final _textures = <PageTexture, ui.Image>{};
+  final _loadingTextures = <PageTexture, Future<ui.Image>>{};
   late final SendPort _commands;
   bool _closing = false;
 
@@ -56,10 +60,10 @@ class Engine {
       }
       _events.close();
       _closing = true;
-      for (final image in _papers.values) {
+      for (final image in _textures.values) {
         image.dispose();
       }
-      _papers.clear();
+      _textures.clear();
       _exited.complete();
     } else {
       final reply = _pending.removeFirst();
@@ -82,20 +86,72 @@ class Engine {
   Future<OpenBook> open(Manuscript draft, LayoutOptions options) => _send({
     'op': 'open',
     'document': draft,
+    if (draft is ScanManuscript && draft.digest != null)
+      'origins': draft.origins,
     'chapter_flow': true,
     'options': options,
   });
 
-  Future<OpenBook> openFile(String path, LayoutOptions options) => _send({
-    'op': 'open_file',
-    'path': path,
-    'allow_edition': true,
-    'chapter_flow': true,
-    'options': options,
-  });
+  Future<OpenBook> openPreview(int session) =>
+      _send({'op': 'open_preview', 'session': session});
+
+  Future<OpenBook> openFile(String path, LayoutOptions options) {
+    if (isManuscript(path)) {
+      return _send({'op': 'open_manuscript', 'path': path});
+    }
+
+    return _send({
+      'op': 'open_file',
+      'path': path,
+      'allow_edition': true,
+      'chapter_flow': true,
+      'options': options,
+    });
+  }
+
+  Future<void> saveManuscript(
+    int session,
+    String path,
+    BookOptions book, {
+    Manuscript? draft,
+    List<SourceSpan>? suspectColumns,
+    String? collationNotes,
+  }) async {
+    await _send<bool>({
+      'op': 'save_manuscript',
+      'session': session,
+      'path': path,
+      'book': book,
+      if (draft != null)
+        'editor': {
+          'text': draft.text,
+          'collation_notes': collationNotes,
+          if (suspectColumns != null)
+            'suspect_columns': [
+              for (final span in suspectColumns)
+                {
+                  'block': span.start.block,
+                  'start': span.start.byte,
+                  'end': span.end.byte,
+                },
+            ],
+        },
+    });
+  }
 
   Future<Witness> collationSource(int session) =>
       _send({'op': 'collation_source', 'session': session});
+
+  Future<List<OpeningParagraph>> openingText(
+    int session,
+    List<Source> anchors,
+  ) async => (await _send<({List<OpeningParagraph> paragraphs})>({
+    'op': 'opening_text',
+    'session': session,
+    'anchors': [
+      for (final at in anchors) {'block': at.block, 'byte': at.byte},
+    ],
+  })).paragraphs;
 
   Future<OpenBook> remove(int session, int index, {int? column}) => _send({
     'op': 'remove',
@@ -142,16 +198,35 @@ class Engine {
       'book': book,
     });
     final page = result.page;
-    if (page != null && page.paper != BodyPaper.none) {
-      page.paperImage =
-          _papers[page.paper] ??
-          await _loadingPapers.putIfAbsent(
-            page.paper,
-            () => _loadPaper(page.paper),
+    if (page != null) {
+      for (final plate in page.plates) {
+        final data = await _send<TransferableTypedData>({
+          'op': 'plate_image',
+          'session': session,
+          'asset': plate.spec.asset,
+        });
+        try {
+          final codec = await ui.instantiateImageCodec(
+            data.materialize().asUint8List(),
+            targetWidth: (plate.rect.width * 3).ceil(),
+            allowUpscaling: false,
           );
+          try {
+            plate.image = (await codec.getNextFrame()).image;
+            _plateImages.attach(plate, plate.image);
+          } finally {
+            codec.dispose();
+          }
+        } on Exception {
+          throw const MoyeError('plate_image', '图版未能解码，请重新选择图片。');
+        }
+      }
     }
-    return result;
+    return _withTexture(result);
   }
+
+  // A page can still be in a spread or a PNG export after the reader moves.
+  static final _plateImages = Finalizer<ui.Image>((image) => image.dispose());
 
   // No paper decoding or font loading is needed to check glyph coverage.
   Future<PageResult> proofPage(int session, int index, BookOptions book) =>
@@ -164,11 +239,30 @@ class Engine {
         'proof': true,
       });
 
-  Future<ui.Image> _loadPaper(BodyPaper paper) async {
+  Future<PageResult> _withTexture(PageResult result) async {
+    final page = result.page;
+    if (page == null || page.original != null) return result;
+    final PageTexture texture = page.cover?.texture ?? page.paper;
+    if (texture == BodyPaper.none) return result;
+    final image =
+        _textures[texture] ??
+        await _loadingTextures.putIfAbsent(
+          texture,
+          () => _loadTexture(texture),
+        );
+    if (page.cover case final cover?) {
+      cover.textureImage = image;
+    } else {
+      page.paperImage = image;
+    }
+    return result;
+  }
+
+  Future<ui.Image> _loadTexture(PageTexture texture) async {
     try {
-      final data = await _send<TransferableTypedData>({
-        'op': 'paper_texture',
-        'paper': paper.name,
+      final data = await _send<TransferableTypedData>(switch (texture) {
+        BodyPaper paper => {'op': 'paper_texture', 'paper': paper.name},
+        CoverScheme scheme => {'op': 'cover_texture', 'scheme': scheme.name},
       });
       final codec = await ui.instantiateImageCodec(
         data.materialize().asUint8List(),
@@ -179,14 +273,14 @@ class Engine {
           image.dispose();
           throw const MoyeError('closed', '排版引擎已关闭');
         }
-        return _papers[paper] = image;
+        return _textures[texture] = image;
       } finally {
         codec.dispose();
       }
     } on Exception catch (error) {
-      throw MoyeError('paper', '无法载入${paper.label}：$error');
+      throw MoyeError('paper', '无法载入${texture.label}：$error');
     } finally {
-      _loadingPapers.remove(paper);
+      _loadingTextures.remove(texture);
     }
   }
 
@@ -195,14 +289,14 @@ class Engine {
     int index, {
     required BookPart part,
     required BookOptions book,
-  }) => _send({
+  }) => _send<PageResult>({
     'op': 'edition_page',
     'session': session,
     'part': part.name,
     'index': index,
     'book': book,
     if (part != BookPart.cover) 'render_scale': Edition.renderScale,
-  });
+  }).then(_withTexture);
 
   Future<int> locate(int session, Source source) => _send({
     'op': 'locate',
@@ -210,10 +304,15 @@ class Engine {
     'source': {'block': source.block, 'byte': source.byte},
   });
 
-  Future<RetainedLocation> locateRetained(int session, Source source) => _send({
+  Future<RetainedLocation> locateRetained(
+    int session,
+    Source source, {
+    bool plate = false,
+  }) => _send({
     'op': 'locate_retained',
     'session': session,
     'source': {'block': source.block, 'byte': source.byte},
+    if (plate) 'plate': true,
   });
 
   Future<Configuration> configure(int session, LayoutOptions options) =>
@@ -230,6 +329,36 @@ class Engine {
     };
   }
 
+  Future<FlowSelection> flowChoice(
+    int session,
+    SourceSpan range,
+    String expected,
+  ) => _send({
+    'op': 'flow_choice',
+    'session': session,
+    'range': _range(range),
+    'expected': expected,
+  });
+
+  Future<OpenBook> setFlow(
+    int session,
+    SourceSpan range,
+    String expected,
+    FlowChoice choice,
+  ) => _send({
+    'op': 'set_flow',
+    'session': session,
+    'range': _range(range),
+    'expected': expected,
+    'choice': {
+      'start': choice.start.name,
+      'paragraph': {'layer': choice.layer.name, 'keep_next': choice.keepNext},
+    },
+  });
+
+  Future<OpenBook> setCanonOnly(int session, bool enabled) =>
+      _send({'op': 'set_canon_only', 'session': session, 'enabled': enabled});
+
   Future<OpenBook> replace(
     int session,
     SourceSpan range,
@@ -241,6 +370,40 @@ class Engine {
     'range': _range(range),
     'expected': expected,
     'text': text,
+  });
+
+  Future<OpenBook> setPlate(
+    int session,
+    SourceSpan range,
+    String expected, {
+    int? columns,
+    String caption = '',
+    Uint8List? image,
+  }) => _send({
+    'op': 'set_plate',
+    'session': session,
+    'range': _range(range),
+    'expected': expected,
+    'plate': columns == null
+        ? null
+        : <String, Object?>{
+            'columns': columns,
+            'caption': caption,
+            'image': ?image,
+          },
+  });
+
+  Future<OpenBook> setFolio(
+    int session,
+    SourceSpan range,
+    String expected,
+    Json? folio,
+  ) => _send({
+    'op': 'set_folio',
+    'session': session,
+    'range': _range(range),
+    'expected': expected,
+    'folio': folio,
   });
 
   Future<OpenBook> markName(
@@ -255,6 +418,41 @@ class Engine {
     'expected': expected,
     'enabled': enabled,
   });
+
+  Future<List<BookAnnotation>> annotationsAt(
+    int session,
+    SourceSpan range,
+    String expected,
+  ) async {
+    final reply = await _send<({List<BookAnnotation> items})>({
+      'op': 'annotations_at',
+      'session': session,
+      'range': _range(range),
+      'expected': expected,
+    });
+    return reply.items;
+  }
+
+  Future<OpenBook> annotate(
+    int session,
+    BookAnnotation item,
+    String expected, {
+    required bool remove,
+  }) => _send({
+    'op': 'annotate',
+    'session': session,
+    'expected': expected,
+    'remove': remove,
+    'annotation': {
+      'range': _range(item.range),
+      'kind': item.kind.name,
+      'ink': item.ink.name,
+      'text': item.text,
+    },
+  });
+
+  Future<Progress> showAnnotations(int session, bool visible) =>
+      _send({'op': 'show_annotations', 'session': session, 'visible': visible});
 
   Future<Progress> setName(int session, SourceSpan range, bool enabled) {
     return _send({
@@ -328,6 +526,8 @@ class Engine {
       _send({'op': 'export_cancel', 'session': session, 'job': job});
 
   Future<void> close(int session) async {
+    // Shutdown drains all remaining handles, including an open trial layout.
+    if (_closing) return _exited.future;
     await _send<bool>({'op': 'close', 'session': session});
   }
 
@@ -428,8 +628,34 @@ Future<void> _run((SendPort, String?) init) async {
   }
 }
 
+SavedManuscript _manuscript(Json json) {
+  final book = json['book'] as Json;
+  final settings = Preferences.fromJson({...book, 'layout': json['options']});
+  final editor = json['editor'] as Json?;
+  return (
+    options: settings.layout,
+    publication: BookOptions(
+      style: settings.style,
+      title: book['title'] as String?,
+      author: book['author'] as String?,
+      supplement: book['supplement'] == true,
+    ),
+    draft: editor == null ? null : Manuscript.fromEditor(editor),
+    suspectColumns: (editor?['suspect_columns'] as List?)
+        ?.cast<Json>()
+        .map(sourceSpan)
+        .toList(growable: false),
+    collationNotes: editor?['collation_notes'] as String?,
+  );
+}
+
 Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
   final op = request['op'] as String;
+  if (request['plate'] case final Json plate when op == 'set_plate') {
+    if (plate['image'] case final Uint8List image) {
+      plate['image'] = base64Encode(image);
+    }
+  }
   final result = bindings(request);
 
   Progress progress() {
@@ -468,6 +694,32 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
   );
 
   switch (op) {
+    case 'save_manuscript':
+      if (result['path'] != request['path']) {
+        throw const FormatException('排版库未确认书稿保存位置。');
+      }
+      return true;
+    case 'annotations_at':
+      return (
+        items: [
+          for (final a in (result['items'] as List).cast<Json>())
+            BookAnnotation.fromJson(a),
+        ],
+      );
+    case 'opening_text':
+      return (
+        paragraphs: <OpeningParagraph>[
+          for (final p in (result['paragraphs'] as List).cast<Json>())
+            (
+              block: p['block'] as int,
+              openingBlock: p['opening_block'] as int,
+              text: p['text'] as String,
+              changed: p['changed'] as bool,
+              before: p['before'] as bool,
+              after: p['after'] as bool,
+            ),
+        ],
+      );
     case 'collation_source':
       return (
         title: result['title'] as String,
@@ -479,20 +731,40 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
         skipped: result['skipped'] as int,
       );
     case 'paper_texture':
+    case 'cover_texture':
+    case 'plate_image':
       return TransferableTypedData.fromList([
         base64Decode(result['jpeg_base64'] as String),
       ]);
+    case 'flow_choice':
+      final choice = result['choice'] as Json;
+      final paragraph = choice['paragraph'] as Json;
+      return (
+        choice: (
+          start: StartRule.values.byName(choice['start'] as String),
+          layer: ReadingLayer.values.byName(paragraph['layer'] as String),
+          keepNext: paragraph['keep_next'] as bool,
+        ),
+        heading: result['heading'] as bool,
+      );
     case 'open':
     case 'open_file':
+    case 'open_manuscript':
+    case 'open_preview':
     case 'replace':
+    case 'set_flow':
+    case 'set_canon_only':
     case 'mark_name':
+    case 'annotate':
+    case 'set_plate':
+    case 'set_folio':
     case 'remove':
     case 'remove_columns':
     case 'remove_pages':
     case 'undo':
     case 'restore':
       final id = result['session'] as int;
-      final editing = op != 'open' && op != 'open_file';
+      final editing = op != 'open_preview' && request.containsKey('session');
       if (editing && request['session'] != id) {
         throw const FormatException('编辑结果与当前排版会话不符。');
       }
@@ -506,13 +778,37 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
             )
           : metadata();
       final correction = result['undo_correction'] as Json?;
+      final reading = result['reading'] as Json?;
+      SavedManuscript? saved;
+      if (op == 'open_manuscript') {
+        try {
+          saved = _manuscript(result['manuscript'] as Json);
+        } on FormatException {
+          bindings({'op': 'close', 'session': id});
+          sessions.remove(id);
+          rethrow;
+        }
+      }
       return OpenBook(
         session: id,
+        manuscript: saved,
+        reading: reading == null
+            ? null
+            : (
+                canonOnly: reading['canon_only'] as bool,
+                hiddenBlocks: Set<int>.unmodifiable(
+                  (reading['hidden_blocks'] as List).cast<int>(),
+                ),
+              ),
+        undoIllustration: correction?['illustration'] as String?,
+        hasIllustrations: result['has_illustrations'] == true,
         undoCorrection: correction == null
             ? null
             : (
                 range: sourceSpan(correction['range'] as Json),
                 original: correction['original'] as String?,
+                flow: correction['flow'] == true,
+                annotation: correction['annotation'] == true,
               ),
         canUndo: editing && (result['can_undo'] as bool),
         canRestore: editing && (result['can_restore'] as bool),
@@ -565,6 +861,7 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
         metadata: result.containsKey('title') ? metadata() : null,
       );
     case 'set_name':
+    case 'show_annotations':
     case 'progress':
       return progress();
     case 'sample_pages':

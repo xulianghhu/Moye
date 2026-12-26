@@ -124,14 +124,40 @@ pub(super) fn svg_page(
         )?;
     }
     if let Some(cover) = &sheet.cover {
+        if cover.texture.is_some() {
+            if mode == Svg::Spine {
+                write!(
+                    out,
+                    r#"<image width="{w}" height="{h}" preserveAspectRatio="none" xlink:href="cloth.jpg"/>"#
+                )?;
+            }
+        } else {
+            write!(
+                out,
+                r##"<rect width="{w}" height="{h}" fill="#{:06x}"/>"##,
+                cover.rgb
+            )?;
+        }
         write!(
             out,
-            r##"<rect width="{w}" height="{h}" fill="#{:06x}"/><rect x="{}" y="{}" width="{}" height="{}" fill="#{:06x}" stroke="#{ink:06x}" stroke-width="{}"/>"##,
-            cover.rgb, cover.x, cover.y, cover.width, cover.height, cover.paper, cover.stroke_width
+            r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#{:06x}" stroke="#{ink:06x}" stroke-width="{}"/>"##,
+            cover.x, cover.y, cover.width, cover.height, cover.paper, cover.stroke_width
         )?;
     }
     if let Some(frame) = &sheet.frame {
         ornaments(&mut out, frame)?;
+    }
+    for p in &page.plates {
+        let id = &p.plate.asset;
+        let resource = match mode {
+            Svg::Spine => format!(r#"xlink:href="plate-{id}.jpg""#),
+            Svg::Inline => format!(r#"data-plate="{id}""#),
+        };
+        write!(
+            out,
+            r#"<g class="moye-decoration"><image x="{}" y="{}" width="{}" height="{}" {resource}/></g>"#,
+            p.x, p.y, p.width, p.height
+        )?;
     }
     let mut landmarks = sheet.landmarks.iter().copied().peekable();
     let mut block = None;
@@ -271,6 +297,7 @@ pub(super) fn svg_page(
         }
         write!(out, "</g>")?;
     }
+    crate::annotation::svg(&mut out, &sheet.annotations, fonts)?;
     // Anchor the transparent hit boxes, not copies of the source text.
     for note in &sheet.notes {
         let n = body_start + session.locate_with(note.target, || control.check())? + 1;
@@ -325,6 +352,8 @@ enum Assets<'a> {
         fonts: &'a Fonts,
         s2t: Option<Crc>,
         paper: bool,
+        cloth: bool,
+        plates: &'a std::collections::BTreeSet<&'a str>,
     },
     Images {
         cover: bool,
@@ -387,11 +416,30 @@ fn package(
         r#"</metadata><manifest><item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>
 <item id="style" href="book.css" media-type="text/css"/>"#
     )?;
-    if let Assets::Text { fonts, paper, .. } = assets {
+    if let Assets::Text {
+        fonts,
+        paper,
+        cloth,
+        plates,
+        ..
+    } = assets
+    {
+        for id in plates {
+            write!(
+                out,
+                r#"<item id="plate-{id}" href="plate-{id}.jpg" media-type="image/jpeg"/>"#
+            )?;
+        }
         if paper {
             write!(
                 out,
                 r#"<item id="paper" href="paper.jpg" media-type="image/jpeg"/>"#
+            )?;
+        }
+        if cloth {
+            write!(
+                out,
+                r#"<item id="cloth" href="cloth.jpg" media-type="image/jpeg"/>"#
             )?;
         }
         for face in fonts.used() {
@@ -461,11 +509,19 @@ pub(super) fn write(
     let body_start = publication.body_start;
     let control = publication.control;
     let paper = publication.paper().jpeg();
+    let cloth = publication.cover_texture();
+    let plate_count = publication.session.printed_assets().len();
     let mut s2t = publication.session.s2t_applied().then(Crc::new);
     let count = publication.pages(|sheet, session| {
         // Leave room in the classic ZIP directory for metadata and font files.
         let data = svg_page(sheet, session, body_start, fonts, control, Svg::Spine)?;
-        if sheet.index + 1 + 5 + usize::from(paper.is_some()) + fonts.used().count()
+        if sheet.index
+            + 1
+            + 5
+            + plate_count
+            + usize::from(paper.is_some())
+            + usize::from(cloth.is_some())
+            + fonts.used().count()
             >= usize::from(u16::MAX)
         {
             return Err(ExportError::TooLarge);
@@ -477,8 +533,23 @@ pub(super) fn write(
         zip.write_all(&data)?;
         Ok(())
     })?;
+    let plates = publication.session.printed_assets();
+    for id in &plates {
+        control.check()?;
+        zip.start_file(format!("plate-{id}.jpg"), stored())?;
+        zip.write_all(
+            publication
+                .session
+                .plate_asset(id)
+                .ok_or(ExportError::Invalid("缺少图版资源"))?,
+        )?;
+    }
     if let Some(bytes) = paper {
         zip.start_file("paper.jpg", stored())?;
+        zip.write_all(bytes)?;
+    }
+    if let Some(bytes) = cloth {
+        zip.start_file("cloth.jpg", stored())?;
         zip.write_all(bytes)?;
     }
     control.stage(ExportStage::Fonts)?;
@@ -513,6 +584,8 @@ pub(super) fn write(
             fonts,
             s2t,
             paper: paper.is_some(),
+            cloth: cloth.is_some(),
+            plates: &plates,
         },
         &publication.bookmarks,
         count,

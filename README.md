@@ -4,7 +4,13 @@
 
 **[下载最新正式版](https://github.com/xulianghhu/Moye/releases/latest)** · [1.6.2 发布说明与 SHA-256](https://github.com/xulianghhu/Moye/releases/tag/v1.6.2) · [全部版本](https://github.com/xulianghhu/Moye/releases)
 
-**1.6.2（构建 21）已发布。** 在竖排正文中直接改字、标专名线和撤销，试排版式模板、核查缺字、对勘底本。还可分册打印，在离线翻页书中切换装帧。Mac 另支持离线识别古籍书影。[观看 Mac 演示](#工作台演示) · [本版新功能](#本版新功能) · [操作手册](docs/user-guide.md#本版新功能)
+**1.6.2（构建 21）已发布。** 在竖排正文中直接改字、标专名线和撤销，试排版式模板、核查缺字、对勘底本。还可分册打印，在离线翻页书中切换装帧。Mac 另支持离线识别古籍书影。[1.6.2 Mac 演示](docs/images/moye-mac-1.6.2.gif) · [本版新功能](#本版新功能) · [操作手册](docs/user-guide.md#本版新功能)
+
+**1.7.0（构建 22）开发版，未发布。** [新版工作台](docs/user-guide.md#工作台与选字工具)可收起队列、在选字处校改、在当前稿副本上实时试排。把可重排稿另存为 [`.moye` 书稿](docs/user-guide.md#保存书稿与继续校改)，下次可继续编辑。还可试用[行款与经注疏](docs/user-guide.md#行款微调与经注疏)、[朱墨评点](docs/user-guide.md#朱墨评点与阅读显隐)、[原叶对照与插图](docs/user-guide.md#原书叶码对照与插图入版)及[刻本行格与版口](docs/user-guide.md#刻本行格与版口)。下方下载仍为正式版 1.6.2，不能打开 `.moye`。[1.7.0 工作台演示](#工作台演示)
+
+[手机和窄窗](docs/user-guide.md#手机与窄屏操作)从「书稿与输出」切稿和导出，精简界面预览的底栏提供阅读、校对、排版和对照。开发版「对照」可核对本次打开时的原文、查看书影或逐处取舍甲乙版本。原文与版本不需要扫描件。书影读取依赖 macOS 本机授权，重开书稿后需重新关联同一原件。只按来源段落联动到原图整页，不推测逐字位置；手标卷叶不等于已有书影。
+
+开发版还可试用[四款纹理书衣与四款素纸](docs/user-guide.md#纹理书衣与素纸)。点书衣或纸样缩略图进入对应的实时试排，应用前不改变本稿。默认仍为玄金封面、无背景。
 
 [安装](#下载与安装) · [快速使用](#快速使用) · [使用手册](docs/user-guide.md) · [技术栈](#技术栈与目录) · [开发与测试](#开发与测试) · [打包与发布](#打包与发布) · [反馈与贡献](#反馈与贡献) · [更新日志](CHANGELOG.md)
 
@@ -41,17 +47,17 @@ fc77d9681e8f12f3e102d134647feac283dc72eea11b0a55a5404272ab0ce726  Moye-1.6.2-21-
 
 ## 工作台演示
 
-**1.6.2 工作台演示 · 约 44 秒**。发布前在 Mac 上用 Flutter 测试宿主、Rust 原生桥和自拟校改练习稿录制，最后在离线 Chrome 中打开同一本书。画面中的「开发版」指录制时的版本状态。
+![1.7.0 桌面版](docs/images/moye-mac-1.7.0.gif)
 
-新建《溪山小記》，看自动题签和版心如何略去括注与副题。点目录进入《春日過橋》，约第 12 秒打开版式模板，实时对照白文和朱点，应用后换青山笺。第 23 秒起在竖栏把「石喬」改成「石橋」，给「陸安」加专名线。最后导出 HTML，拖动翻页，停在第 4 页从蝴蝶装切到线装，对照版心从中缝移到左右外缘。
-
-![墨叶 1.6.2：用《溪山小記》演示主书名、模板实时试排、就地校改与专名线，导出 HTML 后在同一页切换蝴蝶装与线装](docs/images/moye-mac-1.6.2.gif)
-
-旧版 Mac 演示：[1.6.1（构建 20）](docs/images/moye-mac-1.6.1.gif) · [1.6.0（构建 19）](docs/images/moye-mac-1.6.0.gif) · [1.5（构建 17）](docs/images/moye-mac-1.5.gif) · [1.4](docs/images/moye-mac-1.4.gif)
+<p align="center">
+  <img src="docs/images/moye-mobile-1.7.0.gif" alt="1.7.0 手机版" width="350">
+</p>
 
 ## 快速使用
 
 以下操作适用于 **1.6.2**。旧版用户请参阅 [1.6.1](https://github.com/xulianghhu/Moye/blob/88f8fd60ad554721a9b304dd9edb38338c7116a8/README.md)、[1.6.0](https://github.com/xulianghhu/Moye/blob/fd1aec67758a64c1dbfdd0c59aeddd327847150e/README.md)或 [1.5.2 使用说明](https://github.com/xulianghhu/Moye/blob/7b211989f1cbde9ef0136975bc1e5784dc5d82c4/README.md)。
+
+旧版 Mac 演示：[1.6.1（构建 20）](docs/images/moye-mac-1.6.1.gif) · [1.6.0（构建 19）](docs/images/moye-mac-1.6.0.gif) · [1.5（构建 17）](docs/images/moye-mac-1.5.gif) · [1.4](docs/images/moye-mac-1.4.gif)
 
 1. **添加文稿**。初次使用可点「更多操作 → 用示例新建」，试排[《江南小記》](resources/samples/江南小記.txt)。空队列里的示例只供预览。
 2. **排版与校读**。选择正文字体，在「更多配置」里调整句读、版心和封面配色。点目录跳正文，点「样页」检查注释、夹注和诗词，滚轮可放大到 4 倍。
@@ -103,7 +109,7 @@ fc77d9681e8f12f3e102d134647feac283dc72eea11b0a55a5404272ab0ce726  Moye-1.6.2-21-
 
 ## 开发与测试
 
-复现正式版请使用 [v1.6.2 标签源码](https://github.com/xulianghhu/Moye/tree/v1.6.2)。每段命令均从仓库根目录开始，示例使用 macOS / Linux shell。
+以下命令在本分支构建的是 **1.7.0 开发版**。复现正式版请使用 [v1.6.2 标签源码](https://github.com/xulianghhu/Moye/tree/v1.6.2)。每段命令均从仓库根目录开始，示例使用 macOS / Linux shell。
 
 安装 Rust stable（最低 1.85，含 Cargo 和 rustfmt）、Flutter 3.50 及以上（Dart 3.14）和[目标平台工具链](app/README.md#准备与运行)。首次获取依赖需要联网。先运行 `flutter doctor -v` 检查环境。
 
@@ -161,7 +167,7 @@ flutter test --no-pub
 
 试用包不等于正式发布。维护者将成品和校验文件放入项目根 `dist/`，不要覆盖旧包。签名和可选 PDFium 的限制见[下载与安装](#下载与安装)。
 
-**Release 构建不是正式发布。** 仓库没有一键发版脚本。先核对 [Flutter 版本与构建号](app/pubspec.yaml)（当前 `1.6.2+21`）、[Rust 工作区版本](engine/Cargo.toml)（`1.6.2`）、锁文件及[更新日志](CHANGELOG.md)。在干净的检出中用 `git status --short` 和 `git rev-parse HEAD` 确认并记录构建提交，再运行测试、构建和验收。
+**Release 构建不是正式发布。** 仓库没有一键发版脚本。先核对 [Flutter 版本与构建号](app/pubspec.yaml)（本分支 `1.7.0+22`）、[Rust 工作区版本](engine/Cargo.toml)（`1.7.0`）、锁文件及[更新日志](CHANGELOG.md)。在干净的检出中用 `git status --short` 和 `git rev-parse HEAD` 确认并记录构建提交，再运行测试、构建和验收。
 
 ### 构建目标平台
 

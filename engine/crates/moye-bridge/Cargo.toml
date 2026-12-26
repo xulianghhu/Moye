@@ -9,6 +9,7 @@ publish.workspace = true
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+base64 = "0.22"
 moye-layout.workspace = true
 moye-model.workspace = true
 moye-import.workspace = true
@@ -16,6 +17,5 @@ moye-export.workspace = true
 moye-edition.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
+crc32fast = "1"
 tempfile = "3"

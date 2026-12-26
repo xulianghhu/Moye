@@ -6,7 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+image = { version = "=0.25.9", default-features = false, features = ["jpeg", "png"] }
 moye-model.workspace = true
+sha2 = "0.10"
 unicode-general-category.workspace = true
 unicode-segmentation.workspace = true
 zhhz = "0.8.2"

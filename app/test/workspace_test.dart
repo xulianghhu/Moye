@@ -13,8 +13,9 @@ import 'package:moye/src/cover.dart';
 import 'package:moye/src/engine.dart';
 import 'package:moye/src/files.dart' show macDocuments;
 import 'package:moye/src/fonts.dart';
+import 'package:moye/src/layout_details.dart';
 import 'package:moye/src/panels.dart'
-    show muted, noticeColor, progressColor, savedColor, seal;
+    show TemplateStrip, muted, noticeColor, progressColor, savedColor, seal;
 import 'package:moye/src/preferences.dart';
 import 'package:moye/src/reader.dart';
 import 'package:moye/src/scan.dart';
@@ -93,9 +94,12 @@ class _DelayedPage extends Fake implements Engine {
 
 Future<void> settleReader(WidgetTester tester, Reader reader) async {
   await tester.pump();
+  // The measured canvas may request a partner leaf after its first layout.
+  await tester.pump();
   // Native export and font I/O run on a real clock, not tester.pump's clock.
   final elapsed = Stopwatch()..start();
   while (reader.busy ||
+      find.byType(LinearProgressIndicator).evaluate().isNotEmpty ||
       find.byType(CircularProgressIndicator).evaluate().isNotEmpty) {
     if (elapsed.elapsed > const Duration(seconds: 10)) {
       fail('等待工作台空闲超时：${reader.activity ?? '载入预览'}');
@@ -147,12 +151,28 @@ Finder swatch(String label) => find.byWidgetPredicate(
   description: '样片 $label',
 );
 
-Future<void> openGroup(WidgetTester tester, String title) async {
-  final header = find.text(title);
-  await tester.ensureVisible(header);
+Finder inLayout(Finder target) =>
+    find.descendant(of: find.byType(LayoutDetails), matching: target);
+
+Future<void> layoutTap(
+  WidgetTester tester,
+  Reader reader,
+  Finder target,
+) async {
+  await tester.ensureVisible(target);
   await tester.pumpAndSettle();
-  await tester.tap(header);
-  await tester.pumpAndSettle();
+  await tester.tap(target);
+  await settleReader(tester, reader);
+}
+
+Future<void> compactLayout(
+  WidgetTester tester,
+  Reader reader,
+  String label,
+) async {
+  await layoutTap(tester, reader, find.text('排版'));
+  expect(find.byType(LayoutDetails), findsOneWidget);
+  await layoutTap(tester, reader, inLayout(find.text(label)));
 }
 
 Future<void> chooseFormat(WidgetTester tester, BookFormat format) async {
@@ -163,6 +183,173 @@ Future<void> chooseFormat(WidgetTester tester, BookFormat format) async {
 }
 
 void main() {
+  testWidgets('桌面从校改切到原叶对照，按正文页翻看并原位退出，不猜缺失书影', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 840);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(const Manuscript(title: '校本', text: '甲\n乙\n丙'));
+      await reader.configure(const LayoutOptions(columns: 1));
+      await reader.view(BookPart.body);
+      await reader.setFolio(
+        reader.page!,
+        (start: (block: 0, byte: 0), end: (block: 0, byte: 3)),
+        {'volume': '二', 'leaf': '十', 'verso': true},
+      );
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    final options = reader.options;
+    await tester.tap(find.text('校对与批注'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('对照'));
+    await settleReader(tester, reader);
+    expect(find.byType(DocumentQueue), findsNothing);
+    expect(find.textContaining('仅标记了卷叶，没有关联书影'), findsOneWidget);
+    expect(find.text('重排页'), findsOneWidget);
+    await tester.tap(find.byTooltip('下一正文页'));
+    await settleReader(tester, reader);
+    expect(reader.page!.index, 1);
+    expect(find.textContaining('本页没有原叶记录'), findsOneWidget);
+    await tester.tap(find.text('阅读'));
+    await settleReader(tester, reader);
+    expect(reader.page!.sourceText, '乙');
+    expect(reader.options, same(options));
+    expect(find.byType(DocumentQueue), findsOneWidget);
+    await tester.tap(find.text('对照'));
+    await settleReader(tester, reader);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byType(BookViewport), findsOneWidget);
+    expect(reader.page!.index, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('宽屏顶栏切换稿件与收放队列，详细排版可直接进入且取消不动本稿', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1400, 1000);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    await tester.runAsync(() async {
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      for (final title in ['甲稿', '乙稿']) {
+        await reader.openDraft(
+          Manuscript(title: title, text: '$title\n雙行【小注】原文'),
+        );
+        await reader.view(BookPart.body);
+      }
+    });
+    addTearDown(reader.dispose);
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    final paper = tester.getRect(find.byType(BookViewport));
+    expect(
+      tester.getRect(find.byType(DocumentQueue)).width,
+      inInclusiveRange(390, 465),
+    );
+    expect(find.text('保存书稿'), findsOneWidget);
+    await tester.tap(find.byTooltip('收起转换队列'));
+    await settleReader(tester, reader);
+    expect(find.byType(DocumentQueue), findsNothing);
+    expect(
+      tester.getRect(find.byType(BookViewport)).center.dx,
+      lessThan(paper.center.dx),
+    );
+    await tester.tap(find.byTooltip('切换文稿'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.widgetWithText(CheckedPopupMenuItem<QueueEntry>, '甲稿'),
+    );
+    await settleReader(tester, reader);
+    expect(reader.selected, reader.queue.first);
+    await tester.tap(find.byTooltip('展开转换队列'));
+    await settleReader(tester, reader);
+    final page = reader.page;
+    final options = reader.options;
+    await tester.tap(find.text('详细排版'));
+    await settleReader(tester, reader);
+    expect(find.text('应用版式'), findsOneWidget);
+    await tester.tap(find.byType(Switch).first);
+    await settleReader(tester, reader);
+    await tester.tap(find.text('取消'));
+    await settleReader(tester, reader);
+    expect(reader.page, same(page));
+    expect(reader.options, same(options));
+    await tester.tap(find.byTooltip('打开文稿处理'));
+    await settleReader(tester, reader);
+    expect(find.text('智能排版'), findsOneWidget);
+    await layoutTap(tester, reader, find.text('取消'));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
+  testWidgets('未保存书稿在退出和清空前提示，取消保留队列，保存后不再拦截退出', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1050, 740);
+    addTearDown(tester.view.reset);
+    late Reader reader;
+    late BookFonts fonts;
+    late Directory root;
+    await tester.runAsync(() async {
+      root = await Directory.systemTemp.createTemp('moye-exit-');
+      fonts = await BookFonts.load();
+      reader = Reader(await startNativeEngine());
+      await reader.openDraft(const Manuscript(title: '未刊', text: '手稿'));
+    });
+    addTearDown(reader.dispose);
+    addTearDown(() => root.delete(recursive: true));
+    await tester.pumpWidget(
+      MoyeApp(
+        home: Workspace(reader: reader, fonts: fonts),
+      ),
+    );
+    await settleReader(tester, reader);
+    expect(find.textContaining('书稿未保存'), findsOneWidget);
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    expect(find.text('保存书稿…'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    final context = tester.element(find.byType(Workspace));
+    final exit = Workspace.confirmExit(context, reader);
+    await tester.pumpAndSettle();
+    expect(find.text('有 1 份书稿尚未保存'), findsOneWidget);
+    await tester.tap(find.text('返回工作台'));
+    await tester.pumpAndSettle();
+    expect(await exit, isFalse);
+    final removal = DocumentQueue.confirmRemoval(context, reader);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('生成成品不能代替保存书稿'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await removal;
+    expect(reader.queue.single.draft!.text, '手稿');
+    await tester.runAsync(
+      () => reader.saveManuscript(Rect.zero, directory: root),
+    );
+    await settleReader(tester, reader);
+    expect(find.textContaining('书稿未保存'), findsNothing);
+    expect(await Workspace.confirmExit(context, reader), isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(reader.shutdown);
+  });
+
   test('分区按指定正文顺序归入双行夹注，遮罩不入稿，旧稿可恢复', () {
     final gloss = ScanZone(
       3,
@@ -453,7 +640,9 @@ void main() {
     var closed = false;
     late Directory library;
     ScanDraft? resume;
-    var digest = 'original';
+    final originalDigest = base64Encode(Uint8List(32));
+    var digest = originalDigest;
+    final previewed = <int>[];
     Future<void> waitFor(bool Function() ready) async {
       for (var i = 0; i < 250; i++) {
         await tester.pump(const Duration(milliseconds: 20));
@@ -486,6 +675,7 @@ void main() {
             'bookmark': Uint8List.fromList([42]),
           };
         case 'scanPreview':
+          previewed.add(call.arguments as int);
           return {'data': preview, 'width': 90, 'height': 60};
         case 'scanCompare':
           final args = call.arguments as Map;
@@ -622,7 +812,7 @@ void main() {
     expect(find.textContaining('原书已变动'), findsOneWidget);
     await tester.tap(find.byTooltip('关闭校对'));
     await tester.pumpAndSettle();
-    digest = 'original';
+    digest = originalDigest;
     closed = false;
     await tester.tap(find.text('打开书影'));
     await waitFor(() => find.text('继续识别').evaluate().isNotEmpty);
@@ -658,6 +848,7 @@ void main() {
     expect(reader.draft!.text, '右𠀀欄左欄\n手录万里');
     expect(reader.options.traditional, isFalse);
     expect(reader.page!.sourceText, contains('手录万里'));
+    expect(reader.page!.origins.values.map((o) => o.scan), [1, 2]);
     expect(reader.suspectColumns, [
       (start: (block: 0, byte: 10), end: (block: 0, byte: 16)),
     ]);
@@ -682,12 +873,36 @@ void main() {
           .text,
       '左',
     );
+    if (Platform.isMacOS) {
+      previewed.clear();
+      await tester.tap(find.textContaining('书影第 2 页'));
+      await tester.pumpAndSettle();
+      expect(previewed, [1]);
+      expect(find.byType(InteractiveViewer), findsWidgets);
+      await tester.enterText(find.byType(TextField).first, '三');
+      await tester.enterText(find.byType(TextField).last, '十二');
+      await tester.tap(find.text('正').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('背').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('标记叶码'));
+      await settleReader(tester, reader);
+      expect(find.textContaining('原卷三·第十二叶背'), findsOneWidget);
+      digest = 'changed';
+      await tester.tap(find.textContaining('原卷三·第十二叶背'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('原件不符'), findsOneWidget);
+      expect(previewed, [1]);
+      await tester.tap(find.text('关闭').last);
+      await tester.pumpAndSettle();
+    }
     await tester.runAsync(() => reader.remove(0));
     expect(reader.failed, isFalse, reason: reader.message);
+    expect(reader.page!.origins[0]!.scan, 2);
     expect(reader.suspectColumns, isNull);
   });
 
-  testWidgets('左栏原地展开配置，键盘可改格式；全稿被过滤时能关闭过滤并重试', (tester) async {
+  testWidgets('左栏快捷项与键盘分组试排不挤队列；全稿被过滤时能直接重试', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(900, 610);
     addTearDown(tester.view.reset);
@@ -721,41 +936,18 @@ void main() {
     expect(font.right, lessThan(format.left));
     expect(find.text('玄金'), findsOneWidget);
     expect(find.text('无背景'), findsOneWidget);
-    expect(find.text('朱色句读 · 半边版心 · 简转繁 · 移除版权页'), findsOneWidget);
+    expect(find.text('简转繁 · 移除版权页'), findsOneWidget);
     expect(find.byType(Switch), findsNothing);
-    final more = find.text('更多配置');
-    await activateByTab(tester, more);
-    await tester.pumpAndSettle();
+    expect(find.text('更多配置'), findsNothing);
+    expect(find.text('朱点').hitTestable(), findsOneWidget);
+    expect(find.text('半边').hitTestable(), findsOneWidget);
+    await activateByTab(tester, find.text('无背景'));
+    await settleReader(tester, reader);
+    expect(swatch('青山笺'), findsOneWidget);
+    expect(swatch('自定义'), findsNothing);
+    await layoutTap(tester, reader, find.text('取消'));
     expect(tester.getRect(preview), page);
     expect(tester.getRect(find.text('生成 PDF')), save);
-    expect(
-      tester.getSize(queue).height,
-      inInclusiveRange(100, size.height - 1),
-    );
-    expect(find.text('古籍版式模板…'), findsOneWidget);
-    expect(find.text('专名直线…'), findsNothing);
-    await openGroup(tester, '篇题与标记');
-    expect(find.text('专名直线…').hitTestable(), findsOneWidget);
-    expect(find.text('宋刻疏朗'), findsNothing);
-    await openGroup(tester, '篇题与标记');
-    expect(find.text('篇题波浪线'), findsNothing);
-    await openGroup(tester, '文稿处理');
-    expect(tester.widgetList<Switch>(find.byType(Switch)).map((s) => s.value), [
-      true,
-      true,
-      true,
-    ]);
-    await activateByTab(tester, find.text('无背景'));
-    await tester.pumpAndSettle();
-    expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
-    expect(swatch('青山笺').hitTestable(), findsOneWidget);
-    expect(swatch('自定义').hitTestable(), findsOneWidget);
-    expect(find.text('智能排版'), findsNothing);
-    await tester.ensureVisible(find.text('恢复默认排版'));
-    await tester.pumpAndSettle();
-    expect(find.text('恢复默认排版').hitTestable(), findsOneWidget);
-    await tester.tap(more);
-    await tester.pumpAndSettle();
     expect(tester.getSize(queue), size);
     await activateByTab(tester, find.text('PDF'));
     await tester.pumpAndSettle();
@@ -774,20 +966,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(reader.failed, isTrue);
     expect(reader.book, isNull);
-    await tester.tap(more);
-    await tester.pumpAndSettle();
-    final filter = find.descendant(
-      of: find.byWidgetPredicate(
-        (w) => w is Semantics && w.properties.label == '移除版权页',
-      ),
-      matching: find.byType(Switch),
-    );
-    await tester.tap(filter);
+    await tester.tap(find.text('保留版权页并重试'));
     await settleReader(tester, reader);
     expect(reader.page!.sourceText, '版權頁\n版權所有。');
     expect(reader.queue.single.error, isNull);
-    await tester.tap(more);
-    await tester.pumpAndSettle();
     expect(find.textContaining('简转繁 · 保留版权页'), findsOneWidget);
     expect(reader.format, BookFormat.epub);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -852,9 +1034,11 @@ void main() {
       await settleReader(tester, reader);
     }
 
-    await openFrom('排版设置');
+    await openFrom('转换队列');
     expect(reader.queue, isEmpty);
-    await tester.tap(find.text('完成'));
+    await tester.ensureVisible(find.byTooltip('返回书页'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('返回书页'));
     await tester.pumpAndSettle();
     await tester.runAsync(
       () => reader.openDraft(const Manuscript(title: '春窗', text: '一簾春雨。')),
@@ -905,7 +1089,7 @@ void main() {
     expect(find.text('请重选保存文件夹'), findsOneWidget);
     tester.view.physicalSize = const Size(360, 740);
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('排版设置'));
+    await tester.tap(find.byTooltip('转换队列'));
     await tester.pumpAndSettle();
     expect(find.text('打开保存文件夹'), findsNothing);
     expect(find.text('更改保存位置'), findsOneWidget);
@@ -944,26 +1128,19 @@ void main() {
       await settleReader(tester, reader);
     }
 
-    await tap(find.text('更多配置'));
-    await openGroup(tester, '文稿处理');
-    final toggle = find.descendant(
-      of: find.byWidgetPredicate(
-        (w) => w is Semantics && w.properties.label == '简转繁',
-      ),
-      matching: find.byType(Switch),
-    );
-    expect(tester.widget<Switch>(toggle).value, isFalse);
-    await tap(toggle);
+    await tap(find.byTooltip('打开文稿处理'));
+    await tap(find.text('简转繁'));
+    expect(reader.options.traditional, isFalse);
+    await tap(find.text('应用版式'));
     expect(reader.visiblePage!.cover!.slip, (title: '雲橋', author: '孫雲'));
-    expect(find.text('雲橋').hitTestable(), findsOneWidget);
+    expect(find.text('雲橋').hitTestable(), findsNWidgets(2));
     final notice = find.text('提示 1 项');
     expect(textColor(tester, notice), noticeColor);
     await tap(notice);
     final details = tester.widget<SelectableText>(find.byType(SelectableText));
     expect(details.data, contains('多义字'));
     await tap(find.text('好'));
-    await tester.ensureVisible(find.text('统一队列样式…'));
-    await tester.pumpAndSettle();
+    await tap(find.text('待生成').last);
     await tap(find.text('统一队列样式…'));
     expect(find.textContaining('开启简转繁'), findsOneWidget);
     expect(find.textContaining('书页背景和封面样式'), findsOneWidget);
@@ -972,18 +1149,18 @@ void main() {
     expect(reader.queue.first.book!.warnings, isEmpty);
     await tap(find.text('正文'));
     await tap(find.byTooltip('放大预览'));
-    await tap(find.text('简转繁').last);
-    await tap(find.text('保留原字').last);
+    await tap(find.byTooltip('详细排版'));
+    await layoutTap(tester, reader, find.text('文稿处理'));
+    await tap(find.text('简转繁'));
+    await tap(find.text('应用版式'));
     expect(reader.page!.sourceText, '诗稿\n云桥。');
     await tap(find.text('完成'));
-    expect(tester.widget<Switch>(toggle).value, isFalse);
     tester.view.physicalSize = const Size(360, 740);
     await tester.pumpAndSettle();
-    await tap(find.byTooltip('排版设置'));
-    expect(find.textContaining('多义字'), findsOneWidget);
-    await tap(toggle);
-    expect(tester.widget<Switch>(toggle).value, isTrue);
-    await tap(find.text('完成'));
+    await compactLayout(tester, reader, '文稿');
+    expect(find.textContaining('多义字'), findsWidgets);
+    await tap(find.text('简转繁'));
+    await tap(find.text('应用'));
     expect(reader.page!.sourceText, '詩稿\n雲橋。');
     expect(reader.draft!.text, '# 诗稿\n云桥。');
     await tester.pumpWidget(const SizedBox.shrink());
@@ -1024,23 +1201,15 @@ void main() {
       await settleReader(tester, reader);
     }
 
-    await tap(find.text('更多配置'));
-    await openGroup(tester, '文稿处理');
-    final toggle = find.descendant(
-      of: find.byWidgetPredicate(
-        (w) => w is Semantics && w.properties.label == '移除版权页',
-      ),
-      matching: find.byType(Switch),
-    );
-    expect(tester.widget<Switch>(toggle).value, isFalse);
     await tap(find.text('正文'));
     await tap(find.byTooltip('放大预览'));
-    await tap(find.text('保留版权页'));
-    await tap(find.text('移除版权页').last);
+    await tap(find.byTooltip('详细排版'));
+    await layoutTap(tester, reader, find.text('文稿处理'));
+    await tap(find.text('移除版权页'));
+    await tap(find.text('应用版式'));
     expect(reader.page!.sourceText, '原文。');
     expect(reader.page!.glyphs.first.source.block, 2);
     await tap(find.text('完成'));
-    expect(tester.widget<Switch>(toggle).value, isTrue);
     await tap(find.text('目录'));
     final contents = reader.visiblePage!;
     final title = contents.links.singleWhere((l) => l.part == BookPart.body);
@@ -1055,28 +1224,31 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     await settleReader(tester, reader);
     expect(reader.part, BookPart.body);
-    await tap(toggle);
+    await tap(find.byTooltip('打开文稿处理'));
+    await tap(find.text('移除版权页'));
+    await tap(find.text('应用版式'));
     expect(reader.page!.sourceText, contains('版权所有。'));
     tester.view.physicalSize = const Size(360, 740);
     await tester.pumpAndSettle();
-    await tap(find.byTooltip('排版设置'));
-    await tap(toggle);
+    await compactLayout(tester, reader, '文稿');
+    await layoutTap(tester, reader, find.text('移除版权页'));
     expect(find.textContaining('已跳过 1 个'), findsWidgets);
-    await tap(find.text('完成'));
+    await tap(find.text('应用'));
     await tester.runAsync(() => reader.openFile(empty.path));
     await tester.pumpAndSettle();
     expect(reader.failed, isTrue);
     expect(find.textContaining('没有可排版的文字'), findsWidgets);
-    await tester.tap(find.byTooltip('排版设置'));
+    await tester.tap(find.text('排版'));
     await tester.pumpAndSettle();
-    await tap(toggle);
+    await tap(find.text('保留版权页并重试'));
     expect(reader.page!.sourceText, '版权页\n版权所有。');
-    expect(tester.widget<Switch>(toggle).value, isFalse);
+    expect(reader.options.omitCopyright, isFalse);
+    expect(find.byType(BookViewport).hitTestable(), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(reader.shutdown);
   });
 
-  testWidgets('桌面组合随选样、折叠、换书和恢复同步，去封后仍显示纸样', (tester) async {
+  testWidgets('桌面缩略图直达独立分类，随应用、换书和恢复同步，去封后仍显示纸样', (tester) async {
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(930, 665);
     addTearDown(tester.view.reset);
@@ -1106,49 +1278,35 @@ void main() {
       expect(find.text(cover).hitTestable(), findsOneWidget);
       expect(find.text(paper).hitTestable(), findsOneWidget);
       expect(find.textContaining(' · $paper'), findsNothing);
-      expect(
-        find.text('编辑题签').hitTestable(),
-        cover == '无封面' ? findsNothing : findsOneWidget,
-      );
     }
 
-    final more = find.text('更多配置');
     summary('玄金', '无背景');
     await tap(find.byType(PaletteChip).first);
-    expect(swatch('松墨').hitTestable(), findsOneWidget);
-    expect(swatch('青山笺').hitTestable(), findsOneWidget);
-    expect(find.text('古籍版式模板…'), findsNothing);
+    expect(find.text('编辑题签'), findsOneWidget);
+    expect(find.text('书页背景'), findsNothing);
     expect(
-      find.descendant(
-        of: find.byType(PaletteSwatch),
-        matching: find.byType(Text),
-      ),
-      findsNothing,
+      tester
+          .widget<PreviewPaper>(inLayout(find.byType(PreviewPaper)))
+          .page
+          .part,
+      BookPart.cover,
     );
-    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-    await mouse.addPointer();
-    for (final name in ['松墨', '青山笺']) {
-      await tester.ensureVisible(swatch(name));
-      await tester.pumpAndSettle();
-      await mouse.moveTo(tester.getCenter(swatch(name)));
-      await tester.pump(const Duration(seconds: 1));
-      await tester.pumpAndSettle();
-      expect(find.textContaining(name, findRichText: true), findsOneWidget);
-    }
-    await mouse.removePointer();
-    await tester.pumpAndSettle();
     await tap(swatch('松墨'));
+    expect(reader.publication.style.scheme, defaultStyle.scheme);
+    await tap(find.text('应用版式'));
+    summary('松墨', '无背景');
+    await tap(find.text('无背景'));
+    expect(find.text('编辑题签'), findsNothing);
     await activateByTab(
       tester,
       find.descendant(of: swatch('青山笺'), matching: find.byType(PaletteChip)),
     );
     await settleReader(tester, reader);
-    summary('松墨', '青山笺');
     expect(
       tester.getSemantics(swatch('青山笺')),
       isSemantics(label: '青山笺', isSelected: true, isButton: true),
     );
-    await tap(more);
+    await tap(find.text('应用版式'));
     summary('松墨', '青山笺');
     await tester.runAsync(() => reader.select(reader.queue.first));
     await settleReader(tester, reader);
@@ -1156,24 +1314,25 @@ void main() {
     await tester.runAsync(() => reader.select(reader.queue.last));
     await settleReader(tester, reader);
     summary('松墨', '青山笺');
-    await tap(more);
-    await tap(find.byType(Switch).last);
-    summary('无封面', '青山笺');
+    await tap(find.text('松墨'));
+    await tap(find.text('自动封面'));
     expect(find.text('封面配色'), findsNothing);
-    await tap(more);
+    await tap(find.text('应用版式'));
+    summary('无封面', '青山笺');
     await tap(find.text('青山笺'));
     expect(swatch('玉版宣').hitTestable(), findsOneWidget);
     await tap(swatch('玉版宣'));
+    await tap(find.text('应用版式'));
     summary('无封面', '玉版宣');
     await tester.runAsync(() => reader.select(reader.queue.first));
     await settleReader(tester, reader);
     summary('玄金', '无背景');
-    expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
     await tester.runAsync(() => reader.select(reader.queue.last));
     await settleReader(tester, reader);
     summary('无封面', '玉版宣');
-    expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
-    await tap(find.text('恢复默认排版'));
+    await tap(find.text('详细排版'));
+    await tap(find.text('恢复默认'));
+    await tap(find.text('应用版式'));
     summary('玄金', '无背景');
     final ordinary = reader.selected!;
     await tester.runAsync(() async {
@@ -1190,8 +1349,7 @@ void main() {
     expect(swatch('玄金').hitTestable(), findsOneWidget);
     await tester.runAsync(() => reader.select(ordinary));
     await settleReader(tester, reader);
-    expect(find.text('封面与纸张'), findsOneWidget);
-    expect(swatch('无背景').hitTestable(), findsOneWidget);
+    summary('玄金', '无背景');
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(reader.shutdown);
   });
@@ -1228,34 +1386,35 @@ void main() {
       await settleReader(tester, reader);
     }
 
-    const samples = ['默认排版', '宋刻疏朗', '明刻密行', '诗词别集'];
-    void selected(String? label) {
-      for (final name in samples) {
-        expect(
-          tester.getSemantics(find.text(name)),
-          isSemantics(
-            isButton: true,
-            isSelected: name == label,
-            hasTapAction: true,
-          ),
-          reason: name,
-        );
-      }
+    Future<void> applySample(String name) async {
+      await tap(find.text('详细排版'));
+      await tap(find.bySemanticsLabel(RegExp('选择正文模板')));
+      final template = find.descendant(
+        of: find.byType(TemplateStrip),
+        matching: find.text(name),
+      );
+      await tap(template);
+      expect(
+        tester.getSemantics(template),
+        isSemantics(isButton: true, isSelected: true, hasTapAction: true),
+      );
+      await tap(find.text('应用版式'));
     }
 
-    expect(find.text('默认排版'), findsNothing);
-    await tap(find.text('更多配置'));
-    selected('默认排版');
-    await activateByTab(tester, find.text('宋刻疏朗'));
-    await settleReader(tester, reader);
-    selected('宋刻疏朗');
+    expect(find.text('默认排版'), findsOneWidget);
+    await tap(find.text('正文'));
+    await applySample('宋刻疏朗');
     expect(reader.part, BookPart.body);
     expect(reader.page!.face, BodyFace.serif);
     expect(reader.page!.paper, BodyPaper.xuan);
     expect(reader.options.columns, 9);
+    await tap(find.text('宋刻疏朗'));
+    expect(find.text('每页栏数'), findsOneWidget);
+    await tap(find.text('字体与字号'));
     await tap(find.byTooltip('减小正文字号'));
-    selected(null);
-    await tap(find.text('明刻密行'));
+    await tap(find.text('应用版式'));
+    expect(find.text('自定义版式'), findsOneWidget);
+    await applySample('明刻密行');
     expect(reader.options.columns, 14);
     expect(find.text('白文无标点'), findsNothing);
     final dense = reader.options;
@@ -1273,25 +1432,22 @@ void main() {
       isSemantics(label: '白文无标点', isSelected: true, isButton: true),
     );
     await tap(find.byTooltip('放大预览'));
-    await tap(find.byType(PopupMenuButton<Punctuation>));
-    await tap(find.text('朱色句读').last);
-    expect(reader.options.toJson(), dense.toJson());
-    expect(reader.page!.glyphs.last.hidden, isFalse);
-    await tap(find.byType(PopupMenuButton<Punctuation>));
-    await tap(find.text('白文无标点').last);
+    await tap(find.byTooltip('详细排版'));
+    await tap(find.text('句读与标记'));
+    await tap(inLayout(find.text('朱点')));
+    await tap(find.text('取消'));
     await tap(find.text('完成'));
     expect(reader.options.punctuation, Punctuation.plain);
     expect(reader.publication.toJson(), publication.toJson());
-    await tap(find.text('诗词别集'));
+    await applySample('诗词别集');
     expect(reader.page!.paper, BodyPaper.qingshan);
     await tester.runAsync(() => reader.select(reader.queue.first));
     await settleReader(tester, reader);
-    selected('默认排版');
+    expect(find.text('默认排版'), findsOneWidget);
     await tester.runAsync(() => reader.select(reader.queue.last));
     await settleReader(tester, reader);
-    selected('诗词别集');
-    await tap(find.text('默认排版'));
-    selected('默认排版');
+    expect(find.text('诗词别集'), findsOneWidget);
+    await applySample('默认排版');
     expect(reader.options.columns, 11);
     expect(reader.options.fontSize, 29.5);
     expect(reader.options.traditional, isFalse);
@@ -1300,16 +1456,13 @@ void main() {
     expect(reader.publication.title, '校本');
     expect(reader.publication.style.scheme, CoverScheme.indigo);
     expect(reader.format, BookFormat.epub);
-    await tap(find.text('古籍版式模板…'));
-    expect(find.text('保存为我的模板…'), findsOneWidget);
-    await tap(find.text('关闭'));
-    await openGroup(tester, '篇题与标记');
+    await tap(find.text('详细排版'));
+    expect(find.text('保存为模板…'), findsOneWidget);
+    await tap(find.text('句读与标记'));
     await tap(find.text('篇题波浪线'));
+    await tap(find.text('应用版式'));
     expect(reader.page!.glyphs.first.wave, isTrue);
-    expect(find.text('篇题波浪线已开'), findsOneWidget);
-    expect(find.text('默认排版'), findsNothing);
-    await openGroup(tester, '文字排版');
-    selected(null);
+    expect(find.text('自定义版式'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(reader.shutdown);
   });
@@ -1338,28 +1491,14 @@ void main() {
     await settleReader(tester, reader);
     final save = find.text(reader.generateLabel);
     final frame = tester.getRect(save);
-    await tester.tap(find.text('更多配置'));
+    await layoutTap(tester, reader, find.text('无背景'));
+    expect(find.text('书页背景'), findsOneWidget);
+    await tester.ensureVisible(swatch('青山笺'));
     await tester.pumpAndSettle();
-    expect(find.text('文字排版').hitTestable(), findsOneWidget);
-    const samples = ['默认排版', '宋刻疏朗', '明刻密行', '诗词别集'];
-    for (final name in samples) {
-      final label = find.text(name);
-      expect(label.hitTestable(), findsOneWidget);
-      expect(
-        tester.renderObject<RenderParagraph>(label).didExceedMaxLines,
-        isFalse,
-      );
-    }
-    await tester.ensureVisible(find.text('恢复默认排版'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('无背景'));
-    await tester.pumpAndSettle();
-    expect(find.text('默认排版'), findsNothing);
-    expect(find.text('封面与纸张').hitTestable(), findsOneWidget);
-    expect(swatch('玄金').hitTestable(), findsOneWidget);
     expect(swatch('青山笺').hitTestable(), findsOneWidget);
     await tester.tap(swatch('青山笺'));
     await settleReader(tester, reader);
+    await layoutTap(tester, reader, find.text('应用版式'));
     expect(reader.page!.paper, BodyPaper.qingshan);
     expect(find.text('讀本第12冊').hitTestable(), findsWidgets);
     expect(
@@ -1393,8 +1532,6 @@ void main() {
     await settleReader(tester, reader);
     expect(reader.visiblePage!.part, BookPart.cover);
     expect(reader.page!.paper, BodyPaper.none);
-    await tester.tap(find.text('更多配置'));
-    await tester.pumpAndSettle();
 
     final punctuation = find.text('原样');
     final rail = find.text('完整');
@@ -1431,110 +1568,76 @@ void main() {
     await settleReader(tester, reader);
     expect(reader.options.vermilion, isFalse);
     expect(reader.options.halfRail, isFalse);
-    final reset = find.text('恢复默认排版');
-    await tester.ensureVisible(reset);
-    await tester.pumpAndSettle();
-    expect(tester.getCenter(reset).dx, greaterThan(tester.getCenter(rail).dx));
-    await tester.tap(reset);
-    await settleReader(tester, reader);
+    Future<void> tap(Finder finder) => layoutTap(tester, reader, finder);
+    await tap(find.text('详细排版'));
+    await tap(find.text('恢复默认'));
+    expect(reader.options.halfRail, isFalse);
+    await tap(find.text('应用版式'));
     expect(reader.options.vermilion, isTrue);
     expect(reader.options.halfRail, isTrue);
-
-    void checkStackedChoices() {
-      expect(find.text('朱点'), findsNothing);
-      expect(find.text('朱色句读'), findsOneWidget);
-      expect(find.text('白文无标点'), findsOneWidget);
-      expect(
-        tester.getRect(find.text('完整版心')).top,
-        greaterThan(tester.getRect(find.text('原有样式')).bottom),
-      );
-    }
 
     tester.platformDispatcher.textScaleFactorTestValue = 1.35;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     await tester.pumpAndSettle();
-    checkStackedChoices();
+    expect(
+      tester.getRect(rail).top,
+      greaterThan(tester.getRect(punctuation).bottom),
+    );
     tester.platformDispatcher.clearTextScaleFactorTestValue();
     await tester.pumpAndSettle();
-
-    Future<void> checkLabels(int columns) async {
-      await tester.ensureVisible(swatch('松花笺'));
-      await tester.pumpAndSettle();
-      for (final label in ['封面配色', '书页背景']) {
-        final target = find.text(label);
-        expect(target.hitTestable(), findsOneWidget);
-        final text = tester.renderObject<RenderParagraph>(target);
-        expect(
-          text.size.width,
-          greaterThanOrEqualTo(text.getMaxIntrinsicWidth(double.infinity)),
-        );
-      }
-      final cover = tester.getRect(find.text('封面配色'));
-      final paper = tester.getRect(find.text('书页背景'));
-      expect(paper.left, cover.left);
-      expect(paper.top, greaterThan(tester.getRect(swatch('自定义')).bottom));
-      if (columns == 8) {
-        expect(paper.center.dy, tester.getCenter(swatch('无背景')).dy);
-        expect(cover.center.dy, tester.getCenter(swatch('玄金')).dy);
-      } else {
-        expect(paper.bottom, lessThan(tester.getRect(swatch('无背景')).top));
-      }
-      expect(
-        tester.getRect(swatch('松花笺')).bottom,
-        lessThan(tester.getRect(find.text('恢复默认排版')).top),
+    await tap(find.text('正文'));
+    await tap(find.byTooltip('背景与纸样'));
+    final rows = <double>{};
+    for (final paper in BodyPaper.values) {
+      final button = swatch(paper.label);
+      final chip = find.descendant(
+        of: button,
+        matching: find.byType(PaletteChip),
       );
-      final colors = [...CoverScheme.values.map((c) => c.label), '自定义'];
-      final rows = <double>{};
-      for (final (i, option) in BodyPaper.values.indexed) {
-        final optionButton = swatch(option.label);
-        final chip = find.descendant(
-          of: optionButton,
-          matching: find.byType(PaletteChip),
-        );
-        final center = tester.getCenter(chip);
-        expect(center.dx, closeTo(tester.getCenter(swatch(colors[i])).dx, 0.1));
-        if (columns == 4) {
-          final label = find.text(option.label);
-          expect(
-            tester.getRect(chip).bottom,
-            lessThan(tester.getRect(label).top),
-          );
-          expect(tester.getCenter(label).dx, closeTo(center.dx, 0.1));
-        }
-        expect(tester.widget<PaletteChip>(chip).slip, isNull);
-        expect(
-          tester.widget<PaletteChip>(chip).texture == null,
-          option == BodyPaper.none,
-        );
-        expect(
-          tester.getSemantics(optionButton),
-          isSemantics(
-            label: option.label,
-            isButton: true,
-            hasTapAction: true,
-            isSelected: option == reader.publication.style.paper,
-          ),
-        );
-        rows.add(center.dy);
-      }
-      expect(rows, hasLength(8 ~/ columns));
+      final label = find.descendant(
+        of: button,
+        matching: find.text(paper.label),
+      );
+      expect(tester.getRect(chip).bottom, lessThan(tester.getRect(label).top));
+      expect(
+        tester.getCenter(label).dx,
+        closeTo(tester.getCenter(chip).dx, .1),
+      );
+      expect(tester.widget<PaletteChip>(chip).slip, isNull);
+      rows.add(tester.getCenter(chip).dy);
     }
-
-    await tester.tap(find.text('玄金'));
-    await tester.pumpAndSettle();
-    await checkLabels(8);
-
+    expect(rows, hasLength((BodyPaper.values.length / 4).ceil()));
+    await tap(find.text('取消'));
     Future<void> choose(
       BodyPaper paper, {
       BookPart part = BookPart.body,
     }) async {
-      final button = part == BookPart.body
-          ? swatch(paper.label)
-          : find.text(paper.label);
-      await tester.ensureVisible(button);
-      await tester.pumpAndSettle();
-      await tester.tap(button);
-      await settleReader(tester, reader);
+      final compact = part == BookPart.contents;
+      if (compact) {
+        await compactLayout(tester, reader, '纸样');
+      } else {
+        await tap(find.byTooltip('背景与纸样'));
+      }
+      final option = swatch(paper.label);
+      await tap(option);
+      final chip = find.descendant(
+        of: option,
+        matching: find.byType(PaletteChip),
+      );
+      expect(
+        tester.widget<PaletteChip>(chip).texture == null,
+        paper == BodyPaper.none,
+      );
+      expect(
+        tester.getSemantics(option),
+        isSemantics(
+          label: paper.label,
+          isButton: true,
+          hasTapAction: true,
+          isSelected: true,
+        ),
+      );
+      await tap(find.text(compact ? '应用' : '应用版式'));
       expect(reader.visiblePage!.part, part);
       expect(reader.visiblePage!.paper, paper);
       expect(reader.page!.paper, paper);
@@ -1560,40 +1663,38 @@ void main() {
     await tester.tap(find.text('目录'));
     await settleReader(tester, reader);
     final contents = reader.visiblePage!;
-    await tester.tap(find.byTooltip('排版设置'));
-    await tester.pumpAndSettle();
-    checkStackedChoices();
-    await tester.ensureVisible(find.text('白文无标点'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('白文无标点'));
-    await settleReader(tester, reader);
-    expect(reader.options.punctuation, Punctuation.plain);
-    expect(reader.page!.paper, BodyPaper.sajin);
-    await tester.tap(find.text('朱色句读'));
-    await settleReader(tester, reader);
+    await compactLayout(tester, reader, '句读');
+    await tap(find.text('白文'));
+    expect(reader.options.punctuation, Punctuation.vermilion);
+    await tap(find.text('朱点'));
+    await tap(find.text('版心'));
     expect(
-      tester.getSize(find.widgetWithText(TextButton, '半边版心')).height,
+      tester.getSize(find.widgetWithText(TextButton, '半边')).height,
       greaterThanOrEqualTo(44),
     );
-    await checkLabels(4);
+    await tap(find.text('应用'));
     await choose(BodyPaper.xuetao, part: BookPart.contents);
     await choose(BodyPaper.songhua, part: BookPart.contents);
+    for (final paper in [
+      BodyPaper.suzhu,
+      BodyPaper.yanqing,
+      BodyPaper.bailuo,
+      BodyPaper.zhusu,
+    ]) {
+      await choose(paper, part: BookPart.contents);
+      final image = reader.visiblePage!.paperImage;
+      expect((image.width, image.height), (825, 1167));
+      expect(reader.page!.paperImage, same(image));
+    }
     await choose(BodyPaper.qingshan, part: BookPart.contents);
     expect(reader.visiblePage!.links, contents.links);
     await choose(BodyPaper.none, part: BookPart.contents);
     expect(reader.visiblePage!.links, contents.links);
     expect(reader.page!.index, page.index);
-    final autoCover = find.descendant(
-      of: find.byWidgetPredicate(
-        (w) => w is Semantics && w.properties.label == '自动封面',
-      ),
-      matching: find.byType(Switch),
-    );
-    await tester.ensureVisible(autoCover);
-    await tester.pumpAndSettle();
-    await tester.tap(autoCover);
-    await settleReader(tester, reader);
+    await compactLayout(tester, reader, '封面');
+    await tap(find.text('自动封面'));
     expect(find.text('封面配色'), findsNothing);
+    await tap(find.text('应用'));
     await choose(BodyPaper.bamboo, part: BookPart.contents);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(reader.shutdown);
@@ -1622,11 +1723,11 @@ void main() {
     final before = reader.page!.index;
     final chapter = reader.currentChapter;
     final picker = find.byType(PopupMenuButton<BodyFace>);
-    Future<void> choose(BodyFace face) async {
+    Future<void> choose(BodyFace face, {bool trial = false}) async {
       if (face == BodyFace.zhuque) {
         await activateByTab(tester, find.text(BodyFace.kai.label));
       } else {
-        await tester.tap(picker.last);
+        await tester.tap(picker.hitTestable());
       }
       await tester.pumpAndSettle();
       final choices = tester.widgetList<CheckedPopupMenuItem<BodyFace>>(
@@ -1654,6 +1755,7 @@ void main() {
       } else {
         await tester.tap(item);
         await settleReader(tester, reader);
+        if (trial) await layoutTap(tester, reader, find.text('应用'));
         expect(reader.page!.face, face);
       }
       await tester.pumpAndSettle();
@@ -1682,11 +1784,8 @@ void main() {
     await tester.pumpAndSettle();
     tester.view.physicalSize = const Size(360, 740);
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('排版设置'));
-    await tester.pumpAndSettle();
-    await choose(BodyFace.serif);
-    await tester.tap(find.text('完成'));
-    await tester.pumpAndSettle();
+    await compactLayout(tester, reader, '字体');
+    await choose(BodyFace.serif, trial: true);
     await tester.tap(find.text('目录'));
     await settleReader(tester, reader);
     expect(reader.visiblePage!.face, reader.publication.style.face);
@@ -1723,13 +1822,37 @@ void main() {
       await settleReader(tester, reader);
     }
 
-    await tap(find.text('无背景'));
+    await tap(find.byTooltip('封面与题签'));
     for (final choice in CoverScheme.values) {
       await tap(swatch(choice.label));
-      final cover = reader.visiblePage!.cover!;
+      final cover = tester
+          .widget<PreviewPaper>(inLayout(find.byType(PreviewPaper)))
+          .page
+          .cover!;
       expect(cover.rgb, choice.swatch);
       expect(cover.paper, choice.slipColor);
+      expect(cover.texture, choice.textured ? choice : null);
+      if (choice.textured) {
+        expect(
+          (cover.textureImage.width, cover.textureImage.height),
+          (825, 1167),
+        );
+        final swatchChip = find.descendant(
+          of: swatch(choice.label),
+          matching: find.byType(PaletteChip),
+        );
+        expect(
+          tester.widget<PaletteChip>(swatchChip).texture,
+          choice.thumbnail,
+        );
+      }
     }
+    await tap(find.text('应用版式'));
+    expect(
+      tester.widget<PaletteChip>(find.byType(PaletteChip).first).texture,
+      CoverScheme.zhuye.thumbnail,
+    );
+    await tap(find.byTooltip('封面与题签'));
     final input = find.byType(TextField);
     final sliders = find.byType(Slider);
     final preview = find.descendant(
@@ -1745,12 +1868,13 @@ void main() {
     final sample = proof().page;
     expect(sample.cover!.slip, previous!.cover!.slip);
     expect(sample.cover!.paper, 0xffffff);
+    expect(sample.cover!.texture, isNull);
     await tester.drag(sliders.first, const Offset(70, 0));
     await tester.pumpAndSettle();
     expect(proof().page, same(sample));
     expect(proof().coverRgb, isNot(previous.cover!.rgb));
     expect(reader.visiblePage, same(previous));
-    await tap(find.text('取消'));
+    await tap(find.text('取消').last);
     expect(reader.visiblePage, same(previous));
     expect(reader.publication.style.rgb, isNull);
     await tap(swatch('自定义'));
@@ -1759,21 +1883,26 @@ void main() {
     await tester.enterText(input, 'GG0000');
     await tester.pumpAndSettle();
     expect(find.textContaining('请输入六位'), findsOneWidget);
-    expect(reader.visiblePage!.cover!.rgb, CoverScheme.cinnabar.swatch);
+    expect(reader.visiblePage, same(previous));
     await tester.enterText(input, '#0a3c59');
     await tap(find.text('应用底色'));
+    expect(reader.visiblePage, same(previous));
+    await tap(find.text('应用版式'));
     expect(reader.visiblePage!.cover!.rgb, 0x0a3c59);
+    expect(reader.visiblePage!.cover!.texture, isNull);
     expect(reader.visiblePage!.cover!.paper, 0xffffff);
     expect(find.text('自定义'), findsOneWidget);
+    await tap(find.text('自定义'));
     await tap(find.text('编辑题签'));
     await tester.enterText(find.byType(TextFormField).first, ' 校本 ');
     await tap(find.byTooltip('隐藏署名'));
     await tap(find.text('应用题签'));
+    await tap(find.text('应用版式'));
     expect(reader.visiblePage!.cover!.slip, (title: '校本', author: ''));
     expect(reader.book!.author, '王羲之');
     tester.view.physicalSize = const Size(360, 740);
     await tester.pumpAndSettle();
-    await tap(find.byTooltip('排版设置'));
+    await compactLayout(tester, reader, '封面');
     await tap(find.text('自定义').last);
     expect(proof().page.cover!.slip, (title: '校本', author: ''));
     for (var i = 0; i < 3; i++) {
@@ -1782,21 +1911,25 @@ void main() {
     expect(tester.widget<TextField>(input).controller!.text, '#408080');
     expect(proof().coverRgb, 0x408080);
     await tap(find.text('应用底色'));
+    await tap(find.text('应用'));
     expect(reader.visiblePage!.cover!.rgb, 0x408080);
     expect(reader.visiblePage!.cover!.slip, (title: '校本', author: ''));
+    await compactLayout(tester, reader, '封面');
     await tap(find.text('编辑题签'));
     await tap(find.byTooltip('恢复自动标题'));
-    await tap(find.text('取消'));
+    await tap(find.text('取消').last);
     expect(reader.publication.title, '校本');
     await tap(find.text('编辑题签'));
     await tap(find.byTooltip('恢复自动标题'));
     await tap(find.byTooltip('恢复自动署名'));
     await tap(find.text('应用题签'));
+    await tap(find.text('应用'));
     expect(reader.visiblePage!.cover!.slip, (title: '蘭亭集序', author: '王羲之'));
     expect(reader.publication.author, isNull);
+    await compactLayout(tester, reader, '封面');
     await tap(find.byType(Switch).last);
-    await tap(find.text('完成'));
-    expect(reader.part, BookPart.contents);
+    await tap(find.text('应用'));
+    expect(reader.part, BookPart.body);
     expect(find.text('封面'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(reader.shutdown);
@@ -1843,7 +1976,9 @@ void main() {
     }
 
     expect(find.text('墨叶成书 · 仅调整封面'), findsOneWidget);
-    await tap(find.text('玄金'));
+    await tap(find.text('校对'));
+    expect(find.text('保版成书只读'), findsOneWidget);
+    await tap(find.text('取消'));
     expect(find.text('文字排版'), findsNothing);
     expect(find.text('篇题与标记'), findsNothing);
     expect(find.text('文稿处理'), findsNothing);
@@ -1965,7 +2100,7 @@ void main() {
     expect(find.text('选取一栏'), findsNothing);
     await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
-    await tap(find.byTooltip('排版设置'));
+    await tap(find.text('排版'));
     expect(find.text('智能排版'), findsNothing);
     expect(find.text('编辑题签'), findsOneWidget);
     await tap(find.text('完成'));
@@ -2574,6 +2709,8 @@ void main() {
       await tester.tap(find.text('好'));
       await tester.pumpAndSettle();
     }
+    await tester.tap(find.byTooltip('更多添加方式'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('新建文稿'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).first, '甲乙');
@@ -2702,8 +2839,6 @@ void main() {
     expect(find.textContaining('可翻页选末列'), findsOneWidget);
     await tester.tap(find.text('上一页'));
     await settleReader(tester, reader);
-    await tester.tap(find.text('更多配置'));
-    await tester.pumpAndSettle();
     await select();
     await tester.tap(find.text('确认删除…'));
     await tester.pumpAndSettle();
@@ -2724,20 +2859,14 @@ void main() {
     for (final target in [
       find.text('原样'),
       find.text('完整'),
-      find.text('宋刻疏朗'),
+      find.text('详细排版'),
+      find.text('无背景'),
     ]) {
       expect(
         tester.getSemantics(target),
         isSemantics(isEnabled: false, hasTapAction: false),
       );
     }
-    await tester.tap(find.text('无背景'));
-    await tester.pump();
-    await tester.pump();
-    expect(
-      tester.getSemantics(swatch('青山笺')),
-      isSemantics(isEnabled: false, hasTapAction: false),
-    );
     engine.resume.complete();
     await settleReader(tester, reader);
     expect(reader.page!.sourceText, '卷首\n校樣二');
@@ -2886,11 +3015,14 @@ void main() {
       ),
     );
     await settle();
-    final cover = find.byWidgetPredicate(
-      (w) =>
-          w is CustomPaint &&
-          w.painter is SheetPainter &&
-          (w.painter! as SheetPainter).page.part == BookPart.cover,
+    final cover = find.descendant(
+      of: find.byType(BookViewport),
+      matching: find.byWidgetPredicate(
+        (w) =>
+            w is CustomPaint &&
+            w.painter is SheetPainter &&
+            (w.painter! as SheetPainter).page.part == BookPart.cover,
+      ),
     );
     expect(reader.queue, isEmpty);
     expect(find.text('排版示例'), findsOneWidget);
@@ -2903,10 +3035,11 @@ void main() {
       isNull,
     );
     final paper = tester.getRect(cover);
-    expect(paper.top, closeTo(55, 1));
-    expect(paper.center.dx, closeTo(740, 1));
-    expect(paper.height, closeTo(657, 2));
-    expect(tester.getRect(find.byType(DocumentQueue)).left, 24);
+    final queue = tester.getRect(find.byType(DocumentQueue));
+    expect(paper.top, greaterThan(queue.top));
+    expect(paper.left, greaterThan(queue.right));
+    expect(paper.width / paper.height, closeTo(550 / 778, .001));
+    expect(queue.width, lessThan(view.physicalSize.width * .4));
     view.physicalSize = const Size(930, 665);
     await tester.pumpAndSettle();
     expect(cover, findsOneWidget);
@@ -2923,8 +3056,6 @@ void main() {
     await settle();
     expect(reader.currentChapter, reader.book!.outline.length - 1);
     expect(find.byType(BookViewport), findsOneWidget);
-    await tester.tap(find.text('更多配置'));
-    await tester.pumpAndSettle();
     await tester.tap(find.text('原样'));
     await settle();
     expect(reader.options.vermilion, isFalse);
@@ -2970,26 +3101,25 @@ void main() {
     expect(find.byType(BookViewport), findsOneWidget);
     view.physicalSize = const Size(360, 740);
     await tester.pumpAndSettle();
-    expect(find.byTooltip('排版设置'), findsOneWidget);
+    expect(find.byTooltip('排版设置'), findsNothing);
+    expect(find.text('排版'), findsOneWidget);
     final before = reader.page!.index;
     await tester.drag(find.byType(BookViewport), const Offset(140, 0));
     await settle();
     expect(reader.page!.index, before - 1);
-    await tester.tap(find.byIcon(Icons.tune));
-    await tester.pumpAndSettle();
+    await compactLayout(tester, reader, '行格');
     await tester.ensureVisible(find.byTooltip('减小每页栏数'));
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('减小每页栏数'));
     await settle();
+    await layoutTap(tester, reader, find.text('应用'));
     expect(reader.options.columns, 10);
-    await tester.tap(find.text('完成'));
-    await tester.pumpAndSettle();
     await tester.tap(find.byType(BookViewport));
     await tester.pumpAndSettle(const Duration(milliseconds: 400));
-    expect(find.byIcon(Icons.tune), findsNothing);
+    expect(find.text('排版'), findsNothing);
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
-    expect(find.byIcon(Icons.tune), findsOneWidget);
+    expect(find.text('排版'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.runAsync(reader.shutdown);
   });
@@ -3259,8 +3389,11 @@ void main() {
     await settle();
     final first = reader.outlinePreview!.page;
     final sheet = tester.widget<CustomPaint>(
-      find.byWidgetPredicate(
-        (w) => w is CustomPaint && w.painter is SheetPainter,
+      find.descendant(
+        of: find.byType(BookViewport),
+        matching: find.byWidgetPredicate(
+          (w) => w is CustomPaint && w.painter is SheetPainter,
+        ),
       ),
     );
     expect((sheet.painter! as SheetPainter).page, same(first));
@@ -3354,12 +3487,10 @@ void main() {
     await settle();
     expect(find.text('封面'), findsOneWidget);
     expect(reader.visiblePage!.cover!.slip.title, '古文選讀');
-    expect(find.text('版面预览'), findsOneWidget);
+    expect(find.text('阅读'), findsOneWidget);
     expect(find.text('古文選讀.txt'), findsOneWidget);
     await tester.tap(find.text('目录'));
     await settle();
-    await tester.tap(find.text('更多配置'));
-    await tester.pumpAndSettle();
     await tester.tap(find.bySemanticsLabel('完整版心'));
     await settle();
     final first = reader.outlinePreview!.page;

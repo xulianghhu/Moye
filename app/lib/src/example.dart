@@ -1,5 +1,16 @@
 import 'book.dart';
 
+// A continuous, unmarked sample longer than the densest possible half leaf.
+final gridExample = Manuscript(
+  title: example.title,
+  text:
+      RegExp(r'[\u4e00-\u9fff]')
+          .allMatches(example.text)
+          .map((m) => m[0]!)
+          .join() *
+      3,
+);
+
 const example = Manuscript(
   title: '江南小記',
   text: '''# 江南小記

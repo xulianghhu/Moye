@@ -1,6 +1,6 @@
 # Rust 接口与桥协议 v1
 
-墨叶 `1.6.2`（构建 21）沿用 **ABI 1**。产品版本、桥协议和[成书保版](#成书保版)中的 PDF 格式标记相互独立；旧创建者标识里的 `1.6` 不是本版产品号。
+墨叶 `1.7.0`（构建 22）开发版（未发布）与 `1.6.2`（构建 21）正式版均使用 **ABI 1**。标注「开发版」的请求和字段需配套的开发版桥。产品版本、桥协议、[书稿格式](#可编辑书稿开发版)和[成书保版](#成书保版)中的 PDF 格式标记相互独立；旧创建者标识里的 `1.6` 不是本版产品号。
 
 入口：[共享类型](../engine/crates/moye-model/src/lib.rs) · [会话](../engine/crates/moye-layout/src/lib.rs) · [C 头文件](../engine/crates/moye-bridge/include/moye.h)。从仓库根目录运行 `cargo build --manifest-path engine/Cargo.toml --release --locked -p moye-bridge`。库名 `moye_bridge`，桌面及 Android 使用对应目标的 `.dll`、`.dylib` 或 `.so`；iOS 链接对应架构的静态库并保留三个导出符号。宿主负责平台构建和装载，Rust 不依赖 Flutter。
 
@@ -32,6 +32,8 @@ macOS 附加入口 `int32_t moye_scan_pdf_pages(const uint8_t *data, size_t leng
 | --- | --- |
 | `{"op":"open","document":{"title":"示例","author":"","blocks":[{"kind":"heading","level":1,"text":"卷一"},{"text":"山川（舊注）如畫。"}]},"options":{}}` | `session` 整数句柄、`outline`（`{block,level,title}` 数组）、`progress` |
 | `{"op":"open_file","path":"/books/江南小記.txt","options":{}}` | `open` 的结果，加 `title`、`author`、`warnings`（字符串数组），不回传全书正文 |
+| `{"op":"save_manuscript","session":1,"path":"/books/校本.moye","book":{}}` | 开发版：[保存书稿](#可编辑书稿开发版)，成功返回 `path`；不覆盖任何已有文件 |
+| `{"op":"open_manuscript","path":"/books/校本.moye"}` | 开发版：同 `open_file` 的普通稿结果，另返 `manuscript:{options,book,editor}`，不套用宿主当前设置 |
 | `{"op":"export","session":1,"format":"pdf","path":"/books/新书.pdf","fonts_dir":"/fonts"}` | `path`、实际 `pages`、`warnings`（字符串数组）；`format` 可选 `pdf`、`epub` 或 `html`，带 `book` 时另有 `body_pages` |
 | `{"op":"export_start","session":1,"format":"pdf","path":"/books/新书.pdf","fonts_dir":"/fonts","book":{}}` | 与 `export` 同参；只返回本次写出的 `job`，见[单本进度与停止](#单本进度与停止) |
 | `{"op":"export_poll","session":1,"job":2}` | `job,done` 和进度字段；成功终态带 `output`，取消或失败走标准错误响应 |
@@ -57,6 +59,8 @@ macOS 附加入口 `int32_t moye_scan_pdf_pages(const uint8_t *data, size_t leng
 
 `punctuation` 还可选 `plain`（正文白文）。`top_margin`、`bottom_margin` 指正文排字区距纸边的整数 pt，范围 50–100，均默认 65；`single_frame` 和 `hide_fishtails` 默认 `false`。框线与鱼尾用于目录和正文，目录的天头地脚、页码和热区沿用固定坐标。模板名只属于工作台，桥接层接收展开后的选项。
 
+开发版[刻本行格](user-guide.md#刻本行格与版口)兼容增加 `grid_rows`（默认 0 关闭，开启取 10–46）、`black_mouth`、`side_double`（均默认 `false`）。例如 `{"columns":10,"grid_rows":20,"punctuation":"plain","black_mouth":true,"side_double":true}`。`side_double` 与 `single_frame` 同时为真时报 `invalid_options`，均为假时仍为四周双边。三项均随书稿的 `options` 保存，早期开发稿缺省时按上述默认值恢复，保留原 `single_frame`。`LayoutSession::grid_pitch()` 返回普通正文格距（pt），未定格或目录会话返回 `None`。不改 `Page`、`Glyph` 或 ABI 版本。
+
 上述为桥接层省略参数时的行为。工作台会显式传入[用户排版设置](../app/README.md#快速开始)；其初始句读、版心、文字处理和封面配色与空对象不同。
 
 `export` 和 `export_start` 的格式只有 `pdf`、`epub`、`html`。[单页 PNG 和选页长图](architecture.md#工作台书页图片)由 Flutter 取整页后绘制或拼接，不传 `format:"png"`。保存目录图时使用精确目标，不传 `defer_targets:true`。
@@ -64,6 +68,20 @@ macOS 附加入口 `int32_t moye_scan_pdf_pages(const uint8_t *data, size_t leng
 `open` 和 `open_file` 可在请求**顶层**传 `chapter_flow:true`，例如 `{"op":"open_file","path":"/books/選集.txt","chapter_flow":true}`。对应 Rust `LayoutSession::new_with_chapter_flow(document, options, true)`。同级篇目接排和朱色书名线不依赖 `smart`，同时开启 `smart` 才启用卷篇、诗词题署、注评与校本书签，详见[排版规范](typography.md)。省略或传 `false` 与 `LayoutSession::new` 一致，保留原始标题、一级标题强制另页和原有书名号显示。该策略不属于 `options`，换参、编辑、撤销、恢复与导出均沿用打开时的选择。
 
 `progress` 为 `{"ready_pages":0,"total_pages":null}`，`null` 表示未排到末页，不是 0。错误示例 `{"ok":false,"error":{"code":"invalid_source","message":"…"}}`；另有 `invalid_request`、`invalid_document`、`invalid_options`、`unknown_session`、`internal`，不可把失败当作空页。
+
+## 可编辑书稿（开发版）
+
+`{"op":"open_preview","session":1}` 在内存中复制当前稿，返回独立普通稿句柄和原有书目、分层信息。副本保留校改后的原字、图文定位、评点和显隐选择，只与来源共享不可变图片资源；不复制撤销栈、原书访问授权或已排页界。详细排版仅在该会话试排，取消或应用后 `close`，不经临时文件。保版稿拒绝此操作。
+
+仅开发版提供，沿用 ABI 1。工作台将 `.moye` 交给 `open_manuscript`，不经过导入器或 `open_file`，不重读来源文件。`save_manuscript` 必须传入本稿的 `book`，`options` 和 `chapter_flow` 取自同一个正文会话；保版返回 `read_only_edition`，在途生成期间拒绝访问。保存不消耗当前撤销栈。重开建立新句柄，尚无撤销或恢复记录。
+
+仅手编和 OCR 入队稿在保存请求顶层附 `editor:{"text":"# 卷一\n甲乙","suspect_columns":[{"block":1,"start":0,"end":3}],"collation_notes":"校记"}`。`text` 是未转换的全文编辑框，含换行和标题前缀，须与现稿逐段相符。疑栏与校记可缺省；疑栏是有序不重叠的原稿 UTF-8 半开区间。重开时 `manuscript.editor` 另有原字 `title`、`author`、`headings`（每项 `[块号,层级,前缀长度]`，前缀仅含 ASCII `#`、空格及制表符）。普通重排稿 `editor:null`，不把正文传回宿主。
+
+文件头为 ASCII `MOYE-MANUSCRIPT 1 <crc32>\n`，紧接 UTF-8 JSON，`crc32` 是对原始 JSON 字节计算的八位小写十六进制校验码，仅用于发现损坏。载荷限 128 MiB、30 万段，含 `document`、`source_s2t`、`chapter_flow`、`copyright_ranges`、`note_anchors`、`names`（有线字素的原稿 `SourcePosition` 数组）、`options`、`book` 和可选编辑数据 `editor`。独立格式版本与产品版本无关；拒绝未知版本及不能解释的顶层字段，不能忽略新字段后再写回。错误包括 `unsupported_manuscript`、`invalid_manuscript`、`manuscript_limit`、`manuscript_io` 和 `already_exists`。
+
+开发版书稿另存 `flow:{"starts":[[{"block":0,"byte":3},"lower"]],"paragraphs":[[1,{"layer":"gloss","keep_next":false}]],"canon_only":false}`。起点为原稿字素首字节，段规则为原稿块号，两表严格升序且不存默认项；旧稿缺 `flow` 时自动排版、经注疏合读。`load_flow_settings` 在注册新句柄前校验，不写入撤销记录。只看经文时文件仍含完整的注疏原字。
+
+`flow_choice` 与 `set_flow` 同 `replace` 传 `session,range,expected`；前者返回 `choice,heading`，后者传 `choice:{"start":"lower","paragraph":{"layer":"canon","keep_next":false}}`。`start` 为 `auto/column/lower/page/leaf`，`layer` 为 `auto/canon/gloss/commentary`。`set_canon_only` 传 `session,enabled`，只切换阅读和导出视图，不入撤销。两种修改同 `replace` 回包；有手工注疏或只看经文时，开稿与修改回包均附 `reading:{canon_only,hidden_blocks}`，宿主删除时须保留隐藏段。空背的 `reserved_source` 指向后续正文，定位跳过空面。
 
 ## 文字处理
 
@@ -91,7 +109,7 @@ macOS 附加入口 `int32_t moye_scan_pdf_pages(const uint8_t *data, size_t leng
 
 `wood`（ABI 1 新增布尔值）表示优先使用 `InkWood` 字库，`vermilion` 只决定是否标朱。标题正文、题注和普通正文即便出现同一符号，所用字库也可能不同，绘制端不要按段类型或字符重新推断。`wave` 标书名或篇题波浪线；`name_line`（可选，缺省 `false`）标专名直线；`hidden` 不显示，但须保留文字层和原文位置。
 
-`options.title_wave` 默认为 `false`。`LayoutSession::set_name(SourceRange, bool)` 和 `set_name` 请求采用当前删改后**原稿**单块内非空 UTF-8 半开区间；两端须为完整字素边界。加线只接受字母、汉字等文字和间隔号 `·`、`・`，分段标记由宿主分开提交。无效位置报 `invalid_source`，不完整字素或无效内容报 `invalid_name`，保版拒绝 `read_only_edition`。线条不占步进，不进入 `Document`、目录和书签，按原稿位置随校改和恢复移动，换参不丢失。重开文稿会话后须重新标记。
+`options.title_wave` 默认为 `false`。`LayoutSession::set_name(SourceRange, bool)` 和 `set_name` 请求采用当前删改后**原稿**单块内非空 UTF-8 半开区间；两端须为完整字素边界。加线只接受字母、汉字等文字和间隔号 `·`、`・`，分段标记由宿主分开提交。无效位置报 `invalid_source`，不完整字素或无效内容报 `invalid_name`，保版拒绝 `read_only_edition`。线条不占步进，不进入 `Document`、目录和书签，按原稿位置随校改和恢复移动，换参不丢失。重新导入原件后须重新标记；开发版可另存书稿后再打开。
 
 `upright`（可选，缺省 `false`）表示使用预制字形的原方向，不再顺时针旋转 90°。横排注号中采用竖排字形制备的括号使用此标志，按字面宽度居中、基线为 `y + font_size / 2`。不改变源字、注号热区和跳转协议。
 
@@ -132,6 +150,7 @@ Rust `LayoutSession::sample_pages()` 返回 `SamplePages`，各类为 `Option<Sa
 `book_page` 的 `book` 省略等于 `{}`；`export` **只有传入对象**才写完整书。两者应传相同的整份选项，不能传 `null` 或数组，不继承上一次的字段。默认 `{"cover":true,"scheme":"pine","rgb":null,"title":null,"author":null,"face":"kai"}`：
 
 - `cover:false` 不出封面，仍有印刷目录。`scheme` 可用 `gold`、`pine`、`indigo`、`sandalwood`、`celadon`、`paper`、`cinnabar`；`rgb` 可用整数 0–16777215（`0xRRGGBB`）自定底色，优先于色版，配白签。
+- 开发版[纹理书衣与素纸](user-guide.md#纹理书衣与素纸)：`scheme` 另可选 `cangqing`、`yuebai`、`jiangyun`、`zhuye`。仅使用纹理时，普通稿或保版新签的 `cover.texture` 返回对应名称。`{"op":"cover_texture","scheme":"cangqing"}` 无需会话，返回 `jpeg_base64`（825 × 1167 RGB JPEG；纯色款返回 `null`）。整幅铺底后再画签框和字，不叠画装订。自定义 `rgb` 优先。新书衣在 PDF 中只归封面资源字典所有，JPEG 字节接在封面内容流后计入 `MoyeCover`，不计入正文校验。`book.paper` 另可选 `suzhu`、`yanqing`、`bailuo`、`zhusu`，仍经 `paper_texture` 取图。`.moye` 只存选项，不存纹理字节。
 - `title`、`author` 只改封面题签，省略或 `null` 恢复自动值；空标题走自动，空署名隐藏。每项至多 4096 UTF-8 字节，不含控制字符。无效类型、未知字段返回 `invalid_request`；非法颜色范围或题签文本返回 `invalid_options`。
 - `automatic_slip.title` 与新排目录、正文和线装折口的书名共用[主书名提取](user-guide.md#自动题签与版心书名)，按当前排印文字去括注及明确分隔的副题。此处理不写回书目、章节或手填题签。
 - `face` 对应 `moye_export::BodyFace`，只切换封面以外的汉字字面（含目录、版心），不改变页号或字素坐标。`book_page` 不传字库文件，宿主按请求所选字面绘制；题签和非汉字仍用默认字库，`wood` 优先。小写取值和 `.ttf` 文件名分别为 `kai` → `InkLeaf`、`ming` → `InkColumnOne`、`wenkai` → `InkCloudTC`、`zhuque` → `InkVermilion`、`serif` → `InkSerifTC`、`hei` → `InkHarborSans`。
@@ -177,6 +196,40 @@ Rust `LayoutSession::sample_pages()` 返回 `SamplePages`，各类为 `Option<Sa
 编辑不换 `session`，保留 `title`、`author`、导入时的 `warnings`，返回更新的 `outline`、重置后的 `progress` 和两个编辑标志。客户端须丢弃旧页、选区和原文锚点，重新请求页面；若原末页已不存在，改取新末页。
 
 页越界为 `invalid_page`，空栏或栏越界为 `invalid_column`；空范围数组、逆序页段、错误字段或显式 `column:null` 为 `invalid_request`。删空全书为 `would_empty_document`，无可撤销或恢复的内容分别为 `nothing_to_undo`、`nothing_to_restore`。任一处错误均不改变正文、页进度或编辑记录。
+
+### 朱墨评点（开发版）
+
+精简预览中，正文 `book_page` 请求带 `proof:true` 时，若有可安全校对的隐藏句读，另返 `proof_stops`（`page.glyphs` 的零基序号数组）。排版库在映射到原稿坐标前，按实际排字规则识别白文和朱点夹注中隐藏的普通句读，不包括成对的结构符号、词段分隔或注号。改字和评点可跨过这些标点，`range` 和 `expected` 仍取含标点的原稿；省略此数组时不放开任何隐藏符号。注号热区、夹注分行与字形是否隐藏分别判断。
+
+新增请求仍用 ABI 1，仅限可重排正文。`annotations_at` 收 `session,range,expected`（同 `mark_name`），返回 `items`：相交的字旁标记、眉批及同篇总评。`annotate` 示例：
+
+```json
+{"op":"annotate","session":1,"expected":"聽雨","annotation":{"range":{"block":1,"start":0,"end":6},"kind":"brow","ink":"vermilion","text":"三番聽雨，寫盡一生"},"remove":false}
+```
+
+`ink` 为 `vermilion` 或 `black`。`circle`、`dot`、`sideline` 共用一层，不传 `text`；`brow`、`summary` 各自独立，须为非空单行批语，分别至多 32、64 个字素。选中已有记录内的字可修改整条，`remove:true` 移除该层；下一步撤销评点时 `undo_correction` 带 `annotation:true,original:null`。`LayoutSession::annotations()` 与 `load_annotations(Vec<moye_model::Annotation>)` 仅存取原稿锚定记录，加载在初始会话校验字素边界和同层冲突，不写历史。
+
+`show_annotations` 收 `session,visible`，只返回 `progress`，不改页界和历史。已有评点的正文页附 `annotations_visible`，本页有显示内容时另附 `annotations:{marks,glyphs}`。`marks` 按 `shape,ink,x,y,rx,ry` 给出字旁符号、颜色、中心和半径，`glyphs` 为独立批语字形，`source` 已是原稿范围。均为拼版后 pt 坐标，不并入 `page.glyphs` 或命中。隐藏时所有成书不写入这一层；带评点的 HTML 可在浏览器另行切换。
+
+`.moye` 不保存页坐标；`annotations` 保存全稿原字定位的记录数组，`annotations_hidden` 保存是否隐藏，旧稿分别默认为空和 `false`。显示评点但隐藏注疏时，注疏上的评点（包括总评）不显示、不进入成品，也不对应到相邻的经文。切回合读后仍可编辑。
+
+### 原文对照（开发版）
+
+`{"op":"opening_text","session":1,"anchors":[{"block":2,"byte":0}]}` 按需返回 `paragraphs:[{block,opening_block,text,changed,before,after}]`。`anchors` 是当前正文页各段首个原稿字位（零基段号、段内 UTF-8 字节），按段号严格升序，至多 1024 段。`block` 对应当前稿，`opening_block` 是本次打开时的段号；`changed` 比较该段编辑前后的完整原字，不计简转繁或句读。单段超过 8192 字节时仅取锚点附近的 UTF-8 节选，`before`、`after` 标明前后是否省略。单次原文总量超过 512 KiB 报 `comparison_limit`，非法或不可见的锚点分别报 `invalid_source`、`hidden_source`。
+
+`LayoutSession::opening_paragraph` 借用未变段，按需对涉及的段逆用删栏、改字记录，不消费撤销栈、不分页、不访问磁盘。已整段删去的内容没有当前锚点。基准是本次导入提取或打开书稿时的文字，不增加书稿、普通成书或常规预览字段。版本对勘仍用 `collation_source` 读取两稿各自当前保留的原字。
+
+### 原叶与图版（开发版）
+
+`open` 可传顶层 `origins:[{block,scan,digest,folio}]`，按原稿段号升序、每段一项。OCR 每页独立起段，`scan` 是零基物理页，`digest` 是扫描快照的 SHA-256（标准 Base64），两项必须同时存在或同时为空。`folio:{volume,leaf,verso}` 为手填卷、叶和正背，未标时为空；纯手工标记不含书影。授权和路径只在本机宿主持有，不传给排版或导出。`open` 和编辑结果中 `has_illustrations:true` 表示全稿有图版或来源，假时省略。
+
+`set_folio`、`set_plate` 与 `replace` 一样传 `session,range,expected`，检查原稿字素和字面，成功可撤销。另传 `folio` 或 `plate:{columns,caption,image}`，显式 `null` 清除对应标记。`columns:0` 单独占页，1–16 为随文栏数。`image` 为 PNG/JPEG 字节的标准 Base64，重配时省略沿用原图。`undo_correction.illustration` 为 `folio` 或 `plate` 时无文字逆补丁。`locate_retained` 对段首传 `plate:true` 可定位其独占图版；普通定位始终指向文字。
+
+`page`、`book_page` 的正文结果可附本页 `origins`、`plate_specs`、`plate_sources`（按原稿段号索引的图版锚点原字）。`page.plates` 给出图版规格、右起零基 `from_column`、实际占栏 `span` 和左上角坐标 `x,y,width,height`（pt），规格中 `anchor` 为原稿 UTF-8 半开区间，`asset` 为资源 SHA-256 小写十六进制。图题已在 `book_page.decorations` 中，不能参与选字。`plate_image` 传 `session,asset`，按需返回 `jpeg_base64`，不能读取已删除或隐藏的插图。没有图版时相关数组省略。独占图版页 `glyphs` 为空，不代表书尾。
+
+书稿恢复仅针对新会话：按 `LayoutSession::plates()` 所引用的 ID 去重取 `plate_asset(id)`，以 `load_plate_asset(id,bytes)` 校验后调用 `load_plates`、`load_origins`。`moye_model::Plate` 和 `Origin` 均为可序列化原稿坐标数据，载入不生成撤销记录。完整的原始书影不属于图版资源。
+
+`.moye` 的 `origins`、`plates` 默认为空数组，`plate_assets` 默认为空对象，按图像 ID 唯一映射到标准 Base64 编码的 JPEG。资源 ID 集合必须与当前图版引用完全一致（包含仅在合读时显示的图版，不含只供撤销的图像）。恢复时重新核对 ID、图像及原稿位置。普通成书只取可见图版。
 
 ## 文件操作
 

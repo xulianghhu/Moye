@@ -61,8 +61,44 @@ Uint8List indexFace(File file) {
   return coverage;
 }
 
+void checkTextures(Directory app) {
+  // The native library always embeds the repository's JPEGs, even when the
+  // caller supplies an external font directory.
+  for (final (folder, count) in [('covers', 4), ('papers', 11)]) {
+    final originals = Directory.fromUri(
+      app.parent.uri.resolve('resources/$folder/'),
+    );
+    final images = originals.listSync().whereType<File>().where(
+      (f) => f.path.endsWith('.jpg'),
+    );
+    if (images.length != count) {
+      throw FileSystemException('应有 $count 款内置纹理', originals.path);
+    }
+    for (final file in images) {
+      final name = file.uri.pathSegments.last.replaceFirst('.jpg', '.png');
+      final sample = File.fromUri(app.uri.resolve('assets/$folder/$name'));
+      final png = ByteData.sublistView(sample.readAsBytesSync());
+      if (png.lengthInBytes < 24 ||
+          png.getUint32(0) != 0x89504e47 ||
+          png.getUint32(16) != 90 ||
+          png.getUint32(20) != 60) {
+        throw FormatException('色样必须是 90 × 60 PNG：${sample.path}');
+      }
+      final jpeg = file.readAsBytesSync();
+      if (jpeg.length < 4 ||
+          jpeg[0] != 0xff ||
+          jpeg[1] != 0xd8 ||
+          jpeg[jpeg.length - 2] != 0xff ||
+          jpeg.last != 0xd9) {
+        throw FormatException('缺少完整 JPEG 纹理：${file.path}');
+      }
+    }
+  }
+}
+
 void main(List<String> arguments) {
   final app = File.fromUri(Platform.script).parent.parent;
+  checkTextures(app);
   final source = arguments.isEmpty
       ? Directory.fromUri(app.parent.uri.resolve('resources/'))
       : Directory(arguments.single);
@@ -153,5 +189,5 @@ void main(List<String> arguments) {
     }
     license.copySync(bundled.path);
   }
-  stdout.writeln('已准备 ${families.length} 个墨叶字库、字形索引和许可。');
+  stdout.writeln('已准备 ${families.length} 个墨叶字库、字形索引和许可，核对 4 款书衣与 11 款纸样。');
 }

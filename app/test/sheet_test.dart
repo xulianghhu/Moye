@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:moye/src/book.dart';
 import 'package:moye/src/fonts.dart';
 import 'package:moye/src/glyph_audit.dart';
+import 'package:moye/src/page_image.dart';
+import 'package:moye/src/reader.dart';
 import 'package:moye/src/sheet.dart';
 
 import 'native.dart';
@@ -63,6 +65,170 @@ Future<Uint8List> pixels(SheetPainter painter) async {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('刻本书稿重开不受当前设置影响，十行二十字、黑白口与三种版框逐像素一致', () async {
+    final root = await Directory.systemTemp.createTemp('moye-grid-');
+    addTearDown(() => root.delete(recursive: true));
+    final fonts = await BookFonts.load();
+    final reader = Reader(await startNativeEngine());
+    addTearDown(reader.dispose);
+    await reader.openDraft(Manuscript(title: '刻本', text: '${'日' * 200}末'));
+    for (final (single, sides, black) in [
+      (false, true, true),
+      (true, false, false),
+      (false, false, true),
+    ]) {
+      final options = LayoutOptions(
+        columns: 10,
+        gridRows: 20,
+        topMargin: 80,
+        halfRail: false,
+        singleFrame: single,
+        sideDouble: sides,
+        blackMouth: black,
+      );
+      await reader.goTo(0);
+      await reader.configure(options);
+      final before = await pixels(
+        SheetPainter(reader.page!, reader.options, fonts),
+      );
+      final folder = await root.createTemp();
+      await reader.saveManuscript(Rect.zero, directory: folder);
+      expect(reader.failed, isFalse, reason: reader.message);
+      await reader.configure(const LayoutOptions());
+      await reader.openFile((await folder.list().single).path);
+      expect(reader.failed, isFalse, reason: reader.message);
+      expect(reader.options.toJson(), options.toJson());
+      expect(reader.page!.glyphs, hasLength(200));
+      final after = await pixels(
+        SheetPainter(reader.page!, reader.options, fonts),
+      );
+      expect(listEquals(before, after), isTrue);
+      await reader.goTo(1);
+      expect(reader.page!.sourceText, '末');
+    }
+    await reader.shutdown();
+  });
+
+  test('刻本左右双边只加竖线，黑口避开题名且在半边图像中沿折口对齐', () async {
+    final fonts = await BookFonts.load();
+    const options = LayoutOptions(
+      columns: 10,
+      gridRows: 20,
+      topMargin: 80,
+      halfRail: false,
+      blackMouth: true,
+      sideDouble: true,
+      hideFishtails: true,
+    );
+    final blank = sheet([]);
+    final black = await pixels(SheetPainter(blank, options, fonts));
+    final white = await pixels(
+      SheetPainter(
+        blank,
+        options.copyWith(blackMouth: false, sideDouble: false),
+        fonts,
+      ),
+    );
+    bool ink(Uint8List leaf, int x, int y) => leaf[(550 * y + x) * 4] < 100;
+    expect(ink(black, 21, 100), isTrue);
+    expect(ink(black, 170, 66), isFalse);
+    expect(ink(white, 170, 66), isTrue);
+    for (final y in [100, 625]) {
+      expect(ink(black, 50, y), isTrue);
+      expect(ink(white, 50, y), isFalse);
+    }
+    for (final y in [160, 250, 500, 621]) {
+      expect(ink(black, 50, y), isFalse);
+    }
+
+    final engine = await startNativeEngine();
+    addTearDown(engine.shutdown);
+    final folded = options.copyWith(halfRail: true);
+    final book = await engine.open(
+      Manuscript(title: '刻本', text: '日' * 400),
+      folded,
+    );
+    for (final index in [0, 1]) {
+      final page = (await engine.page(book.session, index)).page!;
+      final png = await PageImage(page).render(
+        fonts: fonts,
+        options: folded,
+        read: (_, _) => throw StateError('不应重取当前页'),
+        cancelled: () => false,
+      );
+      final codec = await instantiateImageCodec(png!);
+      addTearDown(codec.dispose);
+      final image = (await codec.getNextFrame()).image;
+      addTearDown(image.dispose);
+      final data = (await image.toByteData())!;
+      final edge = page.verso ? image.width - 1 : 0;
+      final direction = page.verso ? -1 : 1;
+      int color(int d) =>
+          data.getUint8((200 * image.width + edge + direction * d) * 4);
+      expect(color(12), lessThan(100));
+      expect(color(16), 255);
+    }
+  });
+
+  test('带评点的单页图在正文和天头、地脚印墨，隐藏后恢复原图', () async {
+    final engine = await startNativeEngine();
+    addTearDown(engine.shutdown);
+    final fonts = await BookFonts.load();
+    const options = LayoutOptions();
+    final book = await engine.open(
+      const Manuscript(title: '雨', text: '聽雨。'),
+      options,
+    );
+    Future<Uint8List> image() async {
+      final page = (await engine.page(book.session, 0)).page!;
+      final png = await PageImage(page).render(
+        fonts: fonts,
+        options: options,
+        read: (_, _) => throw StateError('单页不应重取'),
+        cancelled: () => false,
+      );
+      final decoder = await instantiateImageCodec(png!);
+      final img = (await decoder.getNextFrame()).image;
+      final data = await img.toByteData();
+      img.dispose();
+      decoder.dispose();
+      return Uint8List.sublistView(data!);
+    }
+
+    final before = await image();
+    for (final (kind, text) in [
+      (AnnotationKind.dot, ''),
+      (AnnotationKind.brow, '眉批'),
+      (AnnotationKind.summary, '篇末'),
+    ]) {
+      const span = (start: (block: 0, byte: 0), end: (block: 0, byte: 6));
+      await engine.annotate(
+        book.session,
+        BookAnnotation(span, kind, AnnotationInk.vermilion, text),
+        '聽雨',
+        remove: false,
+      );
+    }
+    final after = await image();
+    final regions = <String>{};
+    for (var i = 0; i < after.length; i += 4) {
+      if (before[i + 1] - after[i + 1] < 60 || after[i] - after[i + 1] < 50) {
+        continue;
+      }
+      final y = i ~/ (4 * 1100 * 2);
+      regions.add(
+        y < 50
+            ? '眉'
+            : y > 728
+            ? '末'
+            : '字旁',
+      );
+    }
+    expect(regions, {'眉', '字旁', '末'});
+    await engine.showAnnotations(book.session, false);
+    expect(listEquals(before, await image()), isTrue);
+  });
 
   test('原稿方框、兼容字、扩展与复合字分列；补字后预览和三种导出仍保留原码点', () async {
     final fonts = await BookFonts.load();
@@ -177,7 +343,12 @@ void main() {
     );
     final engine = await startNativeEngine();
     addTearDown(engine.shutdown);
-    const options = LayoutOptions(halfRail: true);
+    const options = LayoutOptions(
+      halfRail: true,
+      gridRows: 20,
+      blackMouth: true,
+      sideDouble: true,
+    );
     final book = await engine.openFile(source.path, options);
     await source.delete();
     if (Platform.isMacOS) expect(book.edition!.canRender, isTrue);

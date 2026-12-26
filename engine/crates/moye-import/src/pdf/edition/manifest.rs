@@ -13,6 +13,13 @@ use lopdf::Stream;
 
 type Point = (usize, u32, u32);
 
+fn check_texture(image: &Stream) -> Result<()> {
+    if image.dict.get(b"Width")?.as_i64()? != 825 || image.dict.get(b"Height")?.as_i64()? != 1167 {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
 pub(super) struct Manifest {
     cover: Option<ObjectId>,
     body: usize,
@@ -74,10 +81,29 @@ impl Manifest {
         Ok(())
     }
 
-    pub fn page(&mut self, id: ObjectId, page: &Dictionary, data: &Stream) -> Result<()> {
+    pub fn page(
+        &mut self,
+        pdf: &Document,
+        id: ObjectId,
+        page: &Dictionary,
+        data: &Stream,
+    ) -> Result<()> {
         let stream = page.get(b"Contents")?.as_reference()?;
         self.stream(stream, data)?;
         if Some(id) == self.cover {
+            let resources = page.get(b"Resources")?.as_reference()?;
+            if resources != self.resources {
+                let dict = pdf.get_dictionary(resources)?;
+                if dict.has(b"XObject") {
+                    let objects = dict.get(b"XObject")?.as_dict()?;
+                    if objects.len() != 1 {
+                        return Err(INVALID);
+                    }
+                    let image = self.image(pdf, objects.get(b"MoyeCloth")?)?;
+                    check_texture(image)?;
+                    self.check.update(&image.content);
+                }
+            }
             if page.get(b"MoyeCover")?.as_str()? != self.check.sum().to_be_bytes() {
                 return Err(INVALID);
             }
@@ -90,6 +116,22 @@ impl Manifest {
             self.check.update(&stream.0.to_be_bytes());
         }
         Ok(())
+    }
+
+    fn image<'a>(&mut self, pdf: &'a Document, object: &Object) -> Result<&'a Stream> {
+        let id = object.as_reference()?;
+        let image = pdf.get_object(id)?.as_stream()?;
+        if !self.streams.insert(id)
+            || image.content.is_empty()
+            || image.dict.get(b"Subtype")?.as_name()? != b"Image"
+            || image.dict.get(b"Filter")?.as_name()? != b"DCTDecode"
+            || image.dict.get(b"ColorSpace")?.as_name()? != b"DeviceRGB"
+            || image.dict.get(b"BitsPerComponent")?.as_i64()? != 8
+            || image.dict.get(b"Length")?.as_i64()? != image.content.len() as i64
+        {
+            return Err(INVALID);
+        }
+        Ok(image)
     }
 
     pub fn fonts(&mut self, pdf: &Document) -> Result<()> {
@@ -105,22 +147,34 @@ impl Manifest {
         let resources = pdf.get_dictionary(self.resources)?;
         if resources.has(b"XObject") {
             let objects = resources.get(b"XObject")?.as_dict()?;
-            let id = objects.get(b"MoyePaper")?.as_reference()?;
-            let image = pdf.get_object(id)?.as_stream()?;
-            if objects.len() != 1
-                || !self.streams.insert(id)
-                || image.content.is_empty()
-                || image.dict.get(b"Subtype")?.as_name()? != b"Image"
-                || image.dict.get(b"Filter")?.as_name()? != b"DCTDecode"
-                || image.dict.get(b"ColorSpace")?.as_name()? != b"DeviceRGB"
-                || image.dict.get(b"BitsPerComponent")?.as_i64()? != 8
-                || image.dict.get(b"Width")?.as_i64()? != 825
-                || image.dict.get(b"Height")?.as_i64()? != 1167
-                || image.dict.get(b"Length")?.as_i64()? != image.content.len() as i64
-            {
+            if objects.is_empty() || objects.len() > 128 + usize::from(objects.has(b"MoyePaper")) {
                 return Err(INVALID);
             }
-            self.check.update(&image.content);
+            let mut total = 0;
+            for (name, object) in objects.iter() {
+                let image = self.image(pdf, object)?;
+                if name == b"MoyePaper" {
+                    check_texture(image)?;
+                } else {
+                    let w = image.dict.get(b"Width")?.as_i64()?;
+                    let h = image.dict.get(b"Height")?.as_i64()?;
+                    total += image.content.len();
+                    if !name
+                        .strip_prefix(b"Plate")
+                        .is_some_and(|id| id.len() == 64 && id.iter().all(u8::is_ascii_hexdigit))
+                        || !(1..=2400).contains(&w)
+                        || !(1..=2400).contains(&h)
+                        || image.content.len() > 12 << 20
+                        || total > 64 << 20
+                    {
+                        return Err(INVALID);
+                    }
+                    self.check.update(name);
+                    self.check.update(&(w as u32).to_be_bytes());
+                    self.check.update(&(h as u32).to_be_bytes());
+                }
+                self.check.update(&image.content);
+            }
         }
         self.font_set(pdf, self.resources, true)
     }

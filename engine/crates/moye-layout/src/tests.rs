@@ -34,6 +34,126 @@ fn near(a: f32, b: f32) {
 }
 
 #[test]
+fn woodblock_grid_fills_the_first_column_and_tracks_original_bytes() {
+    let source = format!("{}末", "山，川。".repeat(100));
+    let options = LayoutOptions {
+        columns: 10,
+        grid_rows: 20,
+        font_size: 24.0,
+        punctuation: Punctuation::Plain,
+        half_rail: true,
+        ..Default::default()
+    };
+    let mut book = edition(vec![Block::paragraph(&source)], options);
+    let first = book.page(0).unwrap();
+    for column in 0..10 {
+        let cells: Vec<_> = first
+            .glyphs
+            .iter()
+            .filter(|g| g.column == column && !g.hidden)
+            .collect();
+        assert_eq!(cells.len(), 20);
+        for (i, g) in cells.iter().enumerate() {
+            near(g.x, 473.75 - (f32::from(column) + 0.5) * 45.1);
+            near(g.y, 65.0 + i as f32 * 32.4);
+            near(g.advance, 32.4);
+            near(g.font_size, 24.0);
+        }
+    }
+    let last = book.page(1).unwrap();
+    assert_eq!(text(last.glyphs.iter()), "末");
+    near(last.glyphs[0].x, 527.25 - 45.1 / 2.0);
+    let anchor = SourcePosition {
+        block: 0,
+        byte: source.len() - "末".len(),
+    };
+    assert_eq!(book.locate(anchor), Ok(1));
+    book.reconfigure(LayoutOptions {
+        grid_rows: 0,
+        ..options
+    })
+    .unwrap();
+    assert_eq!(book.locate(anchor), Ok(0));
+    assert_eq!(text(book.page(0).unwrap().glyphs.iter()), source);
+}
+
+#[test]
+fn woodblock_glosses_reserve_whole_cells_and_dense_columns_do_not_drift() {
+    let mut options = LayoutOptions {
+        columns: 1,
+        grid_rows: 20,
+        punctuation: Punctuation::Plain,
+        ..Default::default()
+    };
+    let mut book = session(vec![Block::paragraph("甲【天地玄黃宇】乙，丙")], options);
+    let page = book.page(0).unwrap();
+    let visible = |lane| {
+        page.glyphs
+            .iter()
+            .filter(move |g| !g.hidden && g.lane == lane)
+    };
+    assert_eq!(text(visible(Lane::GlossRight)), "天地玄");
+    assert_eq!(text(visible(Lane::GlossLeft)), "黃宇");
+    near(visible(Lane::GlossLeft).next().unwrap().y, 65.0 + 32.4);
+    near(
+        visible(Lane::GlossRight).nth(2).unwrap().y,
+        65.0 + 2.0 * 32.4,
+    );
+    near(visible(Lane::Main).nth(1).unwrap().y, 65.0 + 3.0 * 32.4);
+    near(visible(Lane::Main).nth(2).unwrap().y, 65.0 + 4.0 * 32.4);
+
+    for rows in 10..=46 {
+        options.grid_rows = rows;
+        options.top_margin = 95;
+        options.bottom_margin = 100;
+        let mut book = session(vec![Block::paragraph("日".repeat(47))], options);
+        let page = book.page(0).unwrap();
+        assert_eq!(page.glyphs.len(), usize::from(rows));
+        let last = page.glyphs.last().unwrap();
+        assert!(last.font_size < last.advance);
+        near(last.y + last.advance, 678.0);
+    }
+    for rows in [9, 47] {
+        options.grid_rows = rows;
+        assert_eq!(book.reconfigure(options), Err(LayoutError::InvalidOptions));
+    }
+}
+
+#[test]
+fn woodblock_markers_share_a_cell_and_long_glosses_continue_on_the_grid() {
+    let source = format!("水[1]月【{}】星", "注".repeat(83));
+    let mut book = session(
+        vec![Block::paragraph(&source), Block::paragraph("[1]釋文。")],
+        LayoutOptions {
+            columns: 1,
+            grid_rows: 10,
+            punctuation: Punctuation::Plain,
+            ..Default::default()
+        },
+    );
+    let pages: Vec<_> = book.pages().collect();
+    let glyphs = || {
+        pages
+            .iter()
+            .flat_map(|p| &p.glyphs)
+            .filter(|g| g.source.block == 0)
+    };
+    assert_eq!(text(glyphs()), source);
+    let link = book.note_links(&pages[0])[0];
+    near(link.y + link.height, 65.0 + 2.0 * 64.8);
+    near(
+        glyphs().find(|g| g.text == "月").unwrap().y,
+        link.y + link.height,
+    );
+    assert!(glyphs().all(|g| g.y + g.advance <= 713.001));
+    for page in &pages[1..=2] {
+        assert_eq!(page.glyphs.iter().filter(|g| !g.hidden).count(), 40);
+        assert!(page.glyphs.iter().all(|g| g.lane != Lane::Main));
+    }
+    near(glyphs().next_back().unwrap().y, 65.0 + 64.8);
+}
+
+#[test]
 fn original_grid_widths_and_forbidden_edges() {
     for (source, second) in [
         (format!("{}，月", "山".repeat(21)), "山，月"),
@@ -218,6 +338,16 @@ fn plain_body_hides_stops_without_losing_markers_or_verse_breaks() {
         .filter(|g| g.hidden)
         .all(|g| g.advance == 0.0 && !g.wave));
     assert_eq!(book.note_links(&page).len(), 2);
+    let stops = book.proof_stops(&page);
+    assert_eq!(
+        text(
+            stops
+                .iter()
+                .map(|&i| &page.glyphs[i])
+                .filter(|g| g.source.block == 0)
+        ),
+        "：，。"
+    );
     let verse = page.glyphs.iter().filter(|g| g.source.block == 2);
     let start = verse.clone().next().unwrap().column;
     assert_eq!(

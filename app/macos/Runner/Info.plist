@@ -34,6 +34,7 @@
 				<string>com.amazon.mobi</string>
 				<string>com.amazon.azw</string>
 				<string>com.amazon.azw3</string>
+				<string>local.inkleaf.moye.manuscript</string>
 			</array>
 		</dict>
 	</array>
@@ -51,6 +52,22 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>local.inkleaf.moye.manuscript</string>
+			<key>UTTypeDescription</key>
+			<string>墨叶书稿</string>
+			<key>UTTypeConformsTo</key>
+			<array><string>public.data</string></array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<string>moye</string>
+			</dict>
+		</dict>
+	</array>
 	<key>UTImportedTypeDeclarations</key>
 	<array>
 		<dict>

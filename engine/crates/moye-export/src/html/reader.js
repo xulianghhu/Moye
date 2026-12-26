@@ -17,6 +17,13 @@
   seek.max = count;
   seek.disabled = count === 1;
 
+  const annotations = byId("annotations");
+  if (annotations) annotations.onclick = () => {
+    const hidden = document.body.classList.toggle("hide-annotations");
+    annotations.setAttribute("aria-pressed", !hidden);
+    annotations.title = hidden ? "显示评点" : "隐藏评点";
+  };
+
   function notice(message) {
     byId("notice").textContent = message;
     byId("notice").hidden = !message;
@@ -66,8 +73,12 @@
     if (root.localName !== "svg" || root.querySelector("parsererror")) {
       throw new Error(`第 ${n} 页数据不完整。`);
     }
-    const image = root.querySelector("image");
-    if (image) {
+    for (const image of root.querySelectorAll("image")) {
+      if (image.dataset.plate) {
+        const plate = byId(`plate-${image.dataset.plate}`);
+        if (!plate) throw new Error(`缺少第 ${n} 页图版。`);
+        image.setAttribute("href", `data:${plate.type};base64,${plate.textContent}`);
+      }
       const bitmap = new Image();
       bitmap.src = image.href.baseVal;
       await bitmap.decode();

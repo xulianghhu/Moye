@@ -47,6 +47,28 @@ impl Plan {
             layout: session.options(),
         };
         let mut start = 0;
+        let manual = session.has_leaf_breaks();
+        // A booklet starts each volume on a recto independently of the
+        // digital contents. Re-pair faces, never the already positioned text.
+        let mut add_faces = |session: &LayoutSession,
+                             starts: &mut Vec<usize>,
+                             end: usize,
+                             force_recto: bool| {
+            for i in start..end {
+                let leaf = manual && session.starts_leaf(i);
+                if leaf
+                    && !session.standalone_plate(i)
+                    && session.page_start(i) == session.page_start(i + 1)
+                {
+                    continue;
+                }
+                if leaf || (force_recto && i + 1 == end) || starts.last().is_none_or(|p| i >= p + 2)
+                {
+                    starts.push(i);
+                }
+            }
+            start = end;
+        };
         for entry in session.outline().into_iter().filter(|e| !e.bookmark_only) {
             control.check()?;
             let at = session.locate(SourcePosition {
@@ -55,19 +77,21 @@ impl Plan {
             })?;
             // The layout engine starts these headings on fresh pages. Do not
             // mistake same-level chapters or numbered works for new volumes.
-            if entry.level == 1 && volume_heading(&session.document().blocks[entry.block].text) {
-                plan.starts.extend((start..at).step_by(2));
-                start = at;
+            let volume =
+                entry.level == 1 && volume_heading(&session.document().blocks[entry.block].text);
+            add_faces(session, &mut plan.starts, at + 1, volume);
+            if volume {
                 plan.volumes.push(plan.entries.len());
             }
+            let leaf = plan.starts.len() - 1;
             plan.entries.push(Entry {
                 title: entry.title,
                 level: entry.level,
-                leaf: plan.starts.len() + (at - start) / 2,
-                back: (at - start) % 2 != 0,
+                leaf,
+                back: at != plan.starts[leaf],
             });
         }
-        plan.starts.extend((start..total).step_by(2));
+        add_faces(session, &mut plan.starts, total, false);
         plan.starts.push(total);
         Ok(plan)
     }

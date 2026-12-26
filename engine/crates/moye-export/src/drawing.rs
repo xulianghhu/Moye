@@ -1,7 +1,7 @@
 //! Ornament geometry is separate from the text coordinates supplied by layout.
 
 use crate::{BookLink, BookPart};
-use moye_model::{Glyph, LayoutOptions, Page};
+use moye_model::{Glyph, LayoutOptions, Page, PlacedPlate};
 
 pub(super) type Point = (f32, f32);
 
@@ -37,6 +37,16 @@ impl Frame {
 }
 
 pub(super) fn frame(page: &Page, options: LayoutOptions, verso: bool, part: BookPart) -> Frame {
+    frame_with_plates(page, options, verso, part, &page.plates)
+}
+
+pub(super) fn frame_with_plates(
+    page: &Page,
+    options: LayoutOptions,
+    verso: bool,
+    part: BookPart,
+    plates: &[PlacedPlate],
+) -> Frame {
     // Half-rail pages cut the frame on the spine axis. Only rules are reflected.
     let x = |v: f32| match (options.half_rail, verso) {
         (false, _) => v,
@@ -58,16 +68,41 @@ pub(super) fn frame(page: &Page, options: LayoutOptions, verso: bool, part: Book
             continue;
         }
         let (a, b) = (x(left), x(page.width - left));
-        let (top, bottom) = (top - outset, bottom + outset);
+        let vertical_outset = if options.side_double { 0.0 } else { outset };
+        let (top, bottom) = (top - vertical_outset, bottom + vertical_outset);
+        if !options.side_double || outset == 0.0 {
+            let (left, right) = if options.side_double {
+                (x(21.5), x(page.width - 21.5))
+            } else {
+                (a, b)
+            };
+            rules.extend([
+                ((left, top), (right, top), weight),
+                ((left, bottom), (right, bottom), weight),
+            ]);
+        }
         rules.extend([
-            ((a, top), (b, top), weight),
-            ((a, bottom), (b, bottom), weight),
             ((a, top), (a, bottom), weight),
             ((b, top), (b, bottom), weight),
         ]);
     }
+    if options.black_mouth {
+        let center = x(49.75);
+        rules.extend([
+            ((center, top), (center, 155.5), 14.0),
+            ((center, page.height - 155.5), (center, bottom), 14.0),
+        ]);
+    }
     let width = (page.width - 99.0) / f32::from(options.columns);
     for i in 0..options.columns {
+        let boundary = if options.half_rail && verso {
+            i
+        } else {
+            options.columns - i
+        };
+        if plates.iter().any(|p| p.spans_rule(boundary)) {
+            continue;
+        }
         let v = x(72.5 + width * f32::from(i));
         rules.push(((v, top), (v, bottom), 0.45));
     }

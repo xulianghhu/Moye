@@ -1,5 +1,5 @@
 use crate::{BookOptions, ExportError, Result};
-use moye_model::{BlockKind, Document, Glyph, Lane, Page, SourceRange};
+use moye_model::{BlockKind, Document, Glyph, Lane, LayoutOptions, Page, SourceRange};
 use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -16,9 +16,25 @@ pub enum CoverScheme {
     Celadon,
     Paper,
     Cinnabar,
+    Cangqing,
+    Yuebai,
+    Jiangyun,
+    Zhuye,
 }
 
 impl CoverScheme {
+    // Inlining can embed the full JPEGs in each caller's codegen unit.
+    #[inline(never)]
+    pub fn jpeg(self) -> Option<&'static [u8]> {
+        Some(match self {
+            Self::Cangqing => include_bytes!("../../../../resources/covers/cangqing.jpg"),
+            Self::Yuebai => include_bytes!("../../../../resources/covers/yuebai.jpg"),
+            Self::Jiangyun => include_bytes!("../../../../resources/covers/jiangyun.jpg"),
+            Self::Zhuye => include_bytes!("../../../../resources/covers/zhuye.jpg"),
+            _ => return None,
+        })
+    }
+
     fn colors(self) -> (u32, u32, u32) {
         match self {
             Self::Gold => (0x222529, 0xE7C285, 0x111418),
@@ -28,6 +44,10 @@ impl CoverScheme {
             Self::Celadon => (0xA9CFC2, 0x14403C, 0xFFFCEE),
             Self::Paper => (0xF6EDDB, 0xB93424, 0xFFF9E6),
             Self::Cinnabar => (0xC33E2C, 0xFCEDCA, 0x91271E),
+            Self::Cangqing => (0x1C3555, 0xFAEFD7, 0x231F16),
+            Self::Yuebai => (0xB9D3D6, 0xFAEFD7, 0x231F16),
+            Self::Jiangyun => (0x962E3C, 0xFAEFD7, 0x231F16),
+            Self::Zhuye => (0x135347, 0xFAEFD7, 0x231F16),
         }
     }
 }
@@ -137,6 +157,8 @@ fn main_title(text: &str) -> &str {
 pub struct Cover {
     pub title: String,
     pub author: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texture: Option<CoverScheme>,
     pub rgb: u32,
     pub paper: u32,
     pub ink: u32,
@@ -226,6 +248,8 @@ impl Cover {
         Ok(Self {
             title: title.into(),
             author: author.into(),
+            texture: (options.rgb.is_none() && options.scheme.jpeg().is_some())
+                .then_some(options.scheme),
             rgb,
             paper,
             ink,
@@ -289,6 +313,39 @@ impl Cover {
             width: 550.0,
             height: 778.0,
             glyphs,
+            plates: Vec::new(),
+        }
+    }
+}
+
+pub(super) fn rail_titles(
+    glyphs: &mut Vec<Glyph>,
+    layout: LayoutOptions,
+    title: &str,
+    section: &str,
+    center: f32,
+) {
+    let engraved = layout.grid_rows != 0 || layout.black_mouth || layout.side_double;
+    for (text, block, y, size, space) in
+        [(title, 0, 198., 21.5, 135.), (section, 1, 350., 14., 105.)]
+    {
+        if !engraved {
+            inscription(glyphs, text, block, center, y, size, space);
+            continue;
+        }
+        // Compose the complete rail first, then cut it at the fold. Only the
+        // running inscription may be abbreviated; leave the real title intact.
+        let capacity = 2 * (space / (10_f32 * 1.035)).floor() as usize;
+        let shortened = text
+            .grapheme_indices(true)
+            .nth(capacity - 1)
+            .filter(|(at, g)| at + g.len() < text.len())
+            .map(|(at, _)| format!("{}…", &text[..at]));
+        let text = shortened.as_deref().unwrap_or(text);
+        let start = glyphs.len();
+        inscription(glyphs, text, block, 49.75, y, size, space);
+        for g in &mut glyphs[start..] {
+            g.x += center - 49.75;
         }
     }
 }

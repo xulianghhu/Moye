@@ -1,6 +1,7 @@
-use crate::cover::{inscription, letters};
+use crate::cover::{inscription, letters, rail_titles};
 use crate::{
-    automatic_slip, title, BodyFace, Cover, CoverScheme, ExportControl, ExportError, Result,
+    automatic_slip, plate_captions, title, BodyFace, Cover, CoverScheme, ExportControl,
+    ExportError, Result,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use moye_layout::LayoutSession;
@@ -21,6 +22,10 @@ pub enum BodyPaper {
     Sajin,
     Xuetao,
     Songhua,
+    Suzhu,
+    Yanqing,
+    Bailuo,
+    Zhusu,
 }
 
 impl BodyPaper {
@@ -28,6 +33,8 @@ impl BodyPaper {
         *self == Self::None
     }
 
+    // Keep one copy of each texture per architecture, as for CoverScheme::jpeg.
+    #[inline(never)]
     pub(super) fn jpeg(self) -> Option<&'static [u8]> {
         Some(match self {
             Self::None => return None,
@@ -38,6 +45,10 @@ impl BodyPaper {
             Self::Sajin => include_bytes!("../../../../resources/papers/sajin.jpg"),
             Self::Xuetao => include_bytes!("../../../../resources/papers/xuetao.jpg"),
             Self::Songhua => include_bytes!("../../../../resources/papers/songhua.jpg"),
+            Self::Suzhu => include_bytes!("../../../../resources/papers/suzhu.jpg"),
+            Self::Yanqing => include_bytes!("../../../../resources/papers/yanqing.jpg"),
+            Self::Bailuo => include_bytes!("../../../../resources/papers/bailuo.jpg"),
+            Self::Zhusu => include_bytes!("../../../../resources/papers/zhusu.jpg"),
         })
     }
 
@@ -183,10 +194,11 @@ struct Overview {
 /// printable outline ordinal, even when repeated on a volume overview.
 pub struct BookPlan {
     layout: LayoutOptions,
+    leaf_breaks: bool,
     pub(super) paper: BodyPaper,
     blocks: usize,
     running_title: String,
-    cover: Option<Cover>,
+    pub(super) cover: Option<Cover>,
     contents: LayoutSession,
     targets: Vec<SourcePosition>,
     overview: Option<Overview>,
@@ -258,6 +270,7 @@ impl BookPlan {
         )?;
         Ok(Self {
             layout,
+            leaf_breaks: session.has_leaf_breaks(),
             paper: options.paper,
             blocks: document.blocks.len(),
             running_title: slip.title,
@@ -276,6 +289,7 @@ impl BookPlan {
         if let Some(total) = self.contents.progress().total_pages {
             return Ok(total);
         }
+
         // Advancing to the last source byte measures only contents boundaries.
         let block = self.contents.document().blocks.len() - 1;
         let text = &self.contents.document().blocks[block].text;
@@ -284,6 +298,23 @@ impl BookPlan {
             .contents
             .locate_with(SourcePosition { block, byte }, || control.check())?
             + 1)
+    }
+
+    /// Resolve physical parity before a source lookup, not after fetching a
+    /// page. A different cover never changes the number of preceding faces.
+    pub fn align_body(&mut self, session: &mut LayoutSession) -> Result<()> {
+        self.align_body_with(session, &ExportControl::default())
+    }
+
+    fn align_body_with(
+        &mut self,
+        session: &mut LayoutSession,
+        control: &ExportControl,
+    ) -> Result<()> {
+        if self.leaf_breaks {
+            session.set_first_verso(self.contents_pages(control)? % 2 == 1);
+        }
+        Ok(())
     }
 
     fn contents_position(&self, ordinal: usize) -> Option<SourcePosition> {
@@ -352,6 +383,7 @@ impl BookPlan {
         if self.layout != session.options() || self.blocks != session.document().blocks.len() {
             return Err(ExportError::Invalid("正文或排版参数已改变，请重建成书预览"));
         }
+        self.align_body_with(session, control)?;
         let mut preview = match part {
             BookPart::Cover => return Ok(BookPreview::cover(self.cover.as_ref(), index)),
             BookPart::Contents => {
@@ -380,19 +412,18 @@ impl BookPlan {
         preview.verso = verso;
         if folded && position % 2 != index % 2 {
             let shift = if verso { 53.5 } else { -53.5 };
-            for g in &mut page.glyphs {
-                g.x += shift;
-            }
+            page.shift_columns(shift);
         }
 
         let mut back = 0;
         let (section, layer) = if part == BookPart::Body {
-            let last = page.glyphs.last().unwrap().source;
-            let end = SourcePosition {
-                block: last.block,
-                byte: last.end,
-            };
-            let ordinal = self.targets.partition_point(|&target| target < end);
+            preview.decorations.extend(plate_captions(page));
+            let end = session
+                .page_start(index + 1)
+                .ok_or(ExportError::Invalid("缺少正文页界"))?;
+            let ordinal = self.targets.partition_point(|&target| {
+                target < end || (session.standalone_plate(index) && target == end)
+            });
             if let Some(at) = self.contents_position(ordinal) {
                 back = self.contents.locate(at)?;
             }
@@ -418,23 +449,12 @@ impl BookPlan {
             (0.0, 0.0, 22.75)
         };
         let folio = if folded { position / 2 + 1 } else { index + 1 };
-        inscription(
+        rail_titles(
             &mut preview.decorations,
+            self.layout,
             &self.running_title,
-            0,
-            center,
-            198.0,
-            21.5,
-            135.0,
-        );
-        inscription(
-            &mut preview.decorations,
             &section,
-            1,
             center,
-            350.0,
-            14.0,
-            105.0,
         );
         if let Some(label) = layer {
             preview

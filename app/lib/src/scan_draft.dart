@@ -478,18 +478,40 @@ class ScanManuscript extends Manuscript {
     String title,
     String text,
     List<({int start, int end})> ranges,
+    List<({int start, int end})> pageRanges,
+    List<int> indices,
+    this.digest,
+    this.bookmark,
   ) : super(title: title, text: text) {
     suspectColumns = sourceSpans(ranges);
+    sourceSpans(
+      pageRanges,
+      onBlock: (index, block) {
+        origins.add({'block': block, 'scan': indices[index], 'digest': digest});
+      },
+    );
   }
   late final List<SourceSpan> suspectColumns;
+  final List<Json> origins = [];
+  final String? digest;
+  final Uint8List? bookmark;
 
-  factory ScanManuscript(String title, List<ScanPage> pages) {
+  factory ScanManuscript(
+    String title,
+    List<ScanPage> pages, {
+    String? digest,
+    Uint8List? bookmark,
+  }) {
     final text = StringBuffer();
     final ranges = <({int start, int end})>[];
+    final pageRanges = <({int start, int end})>[];
+    final indices = <int>[];
     for (final page in pages.where((page) => !page.omitted)) {
       if (text.isNotEmpty) text.writeln();
       final offset = text.length;
       text.write(page.text);
+      pageRanges.add((start: offset, end: text.length));
+      indices.add(page.index);
       for (final column in page.columns) {
         if (column.linked && column.suspect && column.start < column.end) {
           ranges.add((start: offset + column.start, end: offset + column.end));
@@ -500,6 +522,10 @@ class ScanManuscript extends Manuscript {
       title.trim().isEmpty ? '未题名' : title.trim(),
       text.toString(),
       ranges,
+      pageRanges,
+      indices,
+      digest,
+      bookmark,
     );
   }
 }

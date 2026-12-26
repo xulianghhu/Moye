@@ -2,7 +2,10 @@
 //! from a reverse conversion. Unprocessed sessions keep just one document.
 
 use super::{LayoutError, LayoutSession};
-use moye_model::{Block, Document, LayoutOptions, SourcePosition, SourceRange};
+use moye_model::{
+    Block, Document, FlowSettings, LayoutOptions, NoteAnchor, SourcePosition, SourceRange,
+};
+use std::ops::Range;
 use std::sync::LazyLock;
 use zhhz::{dict::group_longest_prefix, Dict};
 
@@ -63,7 +66,7 @@ pub(super) struct Source {
 }
 
 impl Source {
-    fn render(&mut self, units: &[usize]) -> Document {
+    fn render(&mut self, units: &[usize], flow: &FlowSettings) -> Document {
         let render_text = |text: &str| {
             self.dict
                 .map_or_else(|| text.to_owned(), |d| convert(d, text))
@@ -83,6 +86,11 @@ impl Source {
                     }
                     continue;
                 }
+            }
+            if flow.hidden(block) {
+                continue;
+            }
+            if !units.is_empty() || flow.canon_only {
                 self.visible.push(block);
             }
             let text = render_text(&input.text);
@@ -131,12 +139,18 @@ impl LayoutSession {
         if filter && !self.copyright_units.contains(&0) {
             return Err(LayoutError::NoVisibleContent);
         }
+        if self.flow.canon_only
+            && !(0..self.source_document().blocks.len())
+                .any(|b| (!filter || self.copyright_units[b] == 0) && !self.flow.hidden(b))
+        {
+            return Err(LayoutError::EmptyCanon);
+        }
         let dict = if options.traditional && !self.source_s2t {
             Some(S2T.as_ref().ok_or(LayoutError::SourceMismatch)?.as_slice())
         } else {
             None
         };
-        if dict.is_some() || filter {
+        if dict.is_some() || filter || self.flow.canon_only {
             let source = self.source.get_or_insert_with(|| Source {
                 document: std::mem::take(&mut self.document),
                 dict,
@@ -160,7 +174,13 @@ impl LayoutSession {
             } else {
                 &[]
             };
-            self.document = source.render(units);
+            self.document = source.render(units, &self.flow);
+            // Undo can restore the only visible paragraph to a hidden layer.
+            // In that case reopen the combined view rather than lose the text.
+            if self.document.blocks.is_empty() && self.flow.canon_only {
+                self.flow.canon_only = false;
+                self.document = source.render(units, &self.flow);
+            }
         }
         self.reindex();
     }
@@ -185,6 +205,28 @@ impl LayoutSession {
     /// The current edits in their original spelling, before presentation changes.
     pub fn source_document(&self) -> &Document {
         self.source.as_ref().map_or(&self.document, |s| &s.document)
+    }
+
+    pub fn source_s2t(&self) -> bool {
+        self.source_s2t
+    }
+
+    pub fn note_anchors(&self) -> &[NoteAnchor] {
+        &self.note_anchors
+    }
+
+    /// Rebuild independent units after cuts, even when the filter is off.
+    pub fn copyright_ranges(&self) -> Vec<Range<usize>> {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for unit in self.copyright_units.chunk_by(|a, b| a == b) {
+            let end = start + unit.len();
+            if unit[0] != 0 {
+                ranges.push(start..end);
+            }
+            start = end;
+        }
+        ranges
     }
 
     pub(super) fn source_blocks_mut(&mut self) -> (&mut Vec<Block>, &mut Vec<usize>) {
@@ -228,7 +270,7 @@ impl LayoutSession {
         }
     }
 
-    fn printed_position(
+    pub(super) fn printed_position(
         &self,
         mut position: SourcePosition,
         retain: bool,
