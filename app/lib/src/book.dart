@@ -11,6 +11,7 @@ export 'typeface.dart';
 typedef Json = Map<String, Object?>;
 typedef Source = ({int block, int byte});
 typedef SourceSpan = ({Source start, Source end});
+typedef UndoCorrection = ({SourceSpan range, String? original});
 typedef BodyColumn = ({int index, int column});
 typedef PageRange = ({int start, int end});
 typedef Chapter = ({
@@ -38,8 +39,29 @@ typedef ExportResult = ({
   String path,
   int pages,
   int bodyPages,
+  int? booklets,
   List<String> warnings,
 });
+
+enum PrintPaper { a4, a3 }
+
+class PrintBinding {
+  const PrintBinding({
+    required this.paper,
+    required this.colophon,
+    this.maxLeaves,
+  });
+
+  final PrintPaper paper;
+  final bool colophon;
+  final int? maxLeaves;
+
+  Json toJson() => {
+    'paper': paper.name,
+    'colophon': colophon,
+    'max_leaves': ?maxLeaves,
+  };
+}
 
 extension SourceOrder on Source {
   bool before(Source other) =>
@@ -162,16 +184,31 @@ extension BookStyleSettings on BookStyle {
 }
 
 class BookOptions {
-  const BookOptions({this.style = defaultStyle, this.title, this.author});
+  const BookOptions({
+    this.style = defaultStyle,
+    this.title,
+    this.author,
+    this.supplement = false,
+  });
 
   final BookStyle style;
   final String? title;
   final String? author;
+  final bool supplement;
 
-  BookOptions withStyle(BookStyle next) =>
-      BookOptions(style: next, title: title, author: author);
+  BookOptions withStyle(BookStyle next) => BookOptions(
+    style: next,
+    title: title,
+    author: author,
+    supplement: supplement,
+  );
 
-  Json toJson() => {...style.toJson(), 'title': title, 'author': author};
+  Json toJson() => {
+    ...style.toJson(),
+    'title': title,
+    'author': author,
+    if (supplement) 'supplement': true,
+  };
 }
 
 typedef Slip = ({String title, String author});
@@ -238,19 +275,20 @@ class Stamp {
   final List<Glyph> glyphs;
 }
 
-NoteLink _note(Json json) {
-  final source = json['source'] as Json;
+SourceSpan sourceSpan(Json source) {
   final block = source['block'] as int;
   return (
-    rect: _rect(json),
-    source: (
-      start: (block: block, byte: source['start'] as int),
-      end: (block: block, byte: source['end'] as int),
-    ),
-    target: _source(json['target'] as Json),
-    definition: json['definition'] as bool,
+    start: (block: block, byte: source['start'] as int),
+    end: (block: block, byte: source['end'] as int),
   );
 }
+
+NoteLink _note(Json json) => (
+  rect: _rect(json),
+  source: sourceSpan(json['source'] as Json),
+  target: _source(json['target'] as Json),
+  definition: json['definition'] as bool,
+);
 
 enum BookFormat {
   pdf('PDF', 'application/pdf'),
@@ -375,58 +413,139 @@ class PageRanges {
       .join(', ');
 }
 
+enum Punctuation {
+  original('原有样式', '原样'),
+  vermilion('朱色句读', '朱点'),
+  plain('白文无标点', '白文');
+
+  const Punctuation(this.label, this.shortLabel);
+  final String label;
+  final String shortLabel;
+
+  static final labels = Map<Punctuation, String>.unmodifiable({
+    for (final p in values) p: p.label,
+  });
+  static final shortLabels = Map<Punctuation, String>.unmodifiable({
+    for (final p in values) p: p.shortLabel,
+  });
+}
+
 class LayoutOptions {
   const LayoutOptions({
     this.columns = 11,
     this.fontSize = 29.5,
-    this.vermilion = true,
+    bool vermilion = true,
+    Punctuation? punctuation,
     this.halfRail = true,
     this.smart = true,
     this.traditional = true,
     this.omitCopyright = true,
-  });
+    this.topMargin = 65,
+    this.bottomMargin = 65,
+    this.singleFrame = false,
+    this.hideFishtails = false,
+    this.titleWave = false,
+  }) : punctuation =
+           punctuation ??
+           (vermilion ? Punctuation.vermilion : Punctuation.original);
 
   final int columns;
   final double fontSize;
-  final bool vermilion;
+  final Punctuation punctuation;
+  bool get vermilion => punctuation == Punctuation.vermilion;
   final bool halfRail;
   final bool smart;
   final bool traditional;
   final bool omitCopyright;
+  final int topMargin;
+  final int bottomMargin;
+  final bool singleFrame;
+  final bool hideFishtails;
+  final bool titleWave;
 
   LayoutOptions copyWith({
     int? columns,
     double? fontSize,
     bool? vermilion,
+    Punctuation? punctuation,
     bool? halfRail,
     bool? smart,
     bool? traditional,
     bool? omitCopyright,
+    int? topMargin,
+    int? bottomMargin,
+    bool? singleFrame,
+    bool? hideFishtails,
+    bool? titleWave,
   }) => LayoutOptions(
     columns: columns ?? this.columns,
     fontSize: fontSize ?? this.fontSize,
-    vermilion: vermilion ?? this.vermilion,
+    punctuation:
+        punctuation ??
+        (vermilion == null
+            ? this.punctuation
+            : vermilion
+            ? Punctuation.vermilion
+            : Punctuation.original),
     halfRail: halfRail ?? this.halfRail,
     smart: smart ?? this.smart,
     traditional: traditional ?? this.traditional,
     omitCopyright: omitCopyright ?? this.omitCopyright,
+    topMargin: topMargin ?? this.topMargin,
+    bottomMargin: bottomMargin ?? this.bottomMargin,
+    singleFrame: singleFrame ?? this.singleFrame,
+    hideFishtails: hideFishtails ?? this.hideFishtails,
+    titleWave: titleWave ?? this.titleWave,
   );
 
   Json toJson() => {
     'columns': columns,
     'font_size': fontSize,
-    'punctuation': vermilion ? 'vermilion' : 'original',
+    'punctuation': punctuation.name,
     'half_rail': halfRail,
     'smart': smart,
     'traditional': traditional,
     'omit_copyright': omitCopyright,
+    'top_margin': topMargin,
+    'bottom_margin': bottomMargin,
+    'single_frame': singleFrame,
+    'hide_fishtails': hideFishtails,
+    'title_wave': titleWave,
   };
 }
+
+typedef SourceBlock = ({int level, String text});
+typedef Witness = ({
+  String title,
+  String author,
+  List<SourceBlock> blocks,
+  int skipped,
+});
 
 class Manuscript {
   const Manuscript({required this.title, this.author = '', required this.text})
     : _markers = null;
   Manuscript._edited(this.title, this.author, this.text, this._markers);
+
+  factory Manuscript.fromBlocks(
+    String title,
+    String author,
+    Iterable<SourceBlock> blocks,
+  ) {
+    final text = StringBuffer();
+    final markers = <({int prefix, int level})>[];
+    for (final block in blocks) {
+      if (block.text.trim().isEmpty) continue;
+      final prefix = block.level > 0 ? '${'#' * block.level} ' : '';
+      if (text.isNotEmpty) text.writeln();
+      text
+        ..write(prefix)
+        ..write(block.text);
+      markers.add((prefix: prefix.length, level: block.level));
+    }
+    if (markers.isEmpty) throw const MoyeError('empty', '所选异文使正文为空，请重新取舍。');
+    return Manuscript._edited(title, author, text.toString(), markers);
+  }
 
   final String title;
   final String author;
@@ -470,10 +589,42 @@ class Manuscript {
     ],
   };
 
+  // Intersect sorted, non-overlapping UTF-16 ranges with the exact blocks
+  // sent to Rust. Heading prefixes and empty lines have no source position.
+  List<SourceSpan> sourceSpans(List<({int start, int end})> ranges) {
+    final result = <SourceSpan>[];
+    var i = 0;
+    for (final (block, line) in _lines.indexed) {
+      if (i >= ranges.length) break;
+      final end = line.bodyStart + line.body.length;
+      var offset = line.bodyStart, byte = 0;
+      while (i < ranges.length && ranges[i].start < end) {
+        final range = ranges[i];
+        final a = range.start.clamp(offset, end);
+        final b = range.end.clamp(a, end);
+        if (a < b) {
+          final from = byte + utf8.encode(text.substring(offset, a)).length;
+          byte = from + utf8.encode(text.substring(a, b)).length;
+          result.add((
+            start: (block: block, byte: from),
+            end: (block: block, byte: byte),
+          ));
+          offset = b;
+        }
+        if (range.end > end) break;
+        i++;
+      }
+    }
+    return List.unmodifiable(result);
+  }
+
   Future<Manuscript> without(List<SourceSpan> spans) =>
       Isolate.run(() => _without(spans));
 
-  Manuscript _without(List<SourceSpan> spans) {
+  Future<Manuscript> replace(SourceSpan span, String replacement) =>
+      Isolate.run(() => _without([span], replacement: replacement));
+
+  Manuscript _without(List<SourceSpan> spans, {String? replacement}) {
     final kept = StringBuffer();
     final markers = <({int prefix, int level})>[];
     var from = 0;
@@ -492,6 +643,7 @@ class Manuscript {
         if (start.block == block && cursor < start.byte) {
           remaining.addAll(bytes.getRange(cursor, start.byte));
         }
+        if (replacement != null) remaining.addAll(utf8.encode(replacement));
         if (end.block > block) {
           cursor = bytes.length;
           break;
@@ -502,7 +654,7 @@ class Manuscript {
       remaining.addAll(bytes.skip(cursor));
       final body = utf8.decode(remaining);
       // Keep untouched blank lines, heading whitespace and line endings verbatim.
-      if (body.trim().isEmpty) {
+      if (replacement == null && body.trim().isEmpty) {
         kept.write(text.substring(from, line.start));
         from = line.end;
       } else {
@@ -560,6 +712,7 @@ class OpenBook {
     required this.progress,
     required this.canUndo,
     required this.canRestore,
+    this.undoCorrection,
     this.edition,
   });
 
@@ -571,6 +724,7 @@ class OpenBook {
   final Progress progress;
   final bool canUndo;
   final bool canRestore;
+  final UndoCorrection? undoCorrection;
   final Edition? edition;
 
   late final List<Chapter> printedOutline = outline.any((e) => e.bookmarkOnly)
@@ -586,6 +740,7 @@ class OpenBook {
     progress: progress ?? result.progress,
     canUndo: canUndo,
     canRestore: canRestore,
+    undoCorrection: undoCorrection,
   );
 }
 
@@ -594,8 +749,12 @@ class BookPage {
     Json json,
     Json result, {
     BodyFace face = BodyFace.kai,
+    bool supplement = false,
     bool edition = false,
   }) : original = edition ? _original(json, result) : null,
+       supplement = supplement && !edition && result['part'] != 'cover',
+       _forms = result['forms'] as Json? ?? const {},
+       _originals = result['originals'] as Json? ?? const {},
        paper = !edition && result['part'] != BookPart.cover.name
            ? BodyPaper.values.byName(result['paper'] as String? ?? 'none')
            : BodyPaper.none,
@@ -685,6 +844,34 @@ class BookPage {
   // Attached on the UI isolate only for textured pages. Owned by Engine.
   late final ui.Image paperImage;
   final BodyFace face;
+  final bool supplement;
+  final Json _forms;
+  final Json _originals;
+
+  String originalAt(int index) =>
+      _originals['$index'] as String? ?? glyphs[index].text;
+
+  String originalText(SourceSpan span) {
+    final text = StringBuffer();
+    var next = span.start.byte;
+    if (span.start.block == span.end.block) {
+      for (final (index, g) in glyphs.indexed) {
+        if (g.source.block != span.start.block || g.source.byte < next) {
+          continue;
+        }
+        if (g.source.byte != next || g.endByte > span.end.byte) break;
+        text.write(originalAt(index));
+        next = g.endByte;
+        if (next == span.end.byte) return text.toString();
+      }
+    }
+    throw const MoyeError('invalid_source', '请在本页同一段中选取连续的完整字。');
+  }
+
+  String displayText(String text) =>
+      (_forms[text] as List?)?.first as String? ?? text;
+
+  bool uncertainForm(String text) => (_forms[text] as List?)?.last == true;
   final int index;
   final double width;
   final double height;
@@ -734,17 +921,16 @@ class Glyph {
       advance = (json['advance'] as num).toDouble(),
       fontSize = (json['font_size'] as num).toDouble(),
       kind = json['kind'] as String,
+      lane =
+          json['lane'] as String? ?? (throw const FormatException('字形行位格式无效。')),
       upright = json['upright'] as bool? ?? false,
       wood =
           json['wood'] as bool? ??
           (throw const FormatException('排版库缺少字形 wood 字段，请更新排版库。')),
       vermilion = json['vermilion'] as bool,
       hidden = json['hidden'] as bool,
-      wave = json['wave'] as bool {
-    if (json['lane'] is! String) {
-      throw const FormatException('字形行位格式无效。');
-    }
-  }
+      nameLine = json['name_line'] as bool? ?? false,
+      wave = json['wave'] as bool;
 
   final String text;
   final Source source;
@@ -755,9 +941,11 @@ class Glyph {
   final double advance;
   final double fontSize;
   final String kind;
+  final String lane;
   final bool upright;
   final bool wood;
   final bool vermilion;
   final bool hidden;
   final bool wave;
+  final bool nameLine;
 }

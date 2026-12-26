@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "moye-bridge"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "moye-edition",
  "moye-export",
@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "moye-cli"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "lopdf",
  "moye-edition",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "moye-edition"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "base64",
  "lopdf",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "moye-export"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "base64",
  "chrono",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "moye-import"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "moye-layout"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "moye-model",
  "unicode-general-category",
@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "moye-model"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "serde",
 ]

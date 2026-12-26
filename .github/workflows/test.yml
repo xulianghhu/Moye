@@ -1,0 +1,71 @@
+name: Test Moye
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-moye-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: Rust, ABI, Flutter and macOS
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Test Rust workspace
+        working-directory: engine
+        run: |
+          rustup default stable
+          rustup component add rustfmt
+          cargo fmt --all -- --check
+          cargo test --workspace --locked
+      - name: Build release bridge for Python and Flutter
+        working-directory: engine
+        run: cargo build --release --locked -p moye-bridge
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Test C ABI
+        run: python3 -m unittest discover -s tests -v
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: '3.50.4'
+      - name: Prepare fonts, licenses and locked Flutter dependencies
+        working-directory: app
+        run: |
+          dart tool/prepare.dart
+          flutter pub get --enforce-lockfile
+      - name: Analyze and test Flutter
+        working-directory: app
+        run: |
+          dart format --output=none --set-exit-if-changed lib test tool
+          flutter analyze --no-pub
+          flutter test --no-pub
+      - name: Test macOS Runner
+        working-directory: app
+        shell: bash
+        run: |
+          flutter build macos --debug --config-only --no-pub
+          result="$RUNNER_TEMP/RunnerTests.xcresult"
+          xcodebuild test -workspace macos/Runner.xcworkspace -scheme Runner \
+            -configuration Debug -destination "platform=macOS,arch=$(uname -m)" \
+            -only-testing:RunnerTests -resultBundlePath "$result"
+          xcrun xcresulttool get test-results summary --path "$result" | python3 -c '
+          import json, sys
+          summary = json.load(sys.stdin)
+          if not summary["passedTests"] or summary["skippedTests"] or summary["failedTests"]:
+              sys.exit(f"RunnerTests did not run cleanly: {summary}")
+          '

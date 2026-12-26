@@ -71,6 +71,60 @@ fn streams(bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
 }
 
 #[test]
+fn thread_bound_is_a_separate_print_job_and_never_replaces_an_edition() {
+    use moye_export::{export_thread_bound, Binding, PrintPaper};
+    let dir = tempdir().unwrap();
+    fonts(dir.path());
+    let mut session = session();
+    let original = session.page(0).unwrap();
+    let book = BookOptions::default();
+    let target = dir.path().join("線裝.pdf");
+    let mut write = |limit, control: &ExportControl| {
+        export_thread_bound(
+            &mut session,
+            &target,
+            dir.path(),
+            &book,
+            Binding {
+                paper: PrintPaper::A3,
+                max_leaves: limit,
+                colophon: true,
+            },
+            control,
+        )
+    };
+    let control = ExportControl::default();
+    assert!(matches!(
+        write(Some(3), &control),
+        Err(ExportError::Invalid(_))
+    ));
+    assert!(!target.exists());
+    let cancelled = ExportControl::default();
+    assert!(cancelled.cancel());
+    assert!(matches!(
+        write(None, &cancelled),
+        Err(ExportError::Cancelled)
+    ));
+    assert!(!target.exists());
+    let (result, count) = write(None, &control).unwrap();
+    assert_eq!((count, result.pages, result.body_pages), (1, 6, Some(4)));
+    let bytes = fs::read(&target).unwrap();
+    assert!(matches!(
+        open_file(&target, true),
+        Err(ImportError::PdfEdition)
+    ));
+    assert!(matches!(
+        write(None, &ExportControl::default()),
+        Err(ExportError::AlreadyExists)
+    ));
+    assert_eq!(bytes, fs::read(&target).unwrap());
+    assert_eq!(session.page(0).unwrap(), original);
+    let ordinary = dir.path().join("普通.pdf");
+    export_book_pdf(&mut session, &ordinary, dir.path(), &book).unwrap();
+    edition(&ordinary);
+}
+
+#[test]
 fn pdf_writes_real_page_offsets_outlines_cmaps_and_font_subsets() {
     let dir = tempdir().unwrap();
     fonts(dir.path());
@@ -137,6 +191,92 @@ fn pdf_writes_real_page_offsets_outlines_cmaps_and_font_subsets() {
         glyph.x,
         first.height - glyph.y
     )));
+}
+
+#[test]
+fn automatic_titles_keep_the_main_words_without_notes_or_explicit_subtitles() {
+    for (title, expected) in [
+        ("清溪詩選（（附錄） (叢書)", "清溪詩選"),
+        ("《清溪（校〔二〕）詩選》【新版】（附圖）：副題", "清溪詩選"),
+        ("《清溪詩選：新注》", "清溪詩選"),
+        ("清溪[注：初稿]詩選）——附錄", "清溪詩選"),
+        ("清溪詩選(校本", "清溪詩選"),
+        ("清溪詩選【補】) — 別錄", "清溪詩選"),
+        ("（清溪詩選）（校本）", "清溪詩選"),
+        ("《詩經》與《楚辭》", "《詩經》與《楚辭》"),
+        ("清溪·詩選 第 1-3 卷 2.0", "清溪·詩選 第 1-3 卷 2.0"),
+        ("A-B (ed.) 12:30: Notes", "A-B 12:30"),
+        ("紀事 1912–1949", "紀事 1912–1949"),
+        (
+            "12345678-90ab-cdef-1234-567890abcdef-《清溪詩選》・豎排 (2)",
+            "清溪詩選",
+        ),
+    ] {
+        let slip = automatic_slip(&Document {
+            title: title.into(),
+            ..Default::default()
+        });
+        assert_eq!(slip.title, expected, "{title}");
+    }
+}
+
+#[test]
+fn running_titles_follow_conversion_but_not_the_cover_or_chapter_title() {
+    let doc = Document {
+        title: "《清溪诗选》（初版）——补注".into(),
+        author: "溪客（编）".into(),
+        blocks: vec![Block::heading(1, "山行：有序"), Block::paragraph("山色。")],
+    };
+    for half_rail in [false, true] {
+        let mut session = LayoutSession::new(
+            doc.clone(),
+            LayoutOptions {
+                half_rail,
+                traditional: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let metadata = session.document().clone();
+        assert_eq!(metadata.title, "《清溪詩選》（初版）——補註");
+        assert_eq!(session.outline()[0].title, "山行：有序");
+        let automatic = automatic_slip(&metadata);
+        assert_eq!(automatic.title, "清溪詩選");
+        assert_eq!(automatic.author, metadata.author);
+        for (cover, title) in [
+            (true, None),
+            (true, Some("手写（甲）：别题")),
+            (false, None),
+        ] {
+            let book = BookOptions {
+                cover,
+                title: title.map(str::to_owned),
+                ..Default::default()
+            };
+            let mut plan = BookPlan::new(&session, &book).unwrap();
+            let front = plan.page(&mut session, BookPart::Cover, 0).unwrap();
+            assert_eq!(
+                front.cover.as_ref().map(|c| c.title.as_str()),
+                cover.then_some(title.unwrap_or("清溪詩選"))
+            );
+            for part in [BookPart::Contents, BookPart::Body] {
+                let page = plan.page(&mut session, part, 0).unwrap();
+                let rail: String = page
+                    .decorations
+                    .iter()
+                    .filter(|g| !g.vermilion)
+                    .map(|g| g.text.as_str())
+                    .collect();
+                let section = if part == BookPart::Contents || half_rail {
+                    "目錄"
+                } else {
+                    "山行：有序"
+                };
+                assert_eq!(rail, format!("清溪詩選{section}一"));
+            }
+            assert_eq!(session.document(), &metadata);
+        }
+    }
 }
 
 #[test]
@@ -533,6 +673,72 @@ fn html_page(html: &str, n: usize) -> String {
         .read_to_string(&mut svg)
         .unwrap();
     svg
+}
+
+#[test]
+fn names_and_title_waves_are_body_ink_not_contents_or_extra_text() {
+    let dir = tempdir().unwrap();
+    fonts(dir.path());
+    let doc = Document {
+        title: "山中".into(),
+        blocks: vec![Block::heading(1, "山行"), Block::paragraph("與王維同遊。")],
+        ..Default::default()
+    };
+    let mut layout = LayoutSession::new(
+        doc.clone(),
+        LayoutOptions {
+            top_margin: 90,
+            bottom_margin: 70,
+            single_frame: true,
+            hide_fishtails: true,
+            title_wave: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    layout
+        .set_name(
+            moye_model::SourceRange {
+                block: 1,
+                start: 3,
+                end: 9,
+            },
+            true,
+        )
+        .unwrap();
+    let book = BookOptions::default();
+    let mut plan = BookPlan::new(&layout, &book).unwrap();
+    let body = plan
+        .page(&mut layout, BookPart::Body, 0)
+        .unwrap()
+        .page
+        .unwrap();
+    let name = body.glyphs.iter().find(|g| g.name_line).unwrap();
+    let x = name.x - name.font_size * 0.53;
+    let pdf = dir.path().join("新刊.pdf");
+    export_book_pdf(&mut layout, &pdf, dir.path(), &book).unwrap();
+    assert_eq!(edition(&pdf).body_start(), 2);
+    let paths = streams(&fs::read(pdf).unwrap())
+        .filter_map(|s| String::from_utf8(s).ok())
+        .collect::<String>();
+    assert!(paths.contains(&format!("{x} {} m", body.height - name.y)));
+    assert!(paths.contains("26.5 697 m"));
+    let epub = dir.path().join("新刊.epub");
+    export_book_epub(&mut layout, &epub, dir.path(), &book).unwrap();
+    assert_eq!(import_file(&epub).unwrap().document, doc);
+    let html = dir.path().join("新刊.html");
+    export_book_html(&mut layout, &html, dir.path(), &book).unwrap();
+    let html = fs::read_to_string(html).unwrap();
+    for page in [epub_part(&epub, "p3.xhtml"), html_page(&html, 3)] {
+        assert!(page.contains("M26.5 81 L523.5 81"));
+        assert!(!page.contains("<polygon"));
+        assert_eq!(page.matches("stroke=\"#696969\"").count(), 4);
+        assert!(page.contains(&format!("M{x} {} L{x} {}", name.y, name.y + name.advance)));
+    }
+    for page in [epub_part(&epub, "p2.xhtml"), html_page(&html, 2)] {
+        assert!(page.contains("M26.5 56 L523.5 56"));
+        assert!(!page.contains("stroke=\"#696969\""));
+    }
 }
 
 #[test]
@@ -992,6 +1198,87 @@ fn note_anchors(path: &Path, page: usize) -> Vec<(String, String, [f32; 4])> {
             (id.into(), href.into(), bounds)
         })
         .collect()
+}
+
+#[test]
+fn linked_epub_correction_keeps_both_cross_volume_pairs_and_the_original_file() {
+    let dir = tempdir().unwrap();
+    fonts(dir.path());
+    let src = dir.path().join("元集.epub");
+    let mut archive = zip::ZipWriter::new(fs::File::create(&src).unwrap());
+    for (path, body) in [
+        (
+            "META-INF/container.xml",
+            r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+        ),
+        (
+            "book.opf",
+            r#"<package><manifest><item id="a" href="a.xhtml"/><item id="b" href="b.xhtml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#,
+        ),
+        (
+            "a.xhtml",
+            r#"<html><body><h1>卷一</h1><p>元稹<a id="r1" href="b.xhtml#n1"><sup>[1]</sup></a>。</p><h1>卷二</h1><p>元稹<a id="r2" href="b.xhtml#n2"><sup>[1]</sup></a>。</p></body></html>"#,
+        ),
+        (
+            "b.xhtml",
+            r#"<html><body><h1>卷三</h1><p class="note"><a id="n2" href="a.xhtml#r2">[1]</a>乙注。</p><p class="note"><a id="n1" href="a.xhtml#r1">[1]</a>甲注。</p></body></html>"#,
+        ),
+    ] {
+        archive
+            .start_file(path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(body.as_bytes()).unwrap();
+    }
+    archive.finish().unwrap();
+    let raw = fs::read(&src).unwrap();
+    let input = import_file(&src).unwrap();
+    assert_eq!(input.note_anchors.len(), 4);
+    let mut session = LayoutSession::new_imported_with_notes(
+        input.document,
+        LayoutOptions::default(),
+        true,
+        input.copyright_ranges,
+        input.s2t_applied,
+        input.note_anchors,
+    )
+    .unwrap();
+    let original = session.document().clone();
+    let at = |block| moye_model::SourceRange {
+        block,
+        start: 0,
+        end: 6,
+    };
+    session.mark_name(at(1), "元稹", true).unwrap();
+    session.replace(at(3), "元稹", "元微之").unwrap();
+    assert_eq!(session.note_pairs(), 2);
+    assert_eq!(session.document().blocks[1].text, "元稹[1]。");
+    assert_eq!(session.document().blocks[3].text, "元微之[1]。");
+    for (page, byte, target) in [(0, 6, 6), (1, 9, 5)] {
+        let leaf = session.page(page).unwrap();
+        let link = session.note_links(&leaf)[0];
+        assert_eq!((link.source.start, link.target.block), (byte, target));
+        assert_eq!(
+            leaf.glyphs.iter().filter(|g| g.name_line).count(),
+            if page == 0 { 2 } else { 0 }
+        );
+    }
+    let out = dir.path().join("校本.epub");
+    let pdf = dir.path().join("校本.pdf");
+    export_book_epub(&mut session, &out, dir.path(), &BookOptions::default()).unwrap();
+    export_book_pdf(&mut session, &pdf, dir.path(), &BookOptions::default()).unwrap();
+    assert_eq!(edition(&pdf).body_start(), 2);
+    assert_eq!(import_file(&out).unwrap().document, *session.document());
+    let targets = note_anchors(&out, 5);
+    assert_eq!(targets.len(), 2);
+    for (p, peer) in [(3, 1), (4, 0)] {
+        let link = &note_anchors(&out, p)[0];
+        assert_eq!(link.1, format!("p5.xhtml#{}", targets[peer].0));
+        assert_eq!(targets[peer].1, format!("p{p}.xhtml#{}", link.0));
+    }
+    session.undo().unwrap();
+    assert_eq!(session.document(), &original);
+    assert_eq!(session.note_pairs(), 2);
+    assert_eq!(fs::read(src).unwrap(), raw);
 }
 
 #[test]

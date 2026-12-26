@@ -164,12 +164,13 @@ impl Options {
             }
         };
         let mut warnings = imported.warnings;
-        let mut session = LayoutSession::new_imported(
+        let mut session = LayoutSession::new_imported_with_notes(
             imported.document,
             self.layout,
             true,
             imported.copyright_ranges,
             imported.s2t_applied,
+            imported.note_anchors,
         )?;
         let entries = session
             .outline()

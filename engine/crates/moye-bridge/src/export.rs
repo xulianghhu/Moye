@@ -2,7 +2,7 @@ use super::{
     internal, present, unknown_session, validate_book, with_opened, Error, Named, Opened,
     ResultData, SESSIONS,
 };
-use moye_export::{BookOptions, ExportControl, ExportResult};
+use moye_export::{Binding, BookOptions, ExportControl, ExportResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,11 +25,15 @@ pub(super) struct Request {
     fonts_dir: PathBuf,
     #[serde(default, deserialize_with = "present")]
     book: Option<Named<BookOptions>>,
+    #[serde(default, deserialize_with = "present")]
+    binding: Option<Named<Binding>>,
 }
 
 #[derive(Serialize)]
 pub(super) struct Output {
     path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    booklets: Option<usize>,
     #[serde(flatten)]
     result: ExportResult,
 }
@@ -39,6 +43,33 @@ impl Request {
         let book = self.book.as_ref().map(|Named(options)| options);
         if let Some(options) = book {
             validate_book(options)?;
+        }
+        if let Some(Named(binding)) = self.binding {
+            let (Format::Pdf, Some(options)) = (self.format, book) else {
+                return Err(Error {
+                    code: "invalid_request",
+                    message: "线装分册仅用于 PDF，请提供成书选项 book。".into(),
+                });
+            };
+            let Opened::Manuscript(state) = opened else {
+                return Err(Error {
+                    code: "read_only_edition",
+                    message: "保版成书不能重新拼版，请使用原始文稿。".into(),
+                });
+            };
+            let (result, booklets) = moye_export::export_thread_bound(
+                &mut state.layout,
+                &self.path,
+                &self.fonts_dir,
+                options,
+                binding,
+                control,
+            )?;
+            return Ok(Output {
+                path: self.path,
+                booklets: Some(booklets),
+                result,
+            });
         }
         let result = match opened {
             Opened::Manuscript(state) => {
@@ -76,6 +107,7 @@ impl Request {
         };
         Ok(Output {
             path: self.path,
+            booklets: None,
             result,
         })
     }

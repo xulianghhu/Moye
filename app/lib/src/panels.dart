@@ -5,7 +5,10 @@ import 'book.dart';
 import 'cover.dart';
 import 'files.dart' show mobile;
 import 'fonts.dart';
+import 'name_dialog.dart';
 import 'reader.dart';
+import 'template_dialog.dart';
+import 'templates.dart';
 
 const pine = Color(0xff1c4a42);
 const ink = Color(0xff1e2926);
@@ -70,30 +73,31 @@ ButtonStyle outlineButton({bool touch = false}) => OutlinedButton.styleFrom(
   textStyle: TextStyle(fontSize: touch ? 14 : 13, fontWeight: FontWeight.w500),
 );
 
-class ChoiceRow extends StatelessWidget {
+class ChoiceRow<T extends Object> extends StatelessWidget {
   const ChoiceRow({
     super.key,
     required this.label,
     required this.choices,
     this.shortChoices,
-    required this.second,
+    required this.selected,
     required this.onChanged,
     this.touch = false,
+    this.minHeight,
   });
 
   final String label;
-  final (String, String) choices;
-  final (String, String)? shortChoices;
-  final bool second;
-  final ValueChanged<bool>? onChanged;
+  final Map<T, String> choices;
+  final Map<T, String>? shortChoices;
+  final T selected;
+  final ValueChanged<T>? onChanged;
   final bool touch;
+  final double? minHeight;
 
   @override
   Widget build(BuildContext context) {
-    Widget option(bool value) {
-      final active = second == value;
-      final labels = shortChoices ?? choices;
-      final fullLabel = value ? choices.$2 : choices.$1;
+    Widget option(T value, String fullLabel) {
+      final active = selected == value;
+      final short = shortChoices?[value];
       final button = TextButton(
         style: TextButton.styleFrom(
           foregroundColor: active ? Colors.white : pine,
@@ -104,7 +108,7 @@ class ChoiceRow extends StatelessWidget {
           disabledForegroundColor: active ? Colors.white : muted,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
           padding: const EdgeInsets.symmetric(horizontal: 3),
-          minimumSize: Size(0, touch ? 44 : 24),
+          minimumSize: Size(0, minHeight ?? (touch ? 44 : 24)),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           textStyle: TextStyle(
             fontSize: touch ? 14 : 13,
@@ -118,11 +122,11 @@ class ChoiceRow extends StatelessWidget {
               },
         child: Semantics(
           selected: active,
-          child: Text(value ? labels.$2 : labels.$1, semanticsLabel: fullLabel),
+          child: Text(short ?? fullLabel, semanticsLabel: fullLabel),
         ),
       );
       return Expanded(
-        child: shortChoices == null
+        child: short == null
             ? button
             : Tooltip(
                 message: fullLabel,
@@ -144,7 +148,12 @@ class ChoiceRow extends StatelessWidget {
               borderRadius: BorderRadius.circular(8),
               border: Border.all(color: const Color(0xffdae3dd), width: .5),
             ),
-            child: Row(children: [option(false), option(true)]),
+            child: Row(
+              children: [
+                for (final entry in choices.entries)
+                  option(entry.key, entry.value),
+              ],
+            ),
           ),
         ),
       ],
@@ -308,7 +317,7 @@ class LayoutSummary extends StatelessWidget {
     final style = reader.publication.style;
     final summary = [
       if (narrow && !mobile) '${style.coverLabel}｜${style.paper.label}',
-      options.vermilion ? '朱色句读' : '原有样式',
+      options.punctuation.label,
       options.halfRail ? '半边版心' : '完整版心',
       if (narrow && mobile && style.paper != BodyPaper.none) style.paper.label,
       options.traditional ? '简转繁' : '保留原字',
@@ -330,12 +339,95 @@ class LayoutSummary extends StatelessWidget {
   }
 }
 
-class LayoutPanel extends StatelessWidget {
+enum _LayoutGroup { typography, paper, marks, processing }
+
+class TemplateStrip extends StatelessWidget {
+  const TemplateStrip({
+    super.key,
+    required this.selected,
+    required this.onApply,
+    this.imageHeight = 44,
+  });
+
+  final BodyTemplate selected;
+  final ValueChanged<BodyTemplate>? onApply;
+  final double imageHeight;
+
+  @override
+  Widget build(BuildContext context) => IntrinsicHeight(
+    child: Row(
+      spacing: 5,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final item in templateSamples.entries)
+          Expanded(child: _sample(item.key, item.value)),
+      ],
+    ),
+  );
+
+  Widget _sample(String name, BodyTemplate template) {
+    final selected = template.matches(this.selected);
+    final layout = template.layout;
+    return Semantics(
+      button: true,
+      selected: selected,
+      enabled: onApply != null,
+      child: Tooltip(
+        message:
+            '${layout.columns} 栏 · ${layout.fontSize} pt · ${template.face.label} · ${template.paper.label}\n'
+            '仅套用正文版式，保留文字处理与封面',
+        child: Material(
+          clipBehavior: Clip.antiAlias,
+          color: selected ? pine : surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(6),
+            side: BorderSide(
+              color: selected ? pine : border,
+              width: selected ? 2 : 1,
+            ),
+          ),
+          child: InkWell(
+            onTap: onApply == null ? null : () => onApply!(template),
+            child: Column(
+              children: [
+                Ink.image(
+                  image: AssetImage('assets/templates/$name.png'),
+                  height: imageHeight,
+                  width: double.infinity,
+                  fit: BoxFit.cover,
+                  alignment: Alignment.topCenter,
+                ),
+                Expanded(
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 3),
+                      child: Text(
+                        name,
+                        textAlign: TextAlign.center,
+                        style: detail.copyWith(
+                          color: selected ? surface : ink,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class LayoutPanel extends StatefulWidget {
   const LayoutPanel({
     super.key,
     required this.reader,
     required this.fonts,
     required this.onChange,
+    this.selectionAnchor,
     this.expanded = true,
     this.onToggle,
   });
@@ -343,12 +435,82 @@ class LayoutPanel extends StatelessWidget {
   final Reader reader;
   final BookFonts fonts;
   final ValueChanged<LayoutOptions> onChange;
+  final Source? selectionAnchor;
   final bool expanded;
   final VoidCallback? onToggle;
 
-  bool get touch => onToggle == null;
+  @override
+  State<LayoutPanel> createState() => _LayoutPanelState();
+}
+
+class _LayoutPanelState extends State<LayoutPanel> {
+  _LayoutGroup? _group = _LayoutGroup.typography;
+  final _sections = {
+    for (final group in _LayoutGroup.values) group: GlobalKey(),
+  };
+
+  Reader get reader => widget.reader;
+  BookFonts get fonts => widget.fonts;
+  ValueChanged<LayoutOptions> get onChange => widget.onChange;
+  bool get touch => widget.onToggle == null;
+  bool get desktop => !touch && !mobile;
+  bool get expanded => widget.expanded;
   bool get enabled =>
       !reader.busy && (reader.visiblePage != null || reader.edition != null);
+
+  void _revealGroup(_LayoutGroup group) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final section = _sections[group]!.currentContext;
+      if (section != null && _group == group) {
+        // In a short viewport, show the samples first, not the old scroll offset.
+        Scrollable.ensureVisible(section);
+      }
+    });
+  }
+
+  void _showGroup(_LayoutGroup? group) {
+    setState(() => _group = group);
+    if (!expanded) widget.onToggle!();
+    if (group != null) _revealGroup(group);
+  }
+
+  void _togglePanel() {
+    if (!desktop || expanded || reader.edition != null) {
+      widget.onToggle!();
+    } else {
+      _showGroup(
+        reader.book == null && reader.failed
+            ? _LayoutGroup.processing
+            : _group ?? _LayoutGroup.typography,
+      );
+    }
+  }
+
+  Future<void> _template(BuildContext context) async {
+    final entry = reader.selected;
+    final choice = await showDialog<BodyTemplate>(
+      context: context,
+      builder: (_) => TemplateDialog(reader: reader, fonts: fonts),
+    );
+    if (choice != null &&
+        context.mounted &&
+        entry == reader.selected &&
+        enabled) {
+      await reader.applyTemplate(choice, at: widget.selectionAnchor);
+    }
+  }
+
+  Future<void> _name(BuildContext context) async {
+    final page = reader.page;
+    if (page == null) return;
+    final change = await showDialog<NameChange>(
+      context: context,
+      builder: (_) => NameDialog(page: page),
+    );
+    if (change != null && context.mounted && reader.page == page && enabled) {
+      await reader.setName(change.range, change.enabled);
+    }
+  }
 
   Future<void> _editSlip(BuildContext context) async {
     final entry = reader.selected;
@@ -399,6 +561,25 @@ class LayoutPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final style = reader.publication.style;
     final edition = reader.edition;
+    final largeText =
+        desktop && MediaQuery.textScalerOf(context).scale(13) > 16;
+    final combination = Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 6,
+      children: [
+        if (style.cover)
+          PaletteChip(
+            rgb: style.rgb ?? style.scheme.swatch,
+            slip: style.rgb == null ? style.scheme.slipColor : 0xffffff,
+          ),
+        Text(style.coverLabel, style: style.cover ? fieldLabel : detail),
+        if (!touch && edition == null) ...[
+          const SizedBox(height: 16, child: VerticalDivider(width: 4)),
+          PaletteChip.paper(style.paper),
+          Text(style.paper.label, style: fieldLabel),
+        ],
+      ],
+    );
     Widget field(String label, Widget picker) => Expanded(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -412,7 +593,11 @@ class LayoutPanel extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: touch ? 12 : 10,
+      spacing: switch ((touch, desktop)) {
+        (true, _) => 12,
+        (_, false) => 10,
+        _ => largeText ? 4 : 8,
+      },
       children: [
         Row(
           spacing: touch ? 12 : 18,
@@ -464,31 +649,17 @@ class LayoutPanel extends StatelessWidget {
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    spacing: 6,
-                    children: [
-                      if (style.cover)
-                        PaletteChip(
-                          rgb: style.rgb ?? style.scheme.swatch,
-                          slip: style.rgb == null
-                              ? style.scheme.slipColor
-                              : 0xffffff,
-                        ),
-                      Text(
-                        style.coverLabel,
-                        style: style.cover ? fieldLabel : detail,
+                  if (!desktop)
+                    combination
+                  else
+                    Tooltip(
+                      message: edition == null ? '打开封面与纸张' : '打开封面设置',
+                      child: TextButton(
+                        style: compactButton(),
+                        onPressed: () => _showGroup(_LayoutGroup.paper),
+                        child: combination,
                       ),
-                      if (!touch && edition == null) ...[
-                        const SizedBox(
-                          height: 16,
-                          child: VerticalDivider(width: 4),
-                        ),
-                        PaletteChip.paper(style.paper),
-                        Text(style.paper.label, style: fieldLabel),
-                      ],
-                    ],
-                  ),
+                    ),
                   if (style.cover)
                     TextButton.icon(
                       style: compactButton(touch: touch),
@@ -501,12 +672,12 @@ class LayoutPanel extends StatelessWidget {
                 ],
               ),
             ),
-            if (onToggle != null)
+            if (!touch)
               Semantics(
                 expanded: expanded,
                 child: OutlinedButton.icon(
                   style: outlineButton(),
-                  onPressed: onToggle,
+                  onPressed: _togglePanel,
                   icon: const Icon(Icons.tune, size: 17),
                   label: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -539,16 +710,79 @@ class LayoutPanel extends StatelessWidget {
         else if (expanded)
           Flexible(
             child: Material(
-              color: const Color(0xfff6f8f5),
+              color: desktop ? surface : const Color(0xfff6f8f5),
               borderRadius: BorderRadius.circular(9),
               child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
-                ),
+                primary: desktop ? false : null,
+                padding: desktop
+                    ? EdgeInsets.zero
+                    : const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                 child: _advanced(context),
               ),
             ),
+          ),
+      ],
+    );
+  }
+
+  Widget _section(
+    _LayoutGroup group,
+    IconData icon,
+    String title,
+    String summary,
+    List<Widget> children,
+  ) {
+    final open = _group == group;
+    return Column(
+      key: _sections[group],
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Semantics(
+          expanded: open,
+          child: Material(
+            color: open ? const Color(0xffeaf1ed) : surface,
+            child: InkWell(
+              onTap: () => _showGroup(open ? null : group),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                child: Row(
+                  spacing: 8,
+                  children: [
+                    Icon(icon, size: 17, color: pine),
+                    Text(
+                      title,
+                      style: fieldLabel.copyWith(color: open ? pine : ink),
+                    ),
+                    Expanded(
+                      child: Tooltip(
+                        message: summary,
+                        excludeFromSemantics: true,
+                        child: Text(
+                          summary,
+                          textAlign: TextAlign.end,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: detail.copyWith(color: open ? pine : muted),
+                        ),
+                      ),
+                    ),
+                    Icon(
+                      open ? Icons.expand_less : Icons.expand_more,
+                      size: 16,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (open)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Column(spacing: 5, children: children),
           ),
       ],
     );
@@ -565,7 +799,8 @@ class LayoutPanel extends StatelessWidget {
         child,
       ],
     );
-    Widget pair(Widget left, Widget right) => touch
+    final compact = !touch && MediaQuery.textScalerOf(context).scale(12) <= 13;
+    Widget pair(Widget left, Widget right) => touch || (desktop && !compact)
         ? Column(spacing: 10, children: [left, right])
         : Row(
             children: [
@@ -601,7 +836,11 @@ class LayoutPanel extends StatelessWidget {
             children: [
               change(Icons.remove, '减小$label', less),
               SizedBox(
-                width: touch ? 62 : 52,
+                width: touch
+                    ? 62
+                    : desktop
+                    ? MediaQuery.textScalerOf(context).scale(52)
+                    : 52,
                 child: Text(
                   value,
                   textAlign: TextAlign.center,
@@ -670,32 +909,31 @@ class LayoutPanel extends StatelessWidget {
       o.smart,
       (v) => onChange(o.copyWith(smart: v)),
     );
-    final cover = toggle(
-      '自动封面',
-      style.cover,
-      (v) => reader.setStyle(style.withCover(v)),
-    );
-    final compact = !touch && MediaQuery.textScalerOf(context).scale(12) <= 13;
-    final punctuation = ChoiceRow(
+    final cover = toggle('自动封面', style.cover, (v) async {
+      await reader.setStyle(style.withCover(v));
+      if (mounted && desktop && v) _revealGroup(_LayoutGroup.paper);
+    });
+    final punctuation = ChoiceRow<Punctuation>(
       label: '标点',
-      choices: const ('原有样式', '朱色句读'),
-      shortChoices: compact ? const ('原样', '朱点') : null,
-      second: o.vermilion,
+      choices: Punctuation.labels,
+      shortChoices: compact ? Punctuation.shortLabels : null,
+      selected: o.punctuation,
       touch: touch,
-      onChanged: enabled ? (v) => onChange(o.copyWith(vermilion: v)) : null,
+      onChanged: enabled ? (v) => onChange(o.copyWith(punctuation: v)) : null,
     );
-    final rail = ChoiceRow(
+    final rail = ChoiceRow<bool>(
       label: '版心',
-      choices: const ('完整版心', '半边版心'),
-      shortChoices: compact ? const ('完整', '半边') : null,
-      second: o.halfRail,
+      choices: const {false: '完整版心', true: '半边版心'},
+      shortChoices: compact ? const {false: '完整', true: '半边'} : null,
+      selected: o.halfRail,
       touch: touch,
       onChanged: enabled ? (v) => onChange(o.copyWith(halfRail: v)) : null,
     );
     final canApply = !mobile && reader.queue.length > 1;
     Widget palette(String title, Widget grid) {
       final heading = Text(title, style: fieldLabel);
-      if (touch || MediaQuery.textScalerOf(context).scale(13) > 18) {
+      if (touch ||
+          MediaQuery.textScalerOf(context).scale(13) > (desktop ? 19.5 : 18)) {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           spacing: 5,
@@ -711,83 +949,193 @@ class LayoutPanel extends StatelessWidget {
       );
     }
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      spacing: touch ? 12 : 6,
-      children: [
-        if (reader.edition != null) ...[
-          cover,
-          const Align(
-            alignment: Alignment.centerLeft,
-            child: Text('目录、正文和书签沿用原版。如需重排或校改，请添加原始文稿。', style: detail),
-          ),
-        ] else ...[
-          if (touch) ...[
-            conversion,
-            copyright,
-            Row(
-              children: [
-                Expanded(child: smart),
-                const SizedBox(width: 18, height: 16, child: VerticalDivider()),
-                Expanded(child: cover),
-              ],
+    final template = TextButton.icon(
+      style: compactButton(touch: touch),
+      onPressed: enabled ? () => _template(context) : null,
+      icon: const Icon(Icons.auto_stories_outlined, size: 17),
+      label: const Text('古籍版式模板…'),
+    );
+    final names = TextButton.icon(
+      style: compactButton(touch: touch),
+      onPressed: enabled && reader.part == BookPart.body && reader.page != null
+          ? () => _name(context)
+          : null,
+      icon: const Icon(Icons.format_underlined, size: 17),
+      label: const Text('专名直线…'),
+    );
+    final wave = FilterChip(
+      label: const Text('篇题波浪线'),
+      selected: o.titleWave,
+      onSelected: enabled ? (v) => onChange(o.copyWith(titleWave: v)) : null,
+    );
+    final size = o.fontSize.toStringAsFixed(1);
+    final dimensions = pair(
+      stepper(
+        '每页栏数',
+        '${o.columns} 栏',
+        o.columns > 1 ? o.copyWith(columns: o.columns - 1) : null,
+        o.columns < 16 && (o.columns + 1) * o.fontSize <= 451
+            ? o.copyWith(columns: o.columns + 1)
+            : null,
+      ),
+      stepper(
+        '正文字号',
+        '$size pt',
+        o.fontSize >= 12.5 ? o.copyWith(fontSize: o.fontSize - .5) : null,
+        o.fontSize <= 35.5 && o.columns * (o.fontSize + .5) <= 451
+            ? o.copyWith(fontSize: o.fontSize + .5)
+            : null,
+      ),
+    );
+    final palettes = [
+      if (style.cover)
+        palette(
+          '封面配色',
+          CoverPalette(reader: reader, fonts: fonts, touch: touch),
+        ),
+      if (reader.edition == null)
+        palette('书页背景', PaperPicker(reader: reader, touch: touch)),
+    ];
+    final actions = SizedBox(
+      width: double.infinity,
+      child: Wrap(
+        alignment: canApply ? WrapAlignment.spaceBetween : WrapAlignment.end,
+        children: [
+          if (canApply)
+            TextButton(
+              style: compactButton(touch: touch),
+              onPressed: enabled ? () => _applyToQueue(context) : null,
+              child: const Text('统一队列样式…'),
             ),
-          ] else ...[
-            pair(smart, conversion),
-            pair(copyright, cover),
-          ],
-          if (compact) pair(punctuation, rail) else ...[punctuation, rail],
-          pair(
-            stepper(
-              '每页栏数',
-              '${o.columns} 栏',
-              o.columns > 1 ? o.copyWith(columns: o.columns - 1) : null,
-              o.columns < 16 && (o.columns + 1) * o.fontSize <= 451
-                  ? o.copyWith(columns: o.columns + 1)
-                  : null,
-            ),
-            stepper(
-              '正文字号',
-              '${o.fontSize.toStringAsFixed(1)} pt',
-              o.fontSize > 12 ? o.copyWith(fontSize: o.fontSize - .5) : null,
-              o.fontSize < 36 && o.columns * (o.fontSize + .5) <= 451
-                  ? o.copyWith(fontSize: o.fontSize + .5)
-                  : null,
-            ),
+          TextButton.icon(
+            style: compactButton(touch: touch),
+            onPressed: enabled ? reader.resetStyle : null,
+            label: Text(reader.edition == null ? '恢复默认排版' : '恢复默认封面'),
+            icon: const Icon(Icons.restart_alt, size: 16),
           ),
         ],
-        if (!touch && (style.cover || reader.edition == null))
-          const Divider(height: 1, color: border),
-        if (style.cover)
-          palette(
-            '封面配色',
-            CoverPalette(reader: reader, fonts: fonts, touch: touch),
+      ),
+    );
+    if (!desktop || reader.edition != null) {
+      return Column(
+        key: desktop ? _sections[_LayoutGroup.paper] : null,
+        mainAxisSize: MainAxisSize.min,
+        spacing: touch ? 12 : 6,
+        children: [
+          if (reader.edition != null) ...[
+            cover,
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Text('目录、正文和书签沿用原版。如需重排或校改，请添加原始文稿。', style: detail),
+            ),
+          ] else ...[
+            Wrap(
+              spacing: 12,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [template, names, wave],
+            ),
+            if (touch) ...[
+              conversion,
+              copyright,
+              Row(
+                children: [
+                  Expanded(child: smart),
+                  const SizedBox(
+                    width: 18,
+                    height: 16,
+                    child: VerticalDivider(),
+                  ),
+                  Expanded(child: cover),
+                ],
+              ),
+            ] else ...[
+              pair(smart, conversion),
+              pair(copyright, cover),
+            ],
+            if (compact) pair(punctuation, rail) else ...[punctuation, rail],
+            dimensions,
+          ],
+          if (!touch && palettes.isNotEmpty)
+            const Divider(height: 1, color: border),
+          ...palettes,
+          if (!touch) const Divider(height: 1, color: border),
+          actions,
+        ],
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 5,
+      children: [
+        Material(
+          color: const Color(0xfff6f8f5),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(9),
+            side: const BorderSide(color: border),
           ),
-        if (reader.edition == null)
-          palette('书页背景', PaperPicker(reader: reader, touch: touch)),
-        if (!touch) const Divider(height: 1, color: border),
-        SizedBox(
-          width: double.infinity,
-          child: Wrap(
-            alignment: canApply
-                ? WrapAlignment.spaceBetween
-                : WrapAlignment.end,
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              if (canApply)
-                TextButton(
-                  style: compactButton(touch: touch),
-                  onPressed: enabled ? () => _applyToQueue(context) : null,
-                  child: const Text('统一队列样式…'),
-                ),
-              TextButton.icon(
-                style: compactButton(touch: touch),
-                onPressed: enabled ? reader.resetStyle : null,
-                label: Text(reader.edition == null ? '恢复默认排版' : '恢复默认封面'),
-                icon: const Icon(Icons.restart_alt, size: 16),
+              _section(
+                _LayoutGroup.typography,
+                Icons.text_fields,
+                '文字排版',
+                '${o.columns} 栏 · $size pt · ${o.punctuation.label} · ${o.halfRail ? '半边' : '完整'}版心',
+                [
+                  TemplateStrip(
+                    selected: BodyTemplate(o, style.face, style.paper),
+                    onApply: enabled
+                        ? (t) => reader.applyTemplate(
+                            t,
+                            at: widget.selectionAnchor,
+                          )
+                        : null,
+                  ),
+                  dimensions,
+                  if (compact)
+                    pair(punctuation, rail)
+                  else ...[
+                    punctuation,
+                    rail,
+                  ],
+                  Align(alignment: Alignment.centerRight, child: template),
+                ],
+              ),
+              const Divider(),
+              _section(
+                _LayoutGroup.paper,
+                Icons.layers_outlined,
+                '封面与纸张',
+                '${style.coverLabel}｜${style.paper.label}',
+                [cover, ...palettes],
+              ),
+              const Divider(),
+              _section(
+                _LayoutGroup.marks,
+                Icons.gesture,
+                '篇题与标记',
+                o.titleWave ? '篇题波浪线已开' : '篇题波浪线已关',
+                [
+                  Wrap(
+                    spacing: 18,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [wave, names],
+                  ),
+                ],
+              ),
+              const Divider(),
+              _section(
+                _LayoutGroup.processing,
+                Icons.fact_check_outlined,
+                '文稿处理',
+                '${o.smart ? '智能排版' : '关闭智能'} · ${o.traditional ? '简转繁' : '保留原字'} · ${o.omitCopyright ? '移除版权页' : '保留版权页'}',
+                [smart, conversion, copyright],
               ),
             ],
           ),
         ),
+        actions,
       ],
     );
   }

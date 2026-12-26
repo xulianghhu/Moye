@@ -46,6 +46,11 @@ fn load_unprotected_pdf(file: File) -> Result<(Vec<u8>, Document)> {
     }
     let mut bytes = Vec::with_capacity(size as usize);
     file.take(MAX_BINARY as u64 + 1).read_to_end(&mut bytes)?;
+    let pdf = parse_unprotected_pdf(&bytes)?;
+    Ok((bytes, pdf))
+}
+
+fn parse_unprotected_pdf(bytes: &[u8]) -> Result<Document> {
     if bytes.len() > MAX_BINARY {
         return Err(ImportError::TooLarge);
     }
@@ -55,11 +60,11 @@ fn load_unprotected_pdf(file: File) -> Result<(Vec<u8>, Document)> {
     if bytes.split(|b| *b == b'/').skip(1).any(encryption_key) {
         return Err(RESTRICTED);
     }
-    let pdf = Document::load_mem(&bytes)?;
+    let pdf = Document::load_mem(bytes)?;
     if pdf.trailer.has(b"Encrypt") || pdf.was_encrypted() {
         return Err(RESTRICTED);
     }
-    Ok((bytes, pdf))
+    Ok(pdf)
 }
 
 fn optional<'a>(pdf: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Result<Option<&'a Object>> {
@@ -274,25 +279,44 @@ fn checked_pages(pdf: &Document) -> Result<Vec<ObjectId>> {
     Ok(pages)
 }
 
+fn metadata(pdf: &Document) -> Result<(Option<&Dictionary>, String)> {
+    let info = optional(pdf, &pdf.trailer, b"Info")?
+        .map(Object::as_dict)
+        .transpose()?;
+    let creator = match info {
+        Some(info) => field(pdf, info, b"Creator")?,
+        None => String::new(),
+    };
+    Ok((info, creator))
+}
+
+fn moye_creator(creator: &str) -> bool {
+    creator.starts_with("墨叶 · Rust")
+        || creator == "墨叶 · 古籍排印"
+        || creator.starts_with("墨叶 · 古籍排印 ")
+}
+
+/// Validate the exact immutable bytes passed to the scan renderer. Even legacy
+/// editions with readable text must stay on their dedicated import path.
+pub fn scan_pdf_pages(bytes: &[u8]) -> Result<usize> {
+    let pdf = parse_unprotected_pdf(bytes)?;
+    let (_, creator) = metadata(&pdf)?;
+    if pdf.catalog()?.has(edition::MARKER) || moye_creator(&creator) {
+        return Err(ImportError::PdfEdition);
+    }
+    Ok(checked_pages(&pdf)?.len())
+}
+
 pub(super) fn read(
     book: &mut Book,
     file: File,
     allow_edition: bool,
 ) -> Result<Option<edition::PdfEdition>> {
     let (bytes, pdf) = load_unprotected_pdf(file)?;
-    let info = optional(&pdf, &pdf.trailer, b"Info")?
-        .map(Object::as_dict)
-        .transpose()?;
-    let creator = match info {
-        Some(info) => field(&pdf, info, b"Creator")?,
-        None => String::new(),
-    };
+    let (info, creator) = metadata(&pdf)?;
     let old = matches!(creator.as_str(), "墨叶 · 古籍排印" | "墨叶 · 古籍排印 1.0");
     // A damaged or relabelled book must not fall through to text extraction.
-    if pdf.catalog()?.has(edition::MARKER)
-        || creator.starts_with("墨叶 · Rust")
-        || (!old && creator.starts_with("墨叶 · 古籍排印 "))
-    {
+    if pdf.catalog()?.has(edition::MARKER) || (!old && moye_creator(&creator)) {
         if allow_edition {
             return edition::PdfEdition::parse(bytes, &pdf).map(Some);
         }

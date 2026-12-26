@@ -362,6 +362,42 @@ fn legacy_requires_a_linked_index_matching_lanes_and_a_real_body_heading() {
 }
 
 #[test]
+fn scanning_checks_the_snapshot_without_requiring_a_text_layer() {
+    use moye_import::scan_pdf_pages;
+
+    let mut bytes = vec![];
+    let (mut pdf, _) = document(&["0 0 30 30 re S", ""], None, "");
+    pdf.save_to(&mut bytes).unwrap();
+    assert_eq!(scan_pdf_pages(&bytes).unwrap(), 2);
+    pdf.catalog_mut()
+        .unwrap()
+        .set("MoyeEdition", dictionary! {});
+    bytes.clear();
+    pdf.save_to(&mut bytes).unwrap();
+    assert!(matches!(
+        scan_pdf_pages(&bytes),
+        Err(ImportError::PdfEdition)
+    ));
+    for creator in ["墨叶 · 古籍排印 1.0", "墨叶 · Rust"] {
+        let (mut pdf, _) = document(&[""], None, creator);
+        bytes.clear();
+        pdf.save_to(&mut bytes).unwrap();
+        assert!(matches!(
+            scan_pdf_pages(&bytes),
+            Err(ImportError::PdfEdition)
+        ));
+    }
+    let (mut pdf, _) = document(&[""], None, "");
+    pdf.trailer.set("Encrypt", dictionary! {});
+    bytes.clear();
+    pdf.save_to(&mut bytes).unwrap();
+    assert!(scan_pdf_pages(&bytes)
+        .unwrap_err()
+        .to_string()
+        .contains("禁止复制"));
+}
+
+#[test]
 fn does_not_reflow_moye_editions_or_read_restricted_or_unusable_pdfs() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("檢查.pdf");

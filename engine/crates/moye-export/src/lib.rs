@@ -62,11 +62,12 @@ pub use book::{BodyPaper, BookLink, BookOptions, BookPart, BookPlan, BookPreview
 pub use control::{ExportControl, ExportProgress, ExportStage};
 pub use cover::{automatic_slip, Cover, CoverScheme, CoverSlip};
 use drawing::Frame;
-pub use fonts::BodyFace;
 use fonts::Fonts;
+pub use fonts::{display_form, BodyFace};
 pub use image::ImageBook;
 use moye_layout::{LayoutError, LayoutSession};
 use moye_model::{Glyph, NoteLink, OutlineEntry, Page, SourcePosition, Stamp};
+pub use pdf::thread_bound::{export_thread_bound, Binding, PrintPaper};
 pub use pdf::{cover_pdf, cover_pdf_with_control};
 use serde::Serialize;
 use std::fs::File;
@@ -235,6 +236,9 @@ fn export(
         control.written(0, publication.total_pages())?;
         let face = options.map_or(BodyFace::default(), |o| o.face);
         let mut fonts = Fonts::new(fonts_dir, face)?;
+        if options.is_some_and(|o| o.supplement) {
+            fonts.enable_supplements();
+        }
         let mut output = BufWriter::new(file);
         let pages = write(&mut publication, &mut output, &mut fonts)?;
         output.flush()?;
@@ -385,8 +389,8 @@ impl<'a> Publication<'a> {
                     (Vec::new(), Vec::new(), Vec::new())
                 };
                 endpoints += notes.len();
-                let frame =
-                    (part != BookPart::Cover).then(|| drawing::frame(&page, layout, view.verso));
+                let frame = (part != BookPart::Cover)
+                    .then(|| drawing::frame(&page, layout, view.verso, part));
                 if self.plan.is_none() {
                     let has_next = view.progress.total_pages != Some(index + 1);
                     view.links = frame.as_ref().unwrap().neighbors(&page, has_next);

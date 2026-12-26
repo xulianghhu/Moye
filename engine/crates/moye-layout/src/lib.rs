@@ -4,7 +4,9 @@
 mod edit;
 mod flow;
 mod markup;
+mod names;
 mod notes;
+mod proof;
 mod source;
 mod study;
 #[cfg(test)]
@@ -12,7 +14,10 @@ mod tests;
 mod typography;
 
 use flow::{Column, Plan};
-use moye_model::{BlockKind, Document, LayoutOptions, LayoutProgress, Page, SourcePosition};
+pub use markup::volume_heading;
+use moye_model::{
+    BlockKind, Document, LayoutOptions, LayoutProgress, NoteAnchor, Page, SourcePosition,
+};
 use std::cell::OnceCell;
 use std::fmt;
 use std::ops::Range;
@@ -27,6 +32,11 @@ pub enum LayoutError {
     NoVisibleContent,
     InvalidOptions,
     InvalidSource,
+    InvalidName,
+    InvalidCorrection,
+    StaleSelection,
+    ProtectedMarker,
+    PartialName,
     HiddenSource,
     SourceMismatch,
     InvalidPage,
@@ -44,8 +54,17 @@ impl fmt::Display for LayoutError {
             Self::InvalidBlock(i) => write!(f, "段落 {i} 的文字或标题层级无效"),
             Self::InvalidCopyrightRanges => f.write_str("独立版权单元的段落范围无效"),
             Self::NoVisibleContent => f.write_str("跳过独立版权页后没有可排版的文字，请关闭此选项"),
-            Self::InvalidOptions => f.write_str("栏数、字号或栏宽无效"),
+            Self::InvalidOptions => f.write_str("栏数、字号、栏宽或天头地脚无效"),
             Self::InvalidSource => f.write_str("原文位置必须指向段落内的 UTF-8 字符起点"),
+            Self::InvalidName => {
+                f.write_str("请在同一段内选取完整的人名或地名，不含空格、标点或注号")
+            }
+            Self::InvalidCorrection => f.write_str(
+                "请选取完整的字，替换为不同的单行文字（最多 128 个字素），不能与相邻字合并",
+            ),
+            Self::StaleSelection => f.write_str("所选原文已改变，请重新选字"),
+            Self::ProtectedMarker => f.write_str("不能改写有链接的注号，请在注号前后分别选字"),
+            Self::PartialName => f.write_str("变长改字时请将已标线的专名与其余文字分开校改"),
             Self::HiddenSource => f.write_str("此处原文已在当前排版中隐藏"),
             Self::SourceMismatch => {
                 f.write_str("简转繁无法与原文逐字对应，未更改文稿，请关闭简转繁后重试")
@@ -54,7 +73,7 @@ impl fmt::Display for LayoutError {
             Self::InvalidPageRange => f.write_str("请指定至少一个从小到大的正文页码范围"),
             Self::InvalidColumn => f.write_str("该页没有要删除的栏"),
             Self::WouldEmptyDocument => f.write_str("不能删除全部正文"),
-            Self::NothingToUndo => f.write_str("没有可撤销的删除"),
+            Self::NothingToUndo => f.write_str("没有可撤销的操作"),
             Self::NothingToRestore => f.write_str("没有需要恢复的正文"),
         }
     }
@@ -66,6 +85,8 @@ fn validate_options(options: LayoutOptions) -> Result<(), LayoutError> {
     if !(1..=16).contains(&options.columns)
         || !(12.0..=36.0).contains(&options.font_size)
         || options.font_size * f32::from(options.columns) > 451.0
+        || !(50..=100).contains(&options.top_margin)
+        || !(50..=100).contains(&options.bottom_margin)
     {
         return Err(LayoutError::InvalidOptions);
     }
@@ -102,7 +123,9 @@ pub struct LayoutSession {
     samples: SamplePages,
     blocks: Vec<Context>,
     rail_sections: OnceCell<Vec<usize>>,
+    note_anchors: Vec<NoteAnchor>,
     notes: notes::Notes,
+    names: names::Names,
     edits: edit::Edits,
 }
 
@@ -119,6 +142,10 @@ impl LayoutSession {
             LayoutOptions {
                 smart: false,
                 traditional: false,
+                punctuation: match options.punctuation {
+                    moye_model::Punctuation::Plain => moye_model::Punctuation::Original,
+                    other => other,
+                },
                 ..options
             },
         )?;
@@ -156,6 +183,25 @@ impl LayoutSession {
         ranges: Vec<Range<usize>>,
         source_s2t: bool,
     ) -> Result<Self, LayoutError> {
+        Self::new_imported_with_notes(
+            document,
+            options,
+            chapter_flow,
+            ranges,
+            source_s2t,
+            Vec::new(),
+        )
+    }
+
+    /// Note anchors are sorted, non-overlapping ranges in the editable source.
+    pub fn new_imported_with_notes(
+        document: Document,
+        options: LayoutOptions,
+        chapter_flow: bool,
+        ranges: Vec<Range<usize>>,
+        source_s2t: bool,
+        note_anchors: Vec<NoteAnchor>,
+    ) -> Result<Self, LayoutError> {
         validate_options(options)?;
         if document.blocks.is_empty() {
             return Err(LayoutError::EmptyDocument);
@@ -168,6 +214,20 @@ impl LayoutSession {
             if !valid_level || b.text.trim_start().is_empty() || b.text.contains(['\r', '\n']) {
                 return Err(LayoutError::InvalidBlock(i));
             }
+        }
+        let mut last = (0, 0);
+        for anchor in &note_anchors {
+            let span = anchor.source;
+            if (span.block, span.start) < last
+                || document
+                    .blocks
+                    .get(span.block)
+                    .and_then(|b| b.text.get(span.start..span.end))
+                    .is_none_or(|s| moye_model::note_markers(s).next() != Some(0..s.len()))
+            {
+                return Err(LayoutError::InvalidSource);
+            }
+            last = (span.block, span.end);
         }
         let mut copyright_units = Vec::new();
         if !ranges.is_empty() {
@@ -194,7 +254,9 @@ impl LayoutSession {
             starts: vec![SourcePosition::default()],
             samples: SamplePages::default(),
             rail_sections: OnceCell::new(),
+            note_anchors,
             notes: notes::Notes::default(),
+            names: names::Names::default(),
             edits: edit::Edits::default(),
         };
         session.prepare(options)?;
@@ -213,7 +275,7 @@ impl LayoutSession {
         study::index(&self.document, &mut self.blocks, study);
         self.has_subheadings = self.blocks.iter().any(|b| b.level > 1);
         self.notes = if self.options.smart {
-            notes::Notes::scan(&self.document, &self.blocks)
+            notes::Notes::scan(self)
         } else {
             notes::Notes::default()
         };
@@ -586,6 +648,9 @@ impl LayoutSession {
         if check_samples {
             samples.checked_pages += 1;
             self.samples = samples;
+        }
+        if render {
+            self.mark_names(&mut page);
         }
         (page, source)
     }

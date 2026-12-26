@@ -94,6 +94,9 @@ class Engine {
     'options': options,
   });
 
+  Future<Witness> collationSource(int session) =>
+      _send({'op': 'collation_source', 'session': session});
+
   Future<OpenBook> remove(int session, int index, {int? column}) => _send({
     'op': 'remove',
     'session': session,
@@ -133,6 +136,7 @@ class Engine {
       'op': 'book_page',
       'session': session,
       'part': part.name,
+      if (part == BookPart.body) 'proof': true,
       if (part == BookPart.contents && deferTargets) 'defer_targets': true,
       'index': index,
       'book': book,
@@ -148,6 +152,17 @@ class Engine {
     }
     return result;
   }
+
+  // No paper decoding or font loading is needed to check glyph coverage.
+  Future<PageResult> proofPage(int session, int index, BookOptions book) =>
+      _send({
+        'op': 'book_page',
+        'session': session,
+        'part': 'body',
+        'index': index,
+        'book': book,
+        'proof': true,
+      });
 
   Future<ui.Image> _loadPaper(BodyPaper paper) async {
     try {
@@ -204,6 +219,52 @@ class Engine {
   Future<Configuration> configure(int session, LayoutOptions options) =>
       _send({'op': 'configure', 'session': session, 'options': options});
 
+  Json _range(SourceSpan range) {
+    if (range.start.block != range.end.block) {
+      throw const MoyeError('invalid_source', '校改不能跨段。');
+    }
+    return {
+      'block': range.start.block,
+      'start': range.start.byte,
+      'end': range.end.byte,
+    };
+  }
+
+  Future<OpenBook> replace(
+    int session,
+    SourceSpan range,
+    String expected,
+    String text,
+  ) => _send({
+    'op': 'replace',
+    'session': session,
+    'range': _range(range),
+    'expected': expected,
+    'text': text,
+  });
+
+  Future<OpenBook> markName(
+    int session,
+    SourceSpan range,
+    String expected,
+    bool enabled,
+  ) => _send({
+    'op': 'mark_name',
+    'session': session,
+    'range': _range(range),
+    'expected': expected,
+    'enabled': enabled,
+  });
+
+  Future<Progress> setName(int session, SourceSpan range, bool enabled) {
+    return _send({
+      'op': 'set_name',
+      'session': session,
+      'range': _range(range),
+      'enabled': enabled,
+    });
+  }
+
   Future<Progress> progress(int session) =>
       _send({'op': 'progress', 'session': session});
 
@@ -226,20 +287,38 @@ class Engine {
     required BookOptions book,
   }) => _write('export_start', session, format, path, fontsDir, book);
 
+  Future<int> startPrint(
+    int session,
+    String path,
+    String fontsDir,
+    BookOptions book,
+    PrintBinding binding,
+  ) => _write(
+    'export_start',
+    session,
+    BookFormat.pdf,
+    path,
+    fontsDir,
+    book,
+    binding: binding,
+  );
+
   Future<T> _write<T>(
     String op,
     int session,
     BookFormat format,
     String path,
     String fontsDir,
-    BookOptions book,
-  ) => _send({
+    BookOptions book, {
+    PrintBinding? binding,
+  }) => _send({
     'op': op,
     'session': session,
     'format': format.name,
     'path': path,
     'fonts_dir': fontsDir,
     'book': book,
+    'binding': ?binding,
   });
 
   Future<ExportUpdate> pollExport(int session, int job) =>
@@ -384,16 +463,29 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
     bodyPages:
         data['body_pages'] as int? ??
         (throw const FormatException('请更新支持整书导出的排版库。')),
+    booklets: data['booklets'] as int?,
     warnings: List<String>.from(data['warnings'] as List),
   );
 
   switch (op) {
+    case 'collation_source':
+      return (
+        title: result['title'] as String,
+        author: result['author'] as String,
+        blocks: [
+          for (final block in (result['blocks'] as List).cast<List>())
+            (level: block.first as int, text: block.last as String),
+        ],
+        skipped: result['skipped'] as int,
+      );
     case 'paper_texture':
       return TransferableTypedData.fromList([
         base64Decode(result['jpeg_base64'] as String),
       ]);
     case 'open':
     case 'open_file':
+    case 'replace':
+    case 'mark_name':
     case 'remove':
     case 'remove_columns':
     case 'remove_pages':
@@ -413,8 +505,15 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
               warnings: const <String>[],
             )
           : metadata();
+      final correction = result['undo_correction'] as Json?;
       return OpenBook(
         session: id,
+        undoCorrection: correction == null
+            ? null
+            : (
+                range: sourceSpan(correction['range'] as Json),
+                original: correction['original'] as String?,
+              ),
         canUndo: editing && (result['can_undo'] as bool),
         canRestore: editing && (result['can_restore'] as bool),
         title: info.title,
@@ -440,6 +539,7 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
                 page,
                 result,
                 face: (request['book'] as BookOptions).style.face,
+                supplement: (request['book'] as BookOptions).supplement,
                 edition: op == 'edition_page',
               ),
         progress: progress(),
@@ -464,6 +564,7 @@ Object _dispatch(_Bindings bindings, Json request, Set<int> sessions) {
         outline: result['outline'] == null ? null : outline(),
         metadata: result.containsKey('title') ? metadata() : null,
       );
+    case 'set_name':
     case 'progress':
       return progress();
     case 'sample_pages':

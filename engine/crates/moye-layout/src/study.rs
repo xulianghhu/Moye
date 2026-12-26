@@ -5,7 +5,7 @@ use crate::{
     flow::Plan,
     markup::{volume_heading, work_parts, Markup},
     notes::{Endpoint, Notes},
-    typography::{couplets, genre, ideograph, meter, BODY, PITCH, TOP},
+    typography::{couplets, genre, ideograph, meter, BODY, PITCH},
     LayoutSession,
 };
 use moye_model::{Block, BlockKind, Document, Glyph, Lane, OutlineEntry, Page, Punctuation, Stamp};
@@ -421,6 +421,9 @@ fn clean_title<'a>(text: &'a str, endpoints: &[Endpoint], marks: Option<&Markup>
         at = e.source.end;
     }
     append(at, text.len());
+    if !endpoints.is_empty() {
+        label.truncate(label.trim_end().len());
+    }
     if label.trim().is_empty() {
         Cow::Borrowed(text)
     } else {
@@ -498,13 +501,17 @@ impl LayoutSession {
         let mut parent = 0;
         for (block, context) in self.blocks.iter().enumerate() {
             if context.level != 0 {
-                let text = &self.document.blocks[block].text;
+                let text = clean_title(
+                    &self.document.blocks[block].text,
+                    self.notes.in_block(block),
+                    None,
+                );
                 let mut title = if context.layer == Layer::Work
                     && self.options.punctuation == Punctuation::Vermilion
                 {
-                    Imprint::parse(text).unwrap().label()
+                    Imprint::parse(&text).map_or_else(|| text.to_string(), |work| work.label())
                 } else {
-                    clean_title(text, self.notes.in_block(block), None).into_owned()
+                    text.into_owned()
                 };
                 if context.genre.is_some()
                     && self
@@ -550,6 +557,7 @@ impl LayoutSession {
             return stamps;
         }
         let factor = self.options.font_size / BODY;
+        let top = f32::from(self.options.top_margin);
         for column in page.glyphs.chunk_by(|a, b| a.column == b.column) {
             let g = &column[0];
             let Some(label) = self
@@ -579,7 +587,7 @@ impl LayoutSession {
                     source: g.source,
                     column: g.column,
                     x: center,
-                    y: TOP + 6.0 * factor + i as f32 * size * PITCH,
+                    y: top + 6.0 * factor + i as f32 * size * PITCH,
                     advance: size * PITCH,
                     font_size: size,
                     kind: BlockKind::Note,
@@ -589,11 +597,12 @@ impl LayoutSession {
                     vermilion: true,
                     hidden: false,
                     wave: false,
+                    name_line: false,
                 })
                 .collect();
             stamps.push(Stamp {
                 x: center - 11.0 * factor,
-                y: TOP,
+                y: top,
                 width: 22.0 * factor,
                 height: 44.0 * factor,
                 stroke_width: 0.8 * factor,

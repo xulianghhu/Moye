@@ -101,6 +101,37 @@ pub struct SourceRange {
     pub end: usize,
 }
 
+/// Imported links reserve their exact spelling even if the target is missing.
+/// A pair ID is local to one manuscript, not the number printed in the book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NoteAnchor {
+    pub source: SourceRange,
+    pub pair: Option<usize>,
+    pub definition: bool,
+}
+
+/// Candidate spellings shared by XHTML import and the plain-text matcher.
+pub fn note_markers(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    text.match_indices(['[', '(', '〔', '［', '（', '【'])
+        .filter_map(|(start, open)| {
+            let close = match open {
+                "[" => ']',
+                "(" => ')',
+                "〔" => '〕',
+                "［" => '］',
+                "（" => '）',
+                "【" => '】',
+                _ => unreachable!(),
+            };
+            let rest = &text[start + open.len()..];
+            let digits = rest.bytes().take(3).take_while(u8::is_ascii_digit).count();
+            if digits == 0 || !rest[digits..].starts_with(close) {
+                return None;
+            }
+            Some(start..start + open.len() + digits + close.len_utf8())
+        })
+}
+
 /// Hit box on the supplied body page, with the peer in source coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NoteLink {
@@ -119,6 +150,7 @@ pub enum Punctuation {
     #[default]
     Original,
     Vermilion,
+    Plain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -131,6 +163,12 @@ pub struct LayoutOptions {
     pub smart: bool,
     pub traditional: bool,
     pub omit_copyright: bool,
+    /// Distance from the paper edge to the body type area, in points.
+    pub top_margin: u8,
+    pub bottom_margin: u8,
+    pub single_frame: bool,
+    pub hide_fishtails: bool,
+    pub title_wave: bool,
 }
 
 impl Default for LayoutOptions {
@@ -143,6 +181,11 @@ impl Default for LayoutOptions {
             smart: true,
             traditional: false,
             omit_copyright: false,
+            top_margin: 65,
+            bottom_margin: 65,
+            single_frame: false,
+            hide_fishtails: false,
+            title_wave: false,
         }
     }
 }
@@ -177,6 +220,8 @@ pub struct Glyph {
     pub vermilion: bool,
     pub hidden: bool,
     pub wave: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_line: bool,
 }
 
 /// An editorial seal. Its glyphs are ornaments, not extra manuscript text.

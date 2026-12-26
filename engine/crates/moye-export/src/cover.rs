@@ -51,12 +51,12 @@ pub fn automatic_slip(document: &Document) -> CoverSlip {
         title
     };
     CoverSlip {
-        title: display_title(title).to_owned(),
+        title: display_title(title),
         author: document.author.trim().to_owned(),
     }
 }
 
-fn display_title(source: &str) -> &str {
+fn display_title(source: &str) -> String {
     static PREFIX: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-").unwrap());
     static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
@@ -69,27 +69,67 @@ fn display_title(source: &str) -> &str {
     if let Some(suffix) = SUFFIX.find(title) {
         title = title[..suffix.start()].trim();
     }
-    // Only remove complete trailing parentheticals, not a parenthesis
-    // belonging to the title itself or a title consisting entirely of one.
-    let mut open = Vec::new();
-    for (byte, c) in title.char_indices().rev() {
-        match c {
-            ')' => open.push('('),
-            '）' => open.push('（'),
-            '(' | '（' if open.pop() != Some(c) => break,
-            '(' | '（' if open.is_empty() => title = title[..byte].trim_end(),
-            _ if open.is_empty() && !c.is_whitespace() => break,
-            _ => {}
+    if title.is_empty() {
+        title = source;
+    }
+    let mut visible = without_notes(title);
+    let mut main = main_title(&visible);
+    if main.is_empty() {
+        // A name may itself be wrapped, e.g. （山行記）（校訂本）.
+        visible = without_notes(
+            title.trim_start_matches(|c: char| c.is_whitespace() || c == '《' || OPEN.contains(c)),
+        );
+        main = main_title(&visible);
+    }
+    if main.is_empty() { "正文" } else { main }.to_owned()
+}
+
+const OPEN: &str = "（(【[［〔〖{｛﹙﹝";
+const CLOSE: &str = "）)】]］〕〗}｝﹚﹞";
+
+fn without_notes(title: &str) -> String {
+    // Resume after a balanced note, but discard an unclosed trailing note
+    // even when its last nested pair was complete.
+    let mut visible = String::new();
+    let mut depth = 0usize;
+    for c in title.chars() {
+        if OPEN.contains(c) {
+            depth += 1;
+        } else if CLOSE.contains(c) {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && !(c.is_whitespace() && visible.ends_with(char::is_whitespace)) {
+            visible.push(c);
         }
     }
-    if let Some(inner) = title.strip_prefix('《').and_then(|s| s.strip_suffix('》')) {
-        title = inner.trim();
+    visible
+}
+
+fn main_title(text: &str) -> &str {
+    let mut title = text.trim();
+    for (i, c) in title.char_indices() {
+        if !matches!(c, ':' | '：' | '—' | '–' | '―' | '-' | '－') {
+            continue;
+        }
+        let before = &title[..i];
+        let after = &title[i + c.len_utf8()..];
+        if before.ends_with(char::is_numeric) && after.starts_with(char::is_numeric) {
+            continue;
+        }
+        let spaced =
+            before.ends_with(char::is_whitespace) && after.starts_with(char::is_whitespace);
+        if matches!(c, '-' | '－') && !after.starts_with(c) && !spaced {
+            continue;
+        }
+        title = before.trim_end();
+        break;
     }
-    if title.is_empty() {
-        source
-    } else {
-        title
+    // The subtitle can be inside or outside 《》. Keep citations such as
+    // 《詩經》與《楚辭》 intact.
+    let inner = title.trim_start_matches('《').trim_end_matches('》');
+    if !inner.contains(['《', '》']) {
+        return inner.trim();
     }
+    title
 }
 
 /// Opaque sRGB colors (0xRRGGBB) and the framed slip's rectangle in points.
@@ -150,6 +190,7 @@ pub(super) fn letters(
             vermilion: false,
             hidden: false,
             wave: false,
+            name_line: false,
         };
         y += advance;
         glyph

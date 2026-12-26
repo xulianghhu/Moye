@@ -1,5 +1,5 @@
-use super::{study::Context, LayoutSession};
-use moye_model::{Block, BlockKind, Document, NoteLink, Page, SourcePosition, SourceRange};
+use super::LayoutSession;
+use moye_model::{Block, BlockKind, NoteLink, Page, SourcePosition, SourceRange};
 use std::{collections::HashMap, ops::Range};
 use unicode_segmentation::GraphemeCursor;
 
@@ -33,27 +33,8 @@ struct Hit {
 type Groups<'a> = HashMap<&'a str, Vec<Hit>>;
 
 fn markers(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    text.match_indices(['[', '(', '〔', '［', '（', '【'])
-        .filter_map(|(start, open)| {
-            let close = match open {
-                "[" => ']',
-                "(" => ')',
-                "〔" => '〕',
-                "［" => '］',
-                "（" => '）',
-                "【" => '】',
-                _ => unreachable!(),
-            };
-            let rest = &text[start + open.len()..];
-            let digits = rest.bytes().take(3).take_while(u8::is_ascii_digit).count();
-            if digits == 0 || !rest[digits..].starts_with(close) {
-                return None;
-            }
-            let end = start + open.len() + digits + close.len_utf8();
-            let boundary =
-                |at| GraphemeCursor::new(at, text.len(), true).is_boundary(text, 0) == Ok(true);
-            (boundary(start) && boundary(end)).then_some(start..end)
-        })
+    let boundary = |at| GraphemeCursor::new(at, text.len(), true).is_boundary(text, 0) == Ok(true);
+    moye_model::note_markers(text).filter(move |s| boundary(s.start) && boundary(s.end))
 }
 
 fn role(block: &Block, span: &Range<usize>, numbered: bool, endnotes: bool) -> Role {
@@ -122,17 +103,19 @@ fn corroborated(
 }
 
 impl Notes {
-    pub fn scan(document: &Document, contexts: &[Context]) -> Self {
+    pub fn scan(layout: &LayoutSession) -> Self {
         let mut notes = Self::default();
+        let mut linked = HashMap::new();
+        let mut anchors = layout.note_anchors.iter().peekable();
         let mut local = Groups::new();
         let mut pending = Groups::new();
         let (mut article, mut family, mut endnotes) = (0, 0, false);
-        for (block, b) in document.blocks.iter().enumerate() {
+        for (block, b) in layout.document.blocks.iter().enumerate() {
             let heading = b.kind == BlockKind::Heading;
             if heading {
                 notes.finish_article(&mut local, &mut pending);
                 article = block;
-                if contexts[block].level == 1 || contexts[block].genre.is_some() {
+                if layout.blocks[block].level == 1 || layout.blocks[block].genre.is_some() {
                     family = block + 1;
                 }
                 endnotes = matches!(
@@ -148,16 +131,36 @@ impl Notes {
                 .peek()
                 .is_some_and(|s| b.text[..s.start].trim().is_empty());
             for span in spans {
+                let source = SourceRange {
+                    block,
+                    start: span.start,
+                    end: span.end,
+                };
+                // A missing or filtered peer must never fall back to a
+                // same-numbered occurrence elsewhere in the manuscript.
+                if anchors.peek().is_some() {
+                    let original = layout.source_range(source);
+                    while anchors
+                        .next_if(|a| start(a.source) < start(original))
+                        .is_some()
+                    {}
+                    if let Some(anchor) = anchors.next_if(|a| a.source == original) {
+                        if let Some(id) = anchor.pair {
+                            if !anchor.definition {
+                                linked.insert(id, source);
+                            } else if let Some(reference) = linked.remove(&id) {
+                                notes.pair(reference, source);
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let group = local.entry(&b.text[span.clone()]).or_default();
                 // Three occurrences already disqualify this spelling. Do not
                 // retain millions of offsets for a repeated unpaired marker.
                 if group.len() < 3 {
                     group.push(Hit {
-                        source: SourceRange {
-                            block,
-                            start: span.start,
-                            end: span.end,
-                        },
+                        source,
                         article,
                         family,
                         endnotes,
@@ -219,14 +222,18 @@ impl Notes {
         if !paired {
             return false;
         }
+        self.pair(a.source, b.source);
+        true
+    }
+
+    fn pair(&mut self, a: SourceRange, b: SourceRange) {
         for (here, there, definition) in [(a, b, false), (b, a, true)] {
             self.0.push(Endpoint {
-                source: here.source,
-                target: start(there.source),
+                source: here,
+                target: start(there),
                 definition,
             });
         }
-        true
     }
 
     pub fn in_block(&self, block: usize) -> &[Endpoint] {

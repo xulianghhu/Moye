@@ -24,9 +24,13 @@ impl Book {
     // remove a whole unit before printed lists are reconciled.
     pub(super) fn remove_contents(&mut self, omit: impl Fn(usize) -> bool) {
         let mut ends = self.units.iter_mut().peekable();
+        let mut anchors = self.note_anchors.iter_mut().peekable();
         let (mut read, mut kept) = (0, 0);
         self.document.blocks.retain(|_| {
             let keep = !omit(read);
+            while let Some(anchor) = anchors.next_if(|a| a.source.block == read) {
+                anchor.source.block = if keep { kept } else { usize::MAX };
+            }
             read += 1;
             kept += usize::from(keep);
             if let Some(unit) = ends.next_if(|u| u.0 == read) {
@@ -34,6 +38,7 @@ impl Book {
             }
             keep
         });
+        self.note_anchors.retain(|a| a.source.block != usize::MAX);
         let mut last = 0;
         self.units.retain(|&(end, _)| {
             let nonempty = end != last;

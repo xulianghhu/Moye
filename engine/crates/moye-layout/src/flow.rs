@@ -1,7 +1,7 @@
-use crate::markup::{Imprint, Markup, EMPTY};
+use crate::markup::{volume_heading, work_parts, Imprint, Markup, EMPTY};
 use crate::study::Layer;
 use crate::typography::{
-    legal_break, measure, punctuation, title_note, Ink, Style, BODY, BOTTOM, PITCH,
+    genre, legal_break, measure, plain_stop, punctuation, title_note, Ink, Style, BODY, PITCH,
 };
 use crate::{LayoutSession, SamplePage, SamplePages};
 use moye_model::{BlockKind, Glyph, Lane, LayoutOptions, Punctuation, SourcePosition, SourceRange};
@@ -101,6 +101,7 @@ impl Column {
             vermilion: matches!(cell.ink, Ink::Red | Ink::Accent),
             hidden: cell.hidden,
             wave: cell.wave,
+            name_line: false,
         })
     }
 }
@@ -129,6 +130,23 @@ impl Plan {
         if layer == Layer::Work && wood {
             marks.get_or_insert_with(Box::default).imprint =
                 Some(Imprint::new(&block.text, options.font_size / BODY));
+        }
+        if options.title_wave
+            && !layout.contents
+            && block.kind == BlockKind::Heading
+            && !volume_heading(&block.text)
+            && genre(&block.text).is_none()
+        {
+            let text = &block.text;
+            let title = if let Some((_, _, rest)) = work_parts(text) {
+                rest.split_once('】').map(|(name, _)| {
+                    let start = text.len() - rest.len();
+                    start..start + name.len()
+                })
+            } else {
+                Some(0..text.len())
+            };
+            marks.get_or_insert_with(Box::default).heading = title;
         }
         let markup = marks.as_deref().unwrap_or(&EMPTY);
         Self {
@@ -188,8 +206,9 @@ impl Plan {
             (self.options.font_size / BODY).min(451.0 / f32::from(self.options.columns) / 30.2);
         let size = 14.0 * scale;
         let pad = if wood { 2.0 } else { 1.0 } * scale;
-        let capacity =
-            (((BOTTOM - self.style.first - pad) / (size * PITCH)).floor() as usize).min(36);
+        let capacity = (((self.style.limit - self.style.first - pad) / (size * PITCH)).floor()
+            as usize)
+            .min(36);
         let limit = (capacity * 2).min(60);
         let begin = cells.len();
         let mut visible = Vec::with_capacity(limit + 1);
@@ -199,7 +218,8 @@ impl Plan {
                 break;
             }
             let c = cluster.chars().next().unwrap();
-            let hidden = wood && punctuation(c);
+            let hidden = wood && punctuation(c)
+                || self.options.punctuation == Punctuation::Plain && plain_stop(text, start, c);
             if !hidden {
                 visible.push(cells.len());
             }
@@ -218,7 +238,7 @@ impl Plan {
                 lane: Lane::GlossRight,
                 upright: false,
                 hidden,
-                ink: if hidden { Ink::Wood } else { Ink::Text },
+                ink: if hidden && wood { Ink::Wood } else { Ink::Text },
                 wave: wood && !hidden && self.marks.as_ref().is_some_and(|m| m.wave(start)),
             });
             if visible.len() > limit {
@@ -323,7 +343,10 @@ impl Plan {
                 let removed = stanza || wood && marks.hidden_mark(text, at, c);
                 // Unlike quotation marks, the invisible ends of a book line
                 // retain their measured widths and participate in kinsoku.
-                let hidden = removed || imprint.is_some() || wood && marks.book_mark(at, c);
+                let plain =
+                    self.options.punctuation == Punctuation::Plain && plain_stop(text, at, c);
+                let hidden =
+                    removed || plain || imprint.is_some() || wood && marks.book_mark(at, c);
                 let size = if let Some(m) = imprint {
                     if at < m.name.start {
                         m.prefix_size
@@ -338,13 +361,18 @@ impl Plan {
                 } else {
                     style.size
                 };
-                let punctuation = if style.kind == BlockKind::Heading && note.is_none() {
+                let stops = if style.kind == BlockKind::Heading && note.is_none() {
                     Punctuation::Original
                 } else {
                     self.options.punctuation
                 };
-                let (width, ink) = measure(c, previous, punctuation);
-                let advance = if removed { 0.0 } else { width * PITCH * size };
+                let (width, ink) = measure(c, previous, stops);
+                // A hidden stop still delimits a verse or a couplet.
+                let advance = if removed || plain {
+                    0.0
+                } else {
+                    width * PITCH * size
+                };
                 cells.push(Cell {
                     start: at,
                     end: at + cluster.len(),
@@ -363,7 +391,13 @@ impl Plan {
                     } else {
                         ink
                     },
-                    wave: wood && !hidden && marks.wave(at),
+                    wave: !hidden
+                        && (wood && marks.wave(at)
+                            || note.is_none()
+                                && layer != Layer::Byline
+                                && marks.heading.as_ref().is_some_and(|r| r.contains(&at))
+                                && !c.is_whitespace()
+                                && !punctuation(c)),
                 });
                 if stanza && previous.is_some() {
                     end_phrase = true;
@@ -380,7 +414,7 @@ impl Plan {
                     if layer != Layer::RunningVerse
                         && matches!(style.kind, BlockKind::Lyric | BlockKind::Verse)
                         && "，。、：；！？".contains(left)
-                        && y > style.top + (BOTTOM - style.top) * 0.6
+                        && y > style.top + (style.limit - style.top) * 0.6
                     {
                         phrase_break = last_break;
                     }
