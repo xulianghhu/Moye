@@ -23,6 +23,8 @@ pub enum CoverScheme {
 }
 
 impl CoverScheme {
+    // Inlining can embed the full JPEGs in each caller's codegen unit.
+    #[inline(never)]
     pub fn jpeg(self) -> Option<&'static [u8]> {
         Some(match self {
             Self::Cangqing => include_bytes!("../../../../resources/covers/cangqing.jpg"),

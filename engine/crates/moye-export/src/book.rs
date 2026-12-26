@@ -33,6 +33,8 @@ impl BodyPaper {
         *self == Self::None
     }
 
+    // Keep one copy of each texture per architecture, as for CoverScheme::jpeg.
+    #[inline(never)]
     pub(super) fn jpeg(self) -> Option<&'static [u8]> {
         Some(match self {
             Self::None => return None,
